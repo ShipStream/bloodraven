@@ -77,6 +77,9 @@ func TestEnumLabelValuesAreDocumented(t *testing.T) {
 		{"bloodraven_planned_failovers_total{result}", "PlannedFailoverOutcome", func(v string) string { return PlannedFailoverResult(v1beta1.PlannedFailoverOutcome(v)) },
 			map[string]string{"Succeeded": "succeeded", "NotStarted": "not-started", "RolledBack": "rolled-back", "SourceLeftFenced": "source-left-fenced",
 				"PromotedUnconfirmed": "promoted-unconfirmed", "ManualRecoveryRequired": "manual-recovery-required"}, nil},
+		{"bloodraven_planned_failover_outcomes_total{outcome}", "PlannedFailoverOutcome", func(v string) string { return PlannedFailoverOutcome(v1beta1.PlannedFailoverOutcome(v)) },
+			map[string]string{"Succeeded": "succeeded", "NotStarted": "not-started", "RolledBack": "rolled-back", "SourceLeftFenced": "source-left-fenced",
+				"PromotedUnconfirmed": "promoted-unconfirmed", "ManualRecoveryRequired": "manual-recovery-required"}, nil},
 	} {
 		enum := apiEnumValues(t, tc.apiType)
 		var mapped []string
@@ -104,6 +107,19 @@ func TestEnumLabelValuesAreDocumented(t *testing.T) {
 			if !slices.Equal(a, b) {
 				t.Errorf("%s: emitted state-set %v, want every mapped value %v", tc.label, tc.stateSet, mapped)
 			}
+		}
+	}
+}
+
+// The planned-failover outcome label stays inside a bounded set: a value
+// outside the API enum is "other", never a new label value.
+func TestPlannedFailoverOutcomeLabelBounded(t *testing.T) {
+	for _, tc := range []struct{ name, got, want string }{
+		{"unknown outcome", PlannedFailoverOutcome("SomethingNew"), "other"},
+		{"empty outcome", PlannedFailoverOutcome(""), "other"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, tc.got, tc.want)
 		}
 	}
 }

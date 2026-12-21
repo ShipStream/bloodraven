@@ -34,7 +34,7 @@ It runs as given and reports twelve problems. Fix them in order.
 
 **TODO C — `pack/alerts.yml`.** Add `BloodravenKeyringNotSealed`. `Sealed` is the steady state; the metric is a one-hot gauge over the `phase` label, so alert when the sealed series reads `0`.
 
-**TODO D — `pack/runbooks.yml`.** Three alerts have no usable entry. Each needs an `anchor` of the form `runbook.md#<slug>` and a `firstCommand` starting with `kubectl`. The plugin has exactly seven subcommands — `status`, `promote`, `reclone`, `backup`, `verify-backup`, `version`, `help` — and it only writes resources the operator already reads, never talking to MySQL. `kubectl bloodraven status playground` is the sensible default.
+**TODO D — `pack/runbooks.yml`.** Three alerts have no usable entry. Each needs an `anchor` of the form `runbook.md#<slug>` and a `firstCommand` starting with `kubectl`. The plugin has exactly nine subcommands — `status`, `promote`, `reclone`, `ack-planned-failover-hold`, `backup`, `verify-backup`, `migrate-storage`, `version`, `help` — and apart from the upgrade step `migrate-storage` it only writes resources the operator already reads, never talking to MySQL. `kubectl bloodraven status playground` is the sensible default.
 
 **TODO E — `pack/drill.json`.** Fill `proved`, `assumed`, `applicationSideAlertOwner` and `handoverNote`. Use only these terms:
 
@@ -104,7 +104,7 @@ Exit code 0.
       *Done when:* `python3 starter/golive.py` prints `[metrics]  clean` and `[coverage] clean`, and the `post-failover-divergence` fixture line reads `5 firing, expected 5  OK`.
 
 - [ ] **4. Make the lag alert ignore the reader on purpose (TODO A)**
-      This is the centrepiece. Add a site-label exclusion for the `ReadOnly` site to `BloodravenReplicationLagging` and leave the threshold at `30`. Do not delete the rule and do not raise the threshold — `pdx` at 64 seconds behind is a genuine RPO drift on a promotable candidate and must still page. Remember what the threshold is and is not: `maxLagSeconds` drives only the `ReplicationLagging` condition. It is not a promotion gate, so a candidate past it is still promoted, because no writable site at all is almost always worse.
+      This is the centrepiece. Add a site-label exclusion for the `ReadOnly` site to `BloodravenReplicationLagging` and leave the threshold at `30`. Do not delete the rule and do not raise the threshold — `pdx` at 64 seconds behind is a genuine RPO drift on a promotable candidate and must still page. Remember what the threshold is and is not: `maxLagSeconds` reports lag (a site's `Lagging` state and the `ReplicationLagging` condition). It is not a promotion gate, so a candidate past it is still promoted, because no writable site at all is almost always worse.
       *Done when:* `python3 starter/golive.py` prints both `fixture reader-soak-3x: 0 firing, expected 0  OK` and `fixture candidate-lagging: 1 firing, expected 1  OK`.
 
 - [ ] **5. Finish the alert-to-runbook-to-first-command map (TODO D)**

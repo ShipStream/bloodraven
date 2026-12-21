@@ -42,6 +42,7 @@ func TestRestoreFence_RealMySQL(t *testing.T) {
 		"GRANT CONNECTION_ADMIN ON *.* TO 'fenceadm'@'%'",
 		"CREATE ROLE 'fenceconn'",
 		"GRANT CONNECTION_ADMIN, SYSTEM_VARIABLES_ADMIN, PROCESS, REPLICATION_SLAVE_ADMIN ON *.* TO 'fenceconn'",
+		"GRANT SELECT ON performance_schema.threads TO 'fenceconn'",
 		"CREATE USER 'fencerole'@'%' IDENTIFIED BY 'p'",
 		"GRANT 'fenceconn' TO 'fencerole'@'%'",
 		"SET DEFAULT ROLE ALL TO 'fencerole'@'%'",
@@ -86,6 +87,7 @@ func TestRestoreFence_RealMySQL(t *testing.T) {
 		"fenceapp":  RestoreFencePrivileges,
 		"fenceadm":  {"SYSTEM_VARIABLES_ADMIN", "PROCESS", "REPLICATION_SLAVE_ADMIN"},
 		"fencerole": nil,
+		"fenceop":   {"SELECT on performance_schema.threads"},
 	} {
 		uc, err := NewChecker(userDSN(user))
 		if err != nil {
@@ -96,6 +98,25 @@ func TestRestoreFence_RealMySQL(t *testing.T) {
 		if err != nil || !slices.Equal(got, want) {
 			t.Errorf("%s MissingRestoreFencePrivileges = %v, %v; want %v", user, got, err, want)
 		}
+	}
+
+	scheduler, err := f.GetEventScheduler(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.SetEventScheduler(ctx, scheduler); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := f.SetEventScheduler(ctx, "OFF"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.GetEventScheduler(ctx); err != nil || got != "OFF" {
+		t.Fatalf("event_scheduler = %q, %v; want OFF", got, err)
+	}
+	if n, err := f.DrainEventWorkers(ctx); err != nil || n != 0 {
+		t.Fatalf("drain event workers = %d, %v; want none running", n, err)
 	}
 
 	appConn := open("fenceapp")

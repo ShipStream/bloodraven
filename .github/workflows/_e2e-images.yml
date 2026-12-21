@@ -3,6 +3,22 @@ name: E2E images (reusable)
 
 on:
   workflow_call:
+    inputs:
+      arch:
+        description: >-
+          CPU architecture of the images (amd64|arm64). The images are built
+          natively on a runner of that architecture (arm64:
+          ubuntu-24.04-arm), not cross-built, so the artifact holds what an
+          arm64 node really runs. Consumers must load it on the same
+          architecture (_e2e.yml with the same `arch`).
+        required: false
+        default: amd64
+        type: string
+      artifact:
+        description: "Name of the artifact the images are uploaded as"
+        required: false
+        default: e2e-images
+        type: string
 
 permissions:
   contents: read
@@ -10,12 +26,20 @@ permissions:
 jobs:
   build:
     name: Build E2E images
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+      - name: Check the runner architecture
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: ./.github/scripts/e2e-check-arch.sh runner "$ARCH"
       - name: Build E2E images
         run: make e2e-images
+      - name: Check the image architecture
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: ./.github/scripts/e2e-check-arch.sh images "$ARCH"
       - name: Save E2E images
         run: |
           mkdir -p "$RUNNER_TEMP/e2e-images"
@@ -23,7 +47,7 @@ jobs:
             bloodraven-dashboard:playground bloodraven-dns-webhook:playground -o "$RUNNER_TEMP/e2e-images/e2e-images.tar"
       - uses: actions/upload-artifact@v7
         with:
-          name: e2e-images
+          name: ${{ inputs.artifact }}
           path: ${{ runner.temp }}/e2e-images/e2e-images.tar
           retention-days: 7
           overwrite: true

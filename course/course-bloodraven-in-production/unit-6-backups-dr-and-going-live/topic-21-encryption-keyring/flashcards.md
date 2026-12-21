@@ -5,7 +5,7 @@
 
 **Front:** The keyring phases a site of `playground` can be in
 
-**Back:** Five: `Pending`, `Unsealed`, `Escrowed`, `Sealed`, `Failed` — the CRD enum is `"";Pending;Unsealed;Escrowed;Sealed;Failed`.
+**Back:** Five: `Pending`, `Unsealed`, `Escrowed`, `Sealed`, `Failed` — the CRD enum is `Pending;Unsealed;Escrowed;Sealed;Failed`.
 
 ---
 

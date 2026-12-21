@@ -50,8 +50,12 @@ const (
 
 // fenceMemoEntry records that this process sent the run's fence to the
 // server with @@server_uuid uuid; an entry exists only once it was sent.
+// sentAt is when the last SET super_read_only=ON was sent: a SET is sent
+// again only to a source found writable, so the last one is the fence that
+// paused writes.
 type fenceMemoEntry struct {
-	uuid string
+	uuid   string
+	sentAt time.Time
 }
 
 // runnerPlannedTopology implements PlannedFailoverTopology over a
@@ -92,6 +96,18 @@ type runnerPlannedTopology struct {
 	// reads it for a promotable site that does not answer (§7.3): only a
 	// site whose last answer was read-only is the documented residual.
 	peerAnswers map[string]map[string]bool
+	// drains is, per run, the cohort of the Draining phase's drain of the
+	// source (KillAppConnections): taken at this process's first drain
+	// pass of the run, so a restarted operator takes a new one.
+	drains map[string]*plannedDrain
+}
+
+// plannedDrain is one run's source drain. mu serializes its passes; the
+// facade's mu only guards the map.
+type plannedDrain struct {
+	mu     sync.Mutex
+	source string
+	cohort mysql.DrainCohort
 }
 
 // NewPlannedFailoverTopology returns the production facade over reg. The
@@ -112,6 +128,7 @@ func newRunnerPlannedTopology(reg ManagerRegistry) *runnerPlannedTopology {
 		sourceLoss:          make(map[string]time.Time),
 		rollbackTargetLoss:  make(map[string]time.Time),
 		peerAnswers:         make(map[string]map[string]bool),
+		drains:              make(map[string]*plannedDrain),
 	}
 }
 
@@ -134,10 +151,10 @@ func (p *runnerPlannedTopology) fenceMemoFor(runID string) (fenceMemoEntry, bool
 	return e, ok
 }
 
-func (p *runnerPlannedTopology) noteFenceSent(runID, uuid string) {
+func (p *runnerPlannedTopology) noteFenceSent(runID, uuid string, at time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.fenceMemo[runID] = fenceMemoEntry{uuid: uuid}
+	p.fenceMemo[runID] = fenceMemoEntry{uuid: uuid, sentAt: at}
 }
 
 // forgetRun drops every in-process memo of runID. It is called when the
@@ -155,6 +172,7 @@ func (p *runnerPlannedTopology) forgetRun(runID string) {
 	delete(p.sourceLoss, runID)
 	delete(p.rollbackTargetLoss, runID)
 	delete(p.peerAnswers, runID)
+	delete(p.drains, runID)
 }
 
 // notePeerAnswer records the answer this process just read from site for
@@ -427,12 +445,22 @@ func (p *runnerPlannedTopology) ReleasePlannedFailoverClaim(nn types.NamespacedN
 		return p.ConvertToHold(nn, runID)
 	}
 	snap := p.reg.Snapshot(nn)
-	if !snap.Slot.release(runID, why) {
+	if !snap.Slot.releaseBy(runID, why, ClaimReleaseCallerEngine) {
 		return false
 	}
 	p.forgetRun(runID)
 	if tm := snap.Current; tm != nil {
-		tm.armCrossSiteRetry()
+		// The run ended: a fence hold it left (operator_fence_hold.go) ends
+		// with it. A run that converted to an automation hold keeps it
+		// (ReleaseToHold above) until the hold is acknowledged, which
+		// releases the claim here. A run whose promotion was recorded left
+		// no hold of its own: the promotion took it over
+		// (recordPromotionHolds) and keeps the source demoted until a poll
+		// observes the target, so the release that follows the record
+		// (ReleasePublishing) cannot let a restarted sidecar of the source
+		// clear its fence first.
+		tm.endOwnerHolds(holdOwnerPlanned+runID, "the planned failover run ended")
+		tm.armCrossSiteRetryFor(CrossSiteRetryClaimReleased)
 		tm.logger.Info("planned failover: claim released", "runId", runID, "why", string(why))
 	}
 	return true
@@ -443,11 +471,15 @@ func (p *runnerPlannedTopology) ReleasePlannedFailoverClaim(nn types.NamespacedN
 // comma-separated, as the engine logs them).
 func (p *runnerPlannedTopology) ConvertToHold(nn types.NamespacedName, runID string, sites ...string) bool {
 	snap := p.reg.Snapshot(nn)
-	if !snap.Slot.toHold(runID) {
+	if !snap.Slot.toHoldBy(runID, ClaimReleaseCallerEngine) {
 		return false
 	}
 	p.forgetRun(runID)
 	if tm := snap.Current; tm != nil {
+		// The run is over: a fence it holds stays held, the source demoted,
+		// until the automation hold is acknowledged (or the topology
+		// settles), not until its next pass.
+		tm.leaveOwnerHolds(holdOwnerPlanned + runID)
 		tm.logger.Warn("planned failover: automation held pending acknowledgement", "runId", runID, "sites", strings.Join(sites, ","))
 	}
 	return true
@@ -491,7 +523,9 @@ func (p *runnerPlannedTopology) ManagerAuthority(nn types.NamespacedName) (Plann
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	return PlannedAuthority{ActiveSite: tm.effectiveActiveSiteLocked(), DeploymentActiveSite: tm.deploymentActiveSite,
-		TopologyGeneration: tm.topologyGeneration}, true
+		TopologyGeneration: tm.topologyGeneration, Failover: FailoverRecord{LastFailover: tm.lastFailover,
+			LastFailoverTarget: tm.lastFailoverTarget, PromotionGtidExecuted: tm.promotionGtidExecuted,
+			Sequence: tm.lastFailoverSequence}}, true
 }
 
 // ActiveSite is the current manager's effective active site.
@@ -736,8 +770,8 @@ func (p pooledIdentity) ReadGTIDSnapshot(ctx context.Context) (mysql.GTIDSnapsho
 // that did not answer (the loss window), never "nothing was sent".
 func (p *runnerPlannedTopology) Fence(ctx context.Context, ref PlannedRunRef, sourceServerUUID string) (FenceProof, error) {
 	proof, err := p.fence(ctx, ref, sourceServerUUID)
-	if _, ok := p.fenceMemoFor(ref.RunID); ok {
-		proof.Sent = true
+	if m, ok := p.fenceMemoFor(ref.RunID); ok {
+		proof.Sent, proof.SentAt = true, m.sentAt
 	}
 	return proof, err
 }
@@ -764,6 +798,9 @@ func (p *runnerPlannedTopology) fence(ctx context.Context, ref PlannedRunRef, so
 		if by == FenceUnattributed {
 			return FenceProof{Kind: FenceNotAttributable, Reason: v1beta1.PlannedFailoverReasonAuthorityChanged, SourceServerUUID: id.uuid}, true
 		}
+		// The run's fence is in place (a re-run, or a new process): it is
+		// held again, as when this process sent it.
+		tm.beginOperatorFenceHoldFor(ref.Source, holdOwnerPlanned+ref.RunID)
 		p.noteSourceNotSealed(tm, ref, by)
 		return p.postFenceProof(ctx, tm, ref, id, by), true
 	}
@@ -844,7 +881,7 @@ func (p *runnerPlannedTopology) fence(ctx context.Context, ref PlannedRunRef, so
 	p.hooks.stmt(true, ref.Source, "super_read_only=ON")
 	// Recorded before the statement: a SET whose reply is lost may still
 	// have fenced the source.
-	p.noteFenceSent(ref.RunID, id.uuid)
+	p.noteFenceSent(ref.RunID, id.uuid, tm.clock.Now())
 	setErr := withMySQLSafetyTimeout(ctx, func(c context.Context) error { return sess.SetSuperReadOnly(c, true) })
 	p.hooks.stmt(false, ref.Source, "super_read_only=ON")
 	if setErr != nil {
@@ -854,6 +891,12 @@ func (p *runnerPlannedTopology) fence(ctx context.Context, ref PlannedRunRef, so
 	if err != nil || !after.superReadOnly || after.uuid != id.uuid {
 		return FenceProof{Kind: FenceRetry, Reason: v1beta1.PlannedFailoverReasonFenceFailed, SourceServerUUID: id.uuid}, nil
 	}
+	// From here the run holds its fence on the source: every answer demotes
+	// the source until the promotion is recorded or the run ends
+	// (operator_fence_hold.go). Not before the fence stands: told it is
+	// demoted, the source's sidecar must fence within its fence budget or
+	// kill mysqld.
+	tm.beginOperatorFenceHoldFor(ref.Source, holdOwnerPlanned+ref.RunID)
 	p.sealFencedSource(ctx, tm, ref, src)
 	return p.postFenceProof(ctx, tm, ref, after, FenceByMemo), nil
 }
@@ -970,8 +1013,8 @@ func (p *runnerPlannedTopology) postFenceProof(ctx context.Context, tm *Topology
 // which re-proves authority first.
 func (p *runnerPlannedTopology) ProveFence(ctx context.Context, ref PlannedRunRef, fence v1beta1.PlannedFailoverFenceRecord) (FenceProof, error) {
 	proof, err := p.proveFence(ctx, ref, fence)
-	if _, ok := p.fenceMemoFor(ref.RunID); ok {
-		proof.Sent = true
+	if m, ok := p.fenceMemoFor(ref.RunID); ok {
+		proof.Sent, proof.SentAt = true, m.sentAt
 	}
 	return proof, err
 }
@@ -1025,17 +1068,45 @@ func (p *runnerPlannedTopology) fenceAttribution(runID string, fence *v1beta1.Pl
 }
 
 // appConnectionCounter is the optional count of the sessions a kill pass
-// targets that are still connected (mysql.checker implements it).
+// targets that are still connected (mysql.checker implements it). Only the
+// drain of a Checker without mysql.AppSessionDrainer uses it.
 type appConnectionCounter interface {
 	CountAppConnections(ctx context.Context) (int, error)
 }
 
+// drainFor returns runID's source drain, taking a new cohort when the run
+// has none in this process or names another source.
+func (p *runnerPlannedTopology) drainFor(runID, source string) *plannedDrain {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d := p.drains[runID]
+	if d == nil || d.source != source {
+		d = &plannedDrain{source: source}
+		p.drains[runID] = d
+	}
+	return d
+}
+
 // KillAppConnections drains the fenced source's application sessions and
-// returns how many are still connected after the kill pass (the drain
-// record's remainingConnections), not how many it killed: clients that
-// reconnect at once still count, sessions that went away do not. A server
-// without the count reports the killed count, which is zero only when the
-// pass found no session.
+// returns how many are still connected (the drain record's
+// remainingConnections). It runs one pass of the cohort drain
+// (mysql.DrainAppSessions) on a pinned connection: the cohort is the
+// application sessions the run's first pass found, and remaining counts the
+// cohort sessions still connected, those this pass killed included (KILL is
+// asynchronous), so it is 0 only once every one of them is gone. Sessions
+// that connected after the first pass, Bloodraven's own (program_name
+// bloodraven-operator or bloodraven-sidecar) and server threads are never
+// counted: they cannot write past the fence, and counting them held the
+// write pause for the whole drainTimeout (#392). A server that restarted
+// under the run has ended every cohort session: remaining is 0.
+//
+// An error means the pass could not tell (no pin, no identity, no list, a
+// broken connection): the engine records the remaining count as unknown,
+// never 0.
+//
+// A Checker whose pinned session is not a mysql.AppSessionDrainer (test
+// doubles) gets the drain this had before the cohort: kill every session,
+// then count the ones still connected.
 func (p *runnerPlannedTopology) KillAppConnections(ctx context.Context, ref PlannedRunRef) (int32, error) {
 	tm, err := p.manager(ref.Group)
 	if err != nil {
@@ -1044,16 +1115,59 @@ func (p *runnerPlannedTopology) KillAppConnections(ctx context.Context, ref Plan
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
 		return 0, err
 	}
-	p.hooks.stmt(true, ref.Source, "KILL")
-	killed, err := tm.KillSiteAppConnections(ctx, ref.Source)
-	p.hooks.stmt(false, ref.Source, "KILL")
-	p.noteSourceObserved(ref.RunID, err == nil, tm.clock.Now())
-	if err != nil {
-		return int32(killed), err
-	}
 	src := tm.getSite(ref.Source)
 	if src == nil {
-		return int32(killed), nil
+		return 0, errSiteNotFound
+	}
+	p.hooks.stmt(true, ref.Source, "KILL")
+	remaining, drained, err := p.drainSourcePass(ctx, ref, src.mysql)
+	if !drained {
+		remaining, err = legacyKillAppConnections(ctx, tm, src)
+	}
+	p.hooks.stmt(false, ref.Source, "KILL")
+	p.noteSourceObserved(ref.RunID, err == nil, tm.clock.Now())
+	return remaining, err
+}
+
+// drainSourcePass runs one cohort drain pass on the source. drained is
+// false when the source's pinned session has no drainer; nothing was sent
+// then, and the caller uses the legacy drain.
+func (p *runnerPlannedTopology) drainSourcePass(ctx context.Context, ref PlannedRunRef, c mysql.Checker) (remaining int32, drained bool, err error) {
+	d := p.drainFor(ref.RunID, ref.Source)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	err = withMySQLSafetyTimeout(ctx, func(passCtx context.Context) error {
+		sess, perr := c.PinSession(passCtx)
+		if perr != nil {
+			drained = true
+			return perr
+		}
+		defer func() { _ = sess.Close() }()
+		drainer, ok := sess.(mysql.AppSessionDrainer)
+		if !ok {
+			return nil
+		}
+		drained = true
+		pass, derr := drainer.DrainAppSessions(passCtx, &d.cohort)
+		if derr != nil {
+			return derr
+		}
+		remaining = int32(pass.Remaining)
+		if pass.Complete {
+			remaining = 0
+		}
+		return nil
+	})
+	return remaining, drained, err
+}
+
+// legacyKillAppConnections is the drain for a source Checker without a
+// cohort drainer: one kill pass, then the count of the sessions still
+// connected (the killed count when the Checker cannot count).
+func legacyKillAppConnections(ctx context.Context, tm *TopologyManager, src *siteTracker) (int32, error) {
+	killed, err := tm.KillSiteAppConnections(ctx, src.name)
+	if err != nil {
+		return int32(killed), err
 	}
 	c, ok := src.mysql.(appConnectionCounter)
 	if !ok {
@@ -1146,35 +1260,39 @@ func (p *runnerPlannedTopology) ReadTargetServerUUID(ctx context.Context, ref Pl
 // RecordPlannedPromotion records the confirmed promotion into the
 // topology manager (recordFailover) while the claim is held, once per
 // run, and leaves it on the claim for a replacement manager of this
-// process.
-func (p *runnerPlannedTopology) RecordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) error {
+// process. It returns the number the run's record was given.
+func (p *runnerPlannedTopology) RecordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) (int64, error) {
 	tm, err := p.manager(ref.Group)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
-		return err
+		return 0, err
 	}
-	tm.recordPlannedPromotion(ctx, ref, confirmedAt, watermark)
-	return nil
+	return tm.recordPlannedPromotion(ctx, ref, confirmedAt, watermark), nil
 }
 
-func (tm *TopologyManager) recordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) {
+func (tm *TopologyManager) recordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) int64 {
 	tm.mu.Lock()
 	done := tm.lastPlannedRunRecorded == ref.RunID
 	tm.lastPlannedRunRecorded = ref.RunID
+	seq := tm.lastPlannedRunSequence
 	slot := tm.plannedSlot
 	tm.mu.Unlock()
-	slot.update(ref.RunID, func(c *plannedClaim) { c.promotion = &recordedPromotion{confirmedAt: confirmedAt} })
-	if done {
-		return
+	if !done {
+		slot.update(ref.RunID, func(c *plannedClaim) { c.promotion = &recordedPromotion{confirmedAt: confirmedAt} })
+		// The run fenced its source before it promoted: the first poll
+		// after the promotion takes a source it cannot read as read-only,
+		// as after a maintenance handoff. With the target no longer
+		// debounced (promotionAwaitingPoll), a stale Writable source would
+		// otherwise read as a split brain for FailureThreshold polls.
+		seq = tm.recordPromotion(ctx, confirmedAt, ref.Target, watermark, ref.Source)
+		tm.mu.Lock()
+		tm.lastPlannedRunSequence = seq
+		tm.mu.Unlock()
 	}
-	// The run fenced its source before it promoted: the first poll after
-	// the promotion takes a source it cannot read as read-only, as after a
-	// maintenance handoff. With the target no longer debounced
-	// (promotionAwaitingPoll), a stale Writable source would otherwise read
-	// as a split brain for FailureThreshold polls.
-	tm.recordPromotion(ctx, confirmedAt, ref.Target, watermark, ref.Source)
+	slot.update(ref.RunID, func(c *plannedClaim) { c.promotion = &recordedPromotion{confirmedAt: confirmedAt, sequence: seq} })
+	return seq
 }
 
 // ApplyDNS points DNS at the confirmed target while the claim is held.
@@ -1251,6 +1369,12 @@ func (p *runnerPlannedTopology) NameUnconfirmedTarget(ref PlannedRunRef) error {
 func (tm *TopologyManager) namePlannedTargetUnconfirmed(target string) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
+	if tm.lastFailoverTarget != target {
+		// The record keeps its time, watermark and number and names another
+		// site: beside the durable copies it is a tie by design, not
+		// another process's record (renumberAboveForeignFailover).
+		tm.lastFailoverNameOnly = true
+	}
 	tm.lastFailoverTarget = target
 	tm.statusWriteFailed = true
 	// The retry replays statusRetrySnapshot, which refreshes the failover
@@ -1263,6 +1387,11 @@ func (tm *TopologyManager) namePlannedTargetUnconfirmed(target string) {
 		tm.statusRetrySnapshot = &snap
 	}
 }
+
+// errPlannedNamingSuperseded is NameFencedSource's refusal to name a source
+// over a primary the operator observed after the run started
+// (plannedNamingSupersededLocked).
+var errPlannedNamingSuperseded = errors.New("planned failover: the operator observed another primary since the run started; the source is not named")
 
 // NameFencedSource names the run's own fenced source for the topology
 // manager's re-assert (§6.5) before the claim is released, bound to
@@ -1278,6 +1407,10 @@ func (p *runnerPlannedTopology) NameFencedSource(ref PlannedRunRef, sourceServer
 		return err
 	}
 	tm.mu.Lock()
+	if tm.plannedNamingSupersededLocked(ref.RunID, ref.Source, ref.Target, ref.Start) {
+		tm.mu.Unlock()
+		return errPlannedNamingSuperseded
+	}
 	named := tm.nameFencedSourceLocked(ref.RunID, ref.Source, sourceServerUUID, fenceGtid)
 	tm.mu.Unlock()
 	if !named {
@@ -1306,29 +1439,113 @@ func (p *runnerPlannedTopology) CheckRunClaim(ref PlannedRunRef) error {
 // only when the selected copy carries none is the other copy used, and
 // only if it describes the same event.
 func ownFailoverRecord(fg *v1beta1.MysqlFailoverGroup, rec FailoverRecord, pf *v1beta1.PlannedFailoverStatus) bool {
+	if !recordNamesRunPromotion(rec, pf) {
+		return false
+	}
+	return recordCarriesWatermark(fg, rec, *pf.Fence.GtidSet) == watermarkSame
+}
+
+// watermarkMatch is how a durable record's watermark compares with a set.
+type watermarkMatch int
+
+const (
+	watermarkNone  watermarkMatch = iota // the record carries no watermark
+	watermarkSame                        // it carries the set
+	watermarkOther                       // it carries another set
+)
+
+// recordCarriesWatermark compares the watermark of the selected record rec
+// with want. A watermark a copy carries inline is compared by value
+// (recordWatermark). One the out-of-band record names by reference
+// (PromotionGtidExecutedRefAnnotation, a set too large for the annotation)
+// is compared by the reference's length and SHA-256 against want's text:
+// the run records its fenced set verbatim, so its own record names exactly
+// that text, and no read of the watermark ConfigMap is needed.
+//
+// A matching reference identifies the record (whose it is, and a mismatch
+// to report); it is not evidence that the watermark is durable. The
+// reference is written also when no object holds the set (a ConfigMap of
+// that name that is not the group's, a set the ConfigMap cannot hold), and
+// the object can be deleted after it was written. What ends a run on the
+// strength of a durable watermark asks runRecordDurable, with the payload
+// read.
+func recordCarriesWatermark(fg *v1beta1.MysqlFailoverGroup, rec FailoverRecord, want string) watermarkMatch {
+	if w := recordWatermark(fg, rec); w != "" {
+		if sameGTIDText(w, want) {
+			return watermarkSame
+		}
+		return watermarkOther
+	}
+	ref, ok, err := failoverWatermarkRefFromAnnotations(fg.GetAnnotations())
+	if err != nil || !ok || ref.Binding != failoverWatermarkBinding(rec.LastFailover, rec.LastFailoverTarget) {
+		return watermarkNone
+	}
+	if ref == newFailoverWatermarkRef(FailoverRecord{LastFailover: rec.LastFailover, LastFailoverTarget: rec.LastFailoverTarget,
+		PromotionGtidExecuted: want}) {
+		return watermarkSame
+	}
+	return watermarkOther
+}
+
+// recordNamesRunPromotion reports whether rec could be the run's own
+// failover record by time and target alone: the run's target, not before
+// its promotion intent. Its watermark decides whether it is.
+func recordNamesRunPromotion(rec FailoverRecord, pf *v1beta1.PlannedFailoverStatus) bool {
 	if pf.Promotion == nil || pf.Fence == nil || pf.Fence.GtidSet == nil || rec.LastFailoverTarget != pf.TargetSite {
 		return false
 	}
-	if rec.LastFailover.Before(pf.Promotion.IntentTime.UTC().Truncate(time.Second)) {
+	return !rec.LastFailover.Before(pf.Promotion.IntentTime.UTC().Truncate(time.Second))
+}
+
+// recordWatermark is the watermark of the selected record rec: its own, or,
+// when the selected copy carries none (a set the annotations name by
+// reference, or a status write that tied with the annotation but predates
+// its watermark), the other copy's if that copy is the same event. "" also
+// for a watermark only a reference names: see recordCarriesWatermark.
+func recordWatermark(fg *v1beta1.MysqlFailoverGroup, rec FailoverRecord) string {
+	if rec.PromotionGtidExecuted != "" {
+		return rec.PromotionGtidExecuted
+	}
+	if st := FailoverRecordFromStatus(fg); st.sameEvent(rec) && st.PromotionGtidExecuted != "" {
+		return st.PromotionGtidExecuted
+	}
+	if oob, err := FailoverRecordFromAnnotations(fg.GetAnnotations()); err == nil && oob.sameEvent(rec) {
+		return oob.PromotionGtidExecuted
+	}
+	return ""
+}
+
+// plannedRecordWatermarkMismatch reports whether fg's durable failover
+// record names the run's promotion (recordNamesRunPromotion) but carries a
+// watermark other than the run's fenced set: ownFailoverRecord then refuses
+// it as another writer's. A record without a watermark is not a mismatch.
+// recordedAt is the confirmation time this process recorded the run's
+// promotion with, or zero: a record later than it is a later failover, not
+// the run's event, whatever its target.
+func plannedRecordWatermarkMismatch(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus, recordedAt, now time.Time) bool {
+	if fg == nil || pf == nil {
 		return false
 	}
-	watermark := rec.PromotionGtidExecuted
-	if watermark == "" {
-		// The selected copy carries none (the §5.3 size guard, or a status
-		// write that tied with the annotation but predates its watermark):
-		// the other copy of the same event, if it is one, carries it.
-		if st := FailoverRecordFromStatus(fg); st.sameEvent(rec) && st.PromotionGtidExecuted != "" {
-			watermark = st.PromotionGtidExecuted
-		} else if oob, err := FailoverRecordFromAnnotations(fg.GetAnnotations()); err == nil && oob.sameEvent(rec) {
-			watermark = oob.PromotionGtidExecuted
-		}
+	rec, _, err := EffectiveFailoverRecord(fg, now)
+	if (err != nil && rec.IsZero()) || !recordNamesRunPromotion(rec, pf) {
+		return false
 	}
-	return sameGTIDText(watermark, *pf.Fence.GtidSet)
+	if !recordedAt.IsZero() && rec.LastFailover.UTC().Truncate(time.Second).After(recordedAt.UTC().Truncate(time.Second)) {
+		return false
+	}
+	return recordCarriesWatermark(fg, rec, *pf.Fence.GtidSet) == watermarkOther
 }
 
 // runRecordDurable reports whether the run's own failover record
-// {confirmedAt, target, F} is the durable record of fg (read uncached):
-// the selected record is the same event and carries F.
+// {confirmedAt, target, F} is the durable record of fg, watermark
+// included: the selected record is the same event, and a copy of that
+// event holds F itself. fg must be an uncached read, and a watermark its
+// annotations name by reference must have been read from its ConfigMap and
+// placed in fg (failoverWatermarkStore.Resolve, also uncached) by the
+// caller: a reference alone, however well its digest matches F, is not
+// counted (recordCarriesWatermark), so the answer is evidence that a
+// restart finds the watermark: in status beside the same event, inline in
+// the annotations, or in the ConfigMap as it was just read.
 func runRecordDurable(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus, confirmedAt time.Time, now time.Time) bool {
 	if fg == nil || pf == nil || confirmedAt.IsZero() {
 		return false
@@ -1338,7 +1555,11 @@ func runRecordDurable(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailove
 		return false
 	}
 	want := FailoverRecord{LastFailover: confirmedAt.UTC().Truncate(time.Second), LastFailoverTarget: pf.TargetSite}
-	return rec.sameEvent(want) && ownFailoverRecord(fg, rec, pf)
+	if !rec.sameEvent(want) || !recordNamesRunPromotion(rec, pf) {
+		return false
+	}
+	w := recordWatermark(fg, rec)
+	return w != "" && sameGTIDText(w, *pf.Fence.GtidSet)
 }
 
 // sameGTIDText compares two GTID sets by value, falling back to the text.
@@ -1421,6 +1642,10 @@ func (p *runnerPlannedTopology) Reprove(ctx context.Context, ref PlannedRunRef, 
 			failed, lackOfEvidence = reasonPtr(v1beta1.PlannedFailoverReasonSourceUnfenced), true
 		case ferr == nil && sourceAdvancedPast(id, F, plannedPromotionUUID(pf)):
 			failed, sourceWrote = reasonPtr(v1beta1.PlannedFailoverReasonAuthorityChanged), true
+		default:
+			// The run's fence stands: it is held, in this manager too (a
+			// new process, or a manager that replaced the one that sent it).
+			tm.beginOperatorFenceHoldFor(ref.Source, holdOwnerPlanned+ref.RunID)
 		}
 		if err == nil && pf.Phase == v1beta1.PlannedFailoverPhasePromoting && (!id.readOnly || sourceWrote) {
 			// A second writer this process saw: a confirmation that later
@@ -1797,6 +2022,24 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 		return RollbackResult{}, err
 	}
 	p.hooks.stmt(true, ref.Source, "unfence")
+	// The unfence is a write grant: right before it, no other site's
+	// latest observation may be writable (write_grant_evidence.go). The
+	// peer probe above read them; an observation since (a sidecar's
+	// report or relay, the topology manager's poll) that one turned
+	// writable leaves the source fenced, its hold standing, and the
+	// target's channel as restored above.
+	if others := tm.writableElsewhere(ref.Source); len(others) > 0 {
+		p.hooks.stmt(false, ref.Source, "unfence")
+		tm.logger.Warn("planned failover: rollback leaves the source fenced: another site answers writable",
+			"runId", ref.RunID, "site", ref.Source, "sites", strings.Join(others, ","))
+		res.Outcome = v1beta1.PlannedFailoverOutcomeSourceLeftFenced
+		return res, nil
+	}
+	// Withdraw, then lift: the source's sidecars learn it is no longer
+	// demoted before its fence goes, so none fences the lift again
+	// (operator_fence_hold.go).
+	// Whoever holds it: a lift ends any hold of the site first.
+	tm.endOperatorFenceHoldFor(ref.Source, "", "the planned failover rolls back and unfences the source")
 	unfenceErr := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
 		return errors.Join(sess.SetSuperReadOnly(c, false), sess.SetReadOnly(c, false))
 	})
@@ -1812,7 +2055,7 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	}); err != nil || ro {
 		return res, nil
 	}
-	res.Outcome = v1beta1.PlannedFailoverOutcomeRolledBack
+	res.Outcome, res.Unfenced = v1beta1.PlannedFailoverOutcomeRolledBack, true
 	return res, nil
 }
 
@@ -2424,6 +2667,10 @@ func (tm *TopologyManager) promotePlannedRun(ctx context.Context, p *runnerPlann
 		},
 		statementTimeout: mysqlSafetyProbeTimeout,
 		planned:          true,
+		// The pod the clears made writable, for the record (V8).
+		confirmed: func(probe mysql.IdentityProbe, start, end time.Time) {
+			tm.notePromotionConfirmed(ref.Target, probe, start, end)
+		},
 		// One rotation per run and process: a promotion whose gate is
 		// retried over several passes would otherwise add an empty binary
 		// log file, and up to BinlogRotationTimeout, on every pass.
@@ -2608,6 +2855,14 @@ func (tm *TopologyManager) plannedPreWriteGate(ctx context.Context, p *runnerPla
 	src := tm.getSite(ref.Source)
 	if src == nil {
 		return nil, "", errSiteNotFound
+	}
+	// A safety-net clear of the source's fence that an answer served
+	// before the run's hold may have started can still land: the read
+	// below proves the fence only once every such clear has landed
+	// (Sol-2). Nothing is written by this attempt; the pass is retried.
+	if settled := tm.sourceClearsSettledAt(ref.Source); !wasWritable && tm.clock.Now().Before(settled) {
+		return nil, "", fmt.Errorf("planned failover: a sidecar of the source %q may still clear its fence until %s",
+			ref.Source, settled.UTC().Format(time.RFC3339))
 	}
 	id, err := readSourceIdentity(ctx, pooledIdentity{src.mysql})
 	switch {

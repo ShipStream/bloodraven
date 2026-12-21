@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
 	appsv1 "k8s.io/api/apps/v1"
@@ -31,6 +33,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/metrics"
 	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -88,17 +91,31 @@ type managedTopology struct {
 	// lastCatchUpRefusalSeq is the Seq of the last
 	// PromotionRefusedCandidateBehind Event emitted.
 	lastCatchUpRefusalSeq uint64
+	// lastFenceWaitSeq is the Seq of the last
+	// FailoverAwaitingOldPrimaryFence Event emitted.
+	lastFenceWaitSeq uint64
+	// lastLegacyGrantSeq is the Seq of the last
+	// FailoverLegacyOldPrimaryUnproven Event emitted.
+	lastLegacyGrantSeq uint64
+	// eventOutboxMu guards eventAnnouncedSeq and ownLossAnnounced. Status is
+	// written from the poll loop and from an ordered update's goroutine, so
+	// they have a lock of their own.
+	//
+	// eventAnnouncedSeq is the Seq of the newest topology event outbox entry
+	// announced (TopologyEvents).
+	//
 	// ownLossAnnounced is, by site, the own-loss report the last status
-	// write announced (emitOwnLossEvents). It takes the place of the
+	// write announced (emitTopologyOutboxEvents). It takes the place of the
 	// stored status for the comparison once a write has happened: an
 	// installed CRD from before status.sites[].lostGtid existed prunes the
 	// field, and a comparison with the stored status would then announce
 	// the same report on every write and never resolve it. In memory, so
 	// with such a CRD a report is announced once more after a restart.
-	// Status is written from the poll loop and from an ordered update's
-	// goroutine, so the map has a lock of its own.
-	ownLossAnnouncedMu sync.Mutex
-	ownLossAnnounced   map[string]ownLossAnnouncement
+	// A replacement of this manager starts with a copy of both, with the
+	// outbox it takes over (startManager).
+	eventOutboxMu     sync.Mutex
+	eventAnnouncedSeq uint64
+	ownLossAnnounced  map[string]ownLossAnnouncement
 	// crdDegraded is until when status writes are made with the values
 	// the installed CRD accepted (degradeStatusForOlderCRD), without
 	// trying the current ones first; crdDegradedLogged says the condition
@@ -146,6 +163,11 @@ type TopologyManagerRunner struct {
 	// drift check holds the sites the write path would refuse.
 	rolloutPacing bool
 
+	// beforeActiveSiteAnswer, when set (tests), runs in SidecarActiveSite
+	// between the manager lookup and the call to it: the window in which a
+	// spec edit may replace the manager.
+	beforeActiveSiteAnswer func()
+
 	// deployReconciler is set after the reconciler is created (circular dependency).
 	// Used by the ordered update callback to reconcile a single site's Deployment.
 	deployReconciler DeploymentReconciler
@@ -157,6 +179,12 @@ type TopologyManagerRunner struct {
 	// update goroutines may still be running. Rotation admission consults
 	// them until those goroutines exit (see retireManagerLocked).
 	retiring map[types.NamespacedName][]*managedTopology
+	// unjoined holds every retired manager until joinManagedTopology has
+	// returned for it: an entry leaves retiring once its admission-relevant
+	// work ends, which can be before its bootstrap, archiver or Dragonfly
+	// loop does. stopAll joins these, so the runner's Start returns only
+	// when none of them can act.
+	unjoined map[*managedTopology]struct{}
 	// dragonflyGates holds each group's Dragonfly ownership gate. Entries
 	// are never removed: a gate must outlive every manager that used it,
 	// including one whose stop timed out, so a recreated group cannot get a
@@ -171,9 +199,20 @@ type TopologyManagerRunner struct {
 	// each group held when it last stopped (DST-1), with the UID of the CR
 	// incarnation it belongs to. A replacement of the same incarnation
 	// registered after the retired manager left retiring still receives
-	// it; the timestamp-monotonic carry makes a stale entry harmless.
+	// it; the carry's failover record order makes a stale entry harmless.
 	// Guarded by mu; removed with the group's claim slot.
 	retiredFailover map[types.NamespacedName]retiredFailoverRecord
+	// failoverSequencers holds each group's failover sequencer
+	// (FailoverSequencer), with the UID of the CR incarnation it numbers.
+	// Guarded by mu; removed with the group's claim slot.
+	failoverSequencers map[types.NamespacedName]failoverSequencerEntry
+	// retiredTopologyState is the last retired manager of each group, kept
+	// until a replacement registers, so a replacement that starts only on a
+	// later sync pass (its first start failed) still takes over the
+	// own-loss reports and the unacknowledged topology event outbox
+	// (carryOwnLossReports). Guarded by mu; removed when a manager
+	// registers or the group is deleted.
+	retiredTopologyState map[types.NamespacedName]*managedTopology
 	// incarnations is the CR UID each group's claim slot and retired record
 	// belong to. Guarded by mu; removed with the group's claim slot.
 	incarnations map[types.NamespacedName]types.UID
@@ -186,9 +225,17 @@ type TopologyManagerRunner struct {
 
 	// reservationMu guards rotationReservations, each group's admitted but
 	// not yet finished keyring rotations, and orders them against manager
-	// registration. Taken before mu. See ReserveKeyringRotation.
+	// registration. Taken before mu. See ReserveKeyringRotation. Each set
+	// carries the CR incarnation whose manager admitted it.
 	reservationMu        sync.Mutex
-	rotationReservations map[types.NamespacedName][]string
+	rotationReservations map[types.NamespacedName]rotationReservationSet
+	// followerKeyRequests is each group's follower InnoDB master key
+	// requests from the encryption reconciler (SetFollowerKeyRequests):
+	// followers it holds unsealed for a missing key, and replicas it
+	// rotates, with the CR incarnation they were computed for. Handed to
+	// every manager of that incarnation the group starts. Guarded by mu;
+	// removed when the group is deleted.
+	followerKeyRequests map[types.NamespacedName]followerKeyRequestSets
 	// startFailures tracks groups whose topology manager failed to start,
 	// and lastStartWarning when each was last warned about; both drive the
 	// rate-limited TopologyManagerStartFailed Event. Guarded by mu.
@@ -202,6 +249,11 @@ type TopologyManagerRunner struct {
 	// Degraded.
 	refusalMu sync.Mutex
 	refusals  map[types.NamespacedName]map[string]groupRefusal
+
+	// leadershipHeldSince is the leader lease's last holder write
+	// (SetLeadershipCheck), handed to every manager for the emergency
+	// promotion's leadership check; nil without leader election.
+	leadershipHeldSince func() time.Time
 }
 
 // NewTopologyManagerRunner creates a new runner.
@@ -236,6 +288,19 @@ func (r *TopologyManagerRunner) PlannedClaimHeld(nn types.NamespacedName) bool {
 func (r *TopologyManagerRunner) PlannedHoldHeld(nn types.NamespacedName) bool {
 	_, held := r.PlannedTopology().HeldHoldClaim(nn)
 	return held
+}
+
+// ActiveSiteSample returns nn's topology manager's latest sample of the
+// site it names active (TopologyManager.ActiveSiteSample), and false when
+// no manager runs for nn or it has none.
+func (r *TopologyManagerRunner) ActiveSiteSample(nn types.NamespacedName) (ActiveSiteSample, bool) {
+	r.mu.RLock()
+	mt := r.managers[nn]
+	r.mu.RUnlock()
+	if mt == nil || mt.tm == nil {
+		return ActiveSiteSample{}, false
+	}
+	return mt.tm.ActiveSiteSample()
 }
 
 // SetDragonflyUpgradePaused sets the Dragonfly manager's upgrade pause
@@ -287,8 +352,28 @@ func (r *TopologyManagerRunner) EnqueueDragonflyFollowUp(nn types.NamespacedName
 	if df == nil {
 		return false
 	}
-	df.Enqueue(activeSite, previousSite)
+	// Ordered by the number of the record that names activeSite, when the
+	// manager holds one: a later failover elsewhere then supersedes the
+	// follow-up whatever the clocks say.
+	var seq int64
+	r.mu.RLock()
+	mt := r.managers[nn]
+	r.mu.RUnlock()
+	if mt != nil && mt.tm != nil {
+		seq = mt.tm.failoverSequenceFor(activeSite)
+	}
+	df.EnqueueFor(activeSite, previousSite, seq)
 	return true
+}
+
+// noteDragonflyPromotion tells the group's Dragonfly manager of a promotion
+// record another writer of this process stored (the planned failover's
+// takeover), so its next request does not count that record as made after
+// it.
+func (r *TopologyManagerRunner) noteDragonflyPromotion(nn types.NamespacedName, ref v1beta1.DragonflyPromotionRef) {
+	if df := r.dragonflyManager(nn); df != nil {
+		df.notePromotionRecord(ref)
+	}
 }
 
 // ClaimPlannedFailover asks the group's topology manager for the
@@ -360,11 +445,18 @@ func (r *TopologyManagerRunner) slotLocked(nn types.NamespacedName) *PlannedClai
 	return slot
 }
 
+// failoverSequencerEntry is a group's failover sequencer and the CR
+// incarnation it numbers.
+type failoverSequencerEntry struct {
+	uid types.UID
+	seq *FailoverSequencer
+}
+
 // retiredFailoverRecord is a stashed retired-manager failover record and
 // the CR incarnation it belongs to.
 type retiredFailoverRecord struct {
 	uid types.UID
-	rec FailoverRecord
+	rec RetiredFailoverRecord
 }
 
 // sameIncarnation reports whether two CR UIDs may be the same incarnation
@@ -465,13 +557,24 @@ func (r *TopologyManagerRunner) NeedLeaderElection() bool {
 
 // Start implements manager.Runnable. It discovers MysqlFailoverGroup resources,
 // starts a TopologyManager per group, and re-syncs periodically.
+//
+// When ctx ends it returns only once no goroutine it started, directly or
+// through its managers, can act any more (stopAll). The operator releases
+// its leader Lease on a stop only after Start has returned, so a new
+// leader never runs beside this one's goroutines. A request they already
+// sent may still complete on its server, as after a crash.
 func (r *TopologyManagerRunner) Start(ctx context.Context) error {
 	r.mu.Lock()
 	r.leaderContext = ctx
 	r.mu.Unlock()
 	r.logger.Info("topology manager runner starting")
+	var leasesDone chan struct{}
 	if r.deploymentLeases != nil {
-		go r.deploymentLeases.run(ctx, r.logger)
+		leasesDone = make(chan struct{})
+		go func() {
+			defer close(leasesDone)
+			r.deploymentLeases.run(ctx, r.logger)
+		}()
 	}
 
 	// Initial sync.
@@ -487,6 +590,10 @@ func (r *TopologyManagerRunner) Start(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			r.stopAll()
+			if leasesDone != nil {
+				<-leasesDone
+			}
+			r.logger.Info("topology manager runner stopped")
 			return nil
 		case <-ticker.C:
 			if err := r.sync(ctx); err != nil {
@@ -651,7 +758,27 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 		upgradePaused := dragonflyUpgradeInFlight(dragonflyUpgradeStatus(fg))
 
 		recreated := live && !sameIncarnation(existing.uid, fg.UID)
-		if live && existing.cfg.Equal(cfg) && !recreated {
+		// The group records another failover than the one the manager holds
+		// a watermark hold for (retryPromotionWatermark): the manager is
+		// started again from the group, as after a configuration change.
+		rehydrate := live && existing.tm != nil && existing.tm.RehydrationRequested() != ""
+		if live && existing.tm != nil && !recreated && (needsPrimaryObservation(fg) || !existing.cfg.Equal(cfg)) {
+			view := fg.DeepCopy()
+			if r.apiReader != nil {
+				if err := r.apiReader.Get(ctx, nn, view); err != nil {
+					r.logger.Warn("could not check primary observation hold", "fg", nn.String(), "error", err)
+					continue
+				}
+			}
+			if !sameIncarnation(existing.uid, view.UID) {
+				continue
+			}
+			if err := r.armPrimaryObservation(ctx, existing.tm, view); err != nil {
+				r.logger.Warn("could not persist primary observation hold", "fg", nn.String(), "error", err)
+				continue
+			}
+		}
+		if live && existing.cfg.Equal(cfg) && !recreated && !rehydrate {
 			existing.tm.SetAutoBootstrapSuppressed(suppress)
 			existing.tm.SetInitRestoreSeed(initRestoreSeedSite(fg))
 			if initRestoreReadyStale(fg) {
@@ -666,6 +793,7 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			// After the reclone request: a hold it wants is claimed.
 			existing.tm.SetCloneHeldSites(cloneHeldSites(fg))
 			existing.tm.SetResealSites(resealSites(fg))
+			r.syncFenceFailureRemovals(ctx, nn, fg, existing.tm)
 			// Detect spec drift for ordered rolling updates.
 			r.checkSpecDrift(ctx, fg, existing.tm)
 			// The running manager is now current for this generation: an
@@ -684,6 +812,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			case recreated:
 				r.logger.Info("group recreated, restarting topology manager", "fg", nn,
 					"previousUid", string(existing.uid), "uid", string(fg.UID))
+			case rehydrate && existing.cfg.Equal(cfg):
+				r.logger.Warn("the group's failover record is not the one the topology manager holds; restarting the manager from the group",
+					"fg", nn, "reason", existing.tm.RehydrationRequested())
 			case live:
 				r.logger.Info("config changed, restarting topology manager", "fg", nn)
 			default:
@@ -747,17 +878,39 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 	}
 	r.reservationMu.Unlock()
 	r.mu.Lock()
+	// Every manager of a deleted group, the retiring ones too: the group's
+	// follower key series are dropped once none of them can record an
+	// outcome any more (clearDeletedGroupFollowerKeyMetrics).
+	deletedGroups := make(map[types.NamespacedName][]*managedTopology)
 	for nn, mt := range r.managers {
 		if _, ok := seen[nn]; !ok {
 			r.logger.Info("stopping topology manager for deleted fg", "fg", nn)
 			r.retireManagerLocked(nn, mt)
 			stopping = append(stopping, mt)
+			deletedGroups[nn] = r.deletedGroupManagersLocked(nn)
+		}
+	}
+	for nn := range r.retiredTopologyState {
+		if _, ok := seen[nn]; !ok && r.managers[nn] == nil {
+			// A deleted group with no registered manager (its last one
+			// retired, its replacement failed to start): its series are
+			// dropped as well, once, with the managers it still has.
+			if _, scheduled := deletedGroups[nn]; !scheduled {
+				deletedGroups[nn] = r.deletedGroupManagersLocked(nn)
+			}
+			delete(r.retiredTopologyState, nn)
+		}
+	}
+	for nn := range r.followerKeyRequests {
+		if _, ok := seen[nn]; !ok {
+			delete(r.followerKeyRequests, nn)
 		}
 	}
 	for nn := range r.plannedClaims {
 		if _, ok := seen[nn]; !ok && r.managers[nn] == nil && len(r.retiring[nn]) == 0 {
 			delete(r.plannedClaims, nn)
 			delete(r.retiredFailover, nn)
+			delete(r.failoverSequencers, nn)
 			delete(r.incarnations, nn)
 		}
 	}
@@ -765,6 +918,13 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 	for _, mt := range stopping {
 		stopManagedTopology(mt)
 		clearManagedSiteGauges(mt.tm)
+		// The group is gone: its fence gate counter goes too (V27, Sol-11).
+		if mt.tm != nil {
+			metrics.DeleteFenceGateGroup(mt.tm.metricsGroup())
+		}
+	}
+	for nn, managers := range deletedGroups {
+		r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
 	}
 	r.pruneStartFailures(seen)
 	r.pruneGroupRefusals(seen)
@@ -822,6 +982,14 @@ func (r *TopologyManagerRunner) handleRecloneAnnotation(ctx context.Context, fg 
 		return
 	}
 	req := parseRecloneAnnotation(raw)
+	// The cached group can still carry an annotation the previous leader
+	// removed when its clone finished: a leader handover takes about a
+	// second, which a lagging watch can outlast. A request this manager has
+	// not queued yet is confirmed with an uncached read before it is acted
+	// on (queued, or rejected and removed).
+	if !tm.recloneQueued(req.Site) && !r.recloneAnnotationCurrent(ctx, fg, nn, raw) {
+		return
+	}
 	if err := validateRecloneRequest(fg, req); err != nil {
 		r.logger.Warn("reclone annotation rejected", "fg", nn, "value", raw, "error", err.Error())
 		if r.recorder != nil {
@@ -863,6 +1031,22 @@ func (r *TopologyManagerRunner) handleRecloneAnnotation(ctx context.Context, fg 
 				"admin requested CLONE INSTANCE of site %q", req.Site)
 		}
 	}
+}
+
+// recloneAnnotationCurrent reports whether an uncached read of the group
+// finds the same incarnation with the same reclone annotation value raw.
+// A read that fails defers the request to the next sync.
+func (r *TopologyManagerRunner) recloneAnnotationCurrent(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, raw string) bool {
+	reader := client.Reader(r.client)
+	if r.apiReader != nil {
+		reader = r.apiReader
+	}
+	var fresh v1beta1.MysqlFailoverGroup
+	if err := reader.Get(ctx, nn, &fresh); err != nil {
+		r.logger.Warn("could not confirm the reclone annotation; deferring it to the next sync", "fg", nn, "error", err)
+		return false
+	}
+	return fresh.UID == fg.UID && fresh.GetAnnotations()[v1beta1.RecloneAnnotation] == raw
 }
 
 // withdrawRemovedReclone cancels a reclone queued from the reclone
@@ -1075,8 +1259,11 @@ func (r *TopologyManagerRunner) specDriftDetail(ctx context.Context, reader clie
 			r.logger.Warn("could not check storage restart request", "site", site.Name, "error", err)
 			return specDriftSnapshot{}, false
 		}
+		// A Deployment another renderer wrote may also carry a value of an
+		// input the hash only covers off its default (#315).
 		renderDrift := deploy.Annotations[v1beta1.SpecHashAnnotation] != ComputeSpecHash(fg, site, secretDigest, pitr) ||
-			deploy.Annotations[v1beta1.PITRRenderAnnotation] != pitr.Canonical()
+			deploy.Annotations[v1beta1.PITRRenderAnnotation] != pitr.Canonical() ||
+			(renderedByOther(deploy) && legacyPodTemplateDrift(fg, site, deploy) != "")
 		remount := restart != "" && restart != deploy.Spec.Template.Annotations[v1beta1.StorageRestartAnnotation]
 		if renderDrift || remount {
 			if rolloutHoldsSite(r.rolloutPacing, fg, site.Name, deploy) {
@@ -1249,8 +1436,61 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		return err
 	}
 
-	r.restoreFailoverState(tm, fg, nn)
+	if plannedView == nil {
+		// sync verified the predecessor before retiring it. Retain its
+		// hold across a failed second read without arming from the cache.
+		if prev != nil && prev.tm != nil && sameIncarnation(prev.uid, fg.UID) {
+			prev.tm.mu.RLock()
+			tm.awaitingPrimaryObservation = prev.tm.awaitingPrimaryObservation
+			prev.tm.mu.RUnlock()
+		} else {
+			tm.awaitingPrimaryObservation = true
+		}
+	} else if !sameIncarnation(fg.UID, plannedView.UID) {
+		for _, c := range siteMySQL {
+			c.Close()
+		}
+		return fmt.Errorf("group %s was recreated during manager start", nn)
+	}
+	observationView := plannedView
+	if observationView == nil {
+		uid := fg.UID
+		tm.clearPrimaryObservation = func(ctx context.Context, observed bool) (bool, error) {
+			return r.clearPrimaryObservation(ctx, nn, uid, observed)
+		}
+	} else if err := r.BindPrimaryObservation(ctx, tm, observationView); err != nil {
+		for _, c := range siteMySQL {
+			c.Close()
+		}
+		return err
+	}
+
+	if err := r.restoreFailoverStateFrom(ctx, tm, failoverRestoreSource(fg, plannedView), nn); err != nil {
+		for _, c := range siteMySQL {
+			c.Close()
+		}
+		return err
+	}
 	r.restorePlannedFailoverState(tm, plannedView, nn)
+	// A manager that replaces another in this process (a spec edit) takes
+	// over its fence gate: the coverage start, every contact, pod and
+	// failure, and a publication in progress. Without it, every spec edit
+	// would start a cold gate (plans/final.md §4.3h).
+	if prev != nil && prev.tm != nil && sameIncarnation(prev.uid, fg.UID) {
+		tm.inheritFenceGate(prev.tm)
+	}
+	// The fence gate's lookup of a silent witness pod (V9): an uncached
+	// GET, NotFound meaning the pod is gone.
+	if r.clientset != nil {
+		pods := r.clientset.CoreV1().Pods(fg.Namespace)
+		tm.SetPodGoneLookup(func(ctx context.Context, pod string) (bool, error) {
+			_, err := pods.Get(ctx, pod, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			return false, err
+		})
+	}
 	if plannedView == nil && prev != nil {
 		// The uncached read failed, so nothing re-derived the planned
 		// naming; the predecessor's live naming (a source a run left
@@ -1306,13 +1546,54 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 			"fg", nn, "site", site.Name, "divergentGtid", site.DivergentGtid, "divergentTransactionCount", count,
 			"detectedBy", site.DivergenceDetectedBy, "comparedTo", site.DivergenceComparedTo)
 	}
-	if prev != nil {
-		// A manager replaced in this process (a spec or credential change)
-		// hands over its own-loss reports: they are newer than the status
-		// read above and carry their kind, and with them how often the
-		// automatic reclone of a reported site has failed, so the
-		// replacement does not clone again at once.
-		tm.carryOwnLossReports(prev.tm)
+	// A manager replaced in this process (a spec or credential change)
+	// hands over its own-loss reports and unacknowledged topology event
+	// outbox: they are newer than the status read above and carry their
+	// kind, and with them how often the automatic reclone of a reported
+	// site has failed, so the replacement does not clone again at once.
+	// Also the transitions no status write announced, and what was
+	// announced, so they are announced once. A replacement that starts on
+	// a later pass (its first start failed) takes them from the retired
+	// manager of the same incarnation.
+	carryFrom := prev
+	if carryFrom == nil {
+		r.mu.RLock()
+		if old := r.retiredTopologyState[nn]; old != nil && sameIncarnation(old.uid, fg.UID) {
+			carryFrom = old
+		}
+		r.mu.RUnlock()
+	}
+	var ownLossAnnounced map[string]ownLossAnnouncement
+	var eventAnnouncedSeq uint64
+	if carryFrom != nil {
+		tm.carryOwnLossReports(carryFrom.tm)
+		ownLossAnnounced, eventAnnouncedSeq = carryFrom.eventAnnouncedCopy()
+		// The follower fences it owes, among them a keyring rotation it
+		// aborted when it retired: the server may still be rotating. Only
+		// within the incarnation: a group deleted and created again under
+		// the same name starts its keyring lifecycle over, and the old
+		// object's obligation would refuse its pod rolls. The fence audit
+		// still raises any fence left down, once no rotation runs.
+		if sameIncarnation(carryFrom.uid, fg.UID) {
+			tm.carryFollowerKeyFences(carryFrom.tm)
+		}
+	}
+	// A clone failure that still stands keeps standing: a manager replaced
+	// in this process hands over its own (newer than the status read
+	// above, and absent when it resolved the failure); a new process
+	// restores status.bootstrapFailure from the same uncached view as
+	// failover state. The informer can predate a bootstrap-only write.
+	if carryFrom != nil {
+		if tm.carryBootstrapFailure(carryFrom.tm) {
+			r.logger.Info("carried the standing bootstrap failure over to the new topology manager", "fg", nn)
+		}
+	} else if rec := failoverRestoreSource(fg, plannedView).Status.BootstrapFailure; rec != nil {
+		if tm.RestoreBootstrapFailure(rec) {
+			r.logger.Info("restored bootstrap failure from CR status", "fg", nn, "site", rec.Site, "source", rec.Source)
+		} else {
+			r.logger.Info("did not restore the recorded bootstrap failure: its target is no longer configured",
+				"fg", nn, "site", rec.Site)
+		}
 	}
 
 	tmCtx, cancel := context.WithCancel(ctx)
@@ -1327,17 +1608,46 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		if current == nil || current.tm != tm {
 			return
 		}
-		err := r.updateCRStatus(tmCtx, nn, snap)
+		err := r.updateCRStatusFor(tmCtx, nn, snap, current)
 		tm.mu.Lock()
 		tm.statusWriteFailed = err != nil || tm.deploymentEpoch != snap.DeploymentEpoch || tm.topologyGeneration != snap.TopologyGeneration
 		tm.mu.Unlock()
+		// The write may have landed beside another process's record.
+		tm.checkForeignFailover(tmCtx, true)
 	}
-	// BootstrapStatusCallback updates only the Bootstrapping condition so that
-	// unrelated conditions set by the most recent Poll cycle (Degraded,
-	// ReplicationBroken, Updating, ...) are not clobbered by a partially
-	// populated snapshot from the async bootstrap goroutine.
-	tm.BootstrapStatusCallback = func(phase, errMsg, source string) {
-		r.updateBootstrappingCondition(ctx, nn, tm.AppliedGeneration(), phase, errMsg, source)
+	managerUID := fg.UID
+	tm.readDurableGroup = func(ctx context.Context) (*v1beta1.MysqlFailoverGroup, error) {
+		if r.LeaderContext().Err() != nil {
+			return nil, nil
+		}
+		// Uncached: the informer may not have the late write yet.
+		var reader client.Reader = r.client
+		if r.apiReader != nil {
+			reader = r.apiReader
+		}
+		var fresh v1beta1.MysqlFailoverGroup
+		if err := reader.Get(ctx, nn, &fresh); err != nil {
+			return nil, err
+		}
+		if !sameIncarnation(managerUID, fresh.UID) {
+			return nil, nil
+		}
+		return &fresh, nil
+	}
+	// BootstrapStatusCallback updates only the Bootstrapping condition and
+	// status.bootstrapFailure so that unrelated conditions set by the most
+	// recent Poll cycle (Degraded, ReplicationBroken, Updating, ...) are
+	// not clobbered by a partially populated snapshot from the async
+	// bootstrap goroutine. A manager that is no longer the group's writes
+	// nothing: its successor carried its standing failure over.
+	tm.BootstrapStatusCallback = func(view BootstrapView) error {
+		r.mu.RLock()
+		current := r.managers[nn]
+		r.mu.RUnlock()
+		if current == nil || current.tm != tm {
+			return errBootstrapWriterRetired
+		}
+		return r.updateBootstrappingCondition(ctx, nn, current, tm.AppliedGeneration(), view)
 	}
 	tm.RecloneCompleteCallback = func(completeCtx context.Context, site string, outcome RecloneOutcome) error {
 		// Record the outcome on the restore queue first: once the
@@ -1361,11 +1671,35 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		tm.PodReady = func(probeCtx context.Context, siteName string) (PodReadiness, error) {
 			return r.deployReconciler.SitePodReadiness(probeCtx, nn, siteName)
 		}
+		// The restore target of a planned pre-flush comes from a fresh,
+		// uncached read of this incarnation of the group, as the
+		// Deployment write that follows renders from one.
+		tm.PreflushRestore = func(readCtx context.Context, siteName string) (internalmysql.DirtyPageRestore, error) {
+			reader := r.apiReader
+			if reader == nil {
+				reader = r.client
+			}
+			var fresh v1beta1.MysqlFailoverGroup
+			if err := reader.Get(readCtx, nn, &fresh); err != nil {
+				return internalmysql.DirtyPageRestore{}, err
+			}
+			if fresh.UID != groupUID {
+				return internalmysql.DirtyPageRestore{}, errors.New("failover group was replaced")
+			}
+			return configuredDirtyPageSettings(&fresh, siteName)
+		}
 		if guard, ok := r.deployReconciler.(KeyringRollGuard); ok {
 			tm.KeyringRollRefusal = func(checkCtx context.Context, siteName string) error {
 				return guard.SiteKeyringRollRefusal(checkCtx, nn, siteName)
 			}
 		}
+	}
+
+	// The alerted restart-cost series start at zero, so an alert's first
+	// event is an increase. clearManagedSiteGauges deletes them with the
+	// site's other series when this manager stops.
+	for _, site := range fg.Spec.Sites {
+		metrics.InitRestartCostSeries(fg.Namespace, fg.Name, site.Name)
 	}
 
 	var dfMgr *DragonflyManager
@@ -1384,10 +1718,12 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 	// executes it between Ticks, so a stalled old master (a takeover, then
 	// a fallback that waits behind it) never holds up the MySQL poll.
 	if dfMgr != nil {
-		tm.EmergencyFailoverCallback = emergencyDragonflyCallback(dfMgr)
+		tm.EmergencyFailoverCallback = emergencyDragonflyCallback(dfMgr, tm)
 	}
 
-	archiver := r.newPITRArchiverPoller(ctx, fg, nn, buildSidecarClients(fg), prev)
+	sidecars := buildSidecarClients(fg)
+	archiver := r.newPITRArchiverPoller(ctx, fg, nn, sidecars, prev)
+	sealer := r.newBinlogSealWorker(fg, tm, siteMySQL, sidecars)
 	archiver.awaitingRollout = tm.SitesAwaitingRollout
 	archiver.rolloutKnown = tm.specDriftComputed
 	// A reclone waits, bounded, for its recipient's sidecar to archive the
@@ -1432,21 +1768,25 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		archiver:     archiver,
 		archiverDone: archiverDone,
 		dragonfly:    dfMgr,
+
+		ownLossAnnounced:  ownLossAnnounced,
+		eventAnnouncedSeq: eventAnnouncedSeq,
 	})
 
 	go func() {
 		defer close(done)
 		r.logger.Info("starting topology manager", "fg", nn)
 		tm.Run(tmCtx)
-		for i := range siteMySQL {
-			siteMySQL[i].Close()
-		}
 		r.logger.Info("topology manager stopped", "fg", nn)
 	}()
+	go closeSiteConnectionsAfterWork(done, tm, siteMySQL)
 
 	go func() {
 		defer close(archiverDone)
+		var workers sync.WaitGroup
+		workers.Go(func() { sealer.run(tmCtx) })
 		archiver.Run(tmCtx)
+		workers.Wait()
 	}()
 
 	if dfMgr != nil {
@@ -1494,7 +1834,19 @@ func (r *TopologyManagerRunner) newPITRArchiverPoller(ctx context.Context, fg *v
 		r.notePITRArchiveReadFailed(nn, p, readErr)
 	}
 	p.uid = fg.UID
-	p.rolloutRenders = pitrRendersArchiver(r.renderedPITR(ctx, fg))
+	p.setRenderView(r.pitrRenderView(ctx, fg))
+	p.refreshRenderView = func(ctx context.Context) (pitrArchiveRenderView, bool) {
+		if r.client == nil {
+			return pitrArchiveRenderView{}, false
+		}
+		var cur v1beta1.MysqlFailoverGroup
+		if err := r.client.Get(ctx, nn, &cur); err != nil || (p.uid != "" && cur.UID != p.uid) {
+			// Keep the last view; the status writer refreshes it too.
+			return pitrArchiveRenderView{}, false
+		}
+		view := r.pitrRenderView(ctx, &cur)
+		return view, view.listed
+	}
 	for site, st := range lastGood {
 		p.lastGood[site] = st
 	}
@@ -1514,9 +1866,17 @@ func (r *TopologyManagerRunner) newPITRArchiverPoller(ctx context.Context, fg *v
 // the Dragonfly manager to follow a MySQL emergency failover. It only
 // queues the request (DragonflyManager.Enqueue, which never blocks), so the
 // MySQL poll never waits for the cache.
-func emergencyDragonflyCallback(dfMgr *DragonflyManager) func(context.Context, string, string) {
+//
+// The request carries the number of the failover record the manager has
+// just recorded for target, so the Dragonfly manager orders it against
+// later decisions by number (supersededPromotionRequest).
+func emergencyDragonflyCallback(dfMgr *DragonflyManager, tm *TopologyManager) func(context.Context, string, string) {
 	return func(_ context.Context, target, oldPrimary string) {
-		dfMgr.Enqueue(target, oldPrimary)
+		var seq int64
+		if tm != nil {
+			seq = tm.failoverSequenceFor(target)
+		}
+		dfMgr.EnqueueFor(target, oldPrimary, seq)
 	}
 }
 
@@ -1534,6 +1894,22 @@ func emergencyDragonflyCallback(dfMgr *DragonflyManager) func(context.Context, s
 // status is exactly the CooldownViolated(restart) window the simulator
 // reproduces.
 func (r *TopologyManagerRunner) restoreFailoverState(tm *TopologyManager, fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName) {
+	ctx, cancel := context.WithTimeout(context.Background(), failoverStateWriteTimeout)
+	defer cancel()
+	if err := r.restoreFailoverStateFrom(ctx, tm, fg, nn); err != nil {
+		r.logger.Error("failover record not restored", "fg", nn.String(), "error", err)
+	}
+}
+
+// restoreFailoverStateFrom is restoreFailoverState with the start's
+// context. A watermark the out-of-band record names by reference is read
+// from its ConfigMap first: a read the API server failed is an error (the
+// start is retried, since restoring without the watermark would judge
+// candidates by an older one), and a ConfigMap that is missing or does not
+// match holds automatic promotion (restoreFailoverRecordFrom) and is
+// announced with a PromotionWatermarkUnavailable Warning.
+func (r *TopologyManagerRunner) restoreFailoverStateFrom(ctx context.Context, tm *TopologyManager, fg *v1beta1.MysqlFailoverGroup,
+	nn types.NamespacedName) error {
 	tm.deploymentLeases = r.deploymentLeases
 	// Wire the store before anything can promote. The annotations it writes
 	// are the second durable copy of the record below, on an API path that
@@ -1542,19 +1918,136 @@ func (r *TopologyManagerRunner) restoreFailoverState(tm *TopologyManager, fg *v1
 	if reader == nil {
 		reader = r.client
 	}
-	tm.SetFailoverStateRecorder(NewAnnotationFailoverStateRecorder(r.client, reader, nn))
-	tm.restoreFailoverRecordFrom(fg, nn, r.logger)
+	// Bound to the incarnation the manager is started for: a manager that
+	// outlives its group never writes its record to a group created again
+	// under the name.
+	tm.SetFailoverStateRecorder(NewAnnotationFailoverStateRecorderFor(r.client, reader, nn, fg.UID, tm.clock))
+	tm.SetFailoverSequencer(r.failoverSequencerFor(nn, fg.UID))
+	view, watermarkErr := fg, error(nil)
+	if r.client != nil {
+		store := newFailoverWatermarkStore(r.client, reader)
+		readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
+		view, watermarkErr = store.Resolve(readCtx, fg)
+		cancel()
+		if watermarkErr != nil && !errors.Is(watermarkErr, errFailoverWatermarkUnavailable) {
+			return fmt.Errorf("read the promotion watermark of %s: %w", nn, watermarkErr)
+		}
+		uid := fg.UID
+		tm.resolvePromotionWatermark = func(ctx context.Context, event FailoverRecord) (string, bool, error) {
+			return resolvePromotionWatermark(ctx, reader, store, nn, uid, event, tm.clock.Now())
+		}
+	}
+	tm.restoreFailoverRecordFrom(view, nn, r.logger, watermarkErr)
+	if why := tm.PromotionWatermarkUnavailable(); why != "" && r.recorder != nil {
+		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventPromotionWatermarkUnavailable,
+			"The promotion watermark of the last failover (to %s) cannot be read: %s. No site is promoted automatically until it can be, "+
+				"or until a planned failover records a new one", tm.promotionWatermarkEvent.LastFailoverTarget, why)
+	}
+	// The emergency promotion attempt markers (emergency_attempt.go): wired
+	// before anything can promote, and every marker a predecessor left read
+	// uncached, so the first poll resolves it and, until then, its
+	// candidate is a possible writer. A store that cannot be read leaves
+	// the markers unknown: the manager runs (it answers its sidecars) but
+	// holds every decision an unresolved attempt holds, automatic
+	// failover included, and every poll reads the stores again (not
+	// knowing a marker could let the re-assert lift the old primary beside
+	// a candidate that took writes).
+	if r.client != nil {
+		tm.SetAttemptStore(NewAPIAttemptStore(r.client, reader, nn, fg.UID), attemptLeaderIdentity())
+		tm.SetAttemptEvents(r.recorder, fg)
+		if r.leadershipHeldSince != nil {
+			tm.SetLeadershipHeldSince(r.leadershipHeldSince)
+		}
+		readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
+		// An error is recorded on the manager (attemptsUnknown), logged
+		// and raised as an Event there.
+		_ = tm.RestoreAttempts(readCtx)
+		cancel()
+	}
+	return nil
+}
+
+// SetLeadershipCheck wires the leader lease's last holder write
+// (leaderlease.Lock.HeldSince) into every manager started after it: an
+// emergency promotion sends its clears only while they end before the
+// lease's renew deadline. Call once at startup, before the manager starts
+// groups.
+func (r *TopologyManagerRunner) SetLeadershipCheck(heldSince func() time.Time) {
+	r.leadershipHeldSince = heldSince
+}
+
+// resolvePromotionWatermark reads the group uncached and returns the
+// watermark of event from its durable copies: the watermark and ok=true
+// when the group still records event (an empty watermark when no copy
+// carries or names one any more, which is how an administrator gives a
+// lost watermark up: the status copy's then stands in, as for a record
+// that never had one); an error while the reference event's record names
+// cannot be honoured.
+//
+// ok=false with a nil error says the manager's record is not the group's
+// any more: the object of that name is another incarnation (uid), or it
+// records another event. That answers nothing about a watermark: the
+// caller keeps its hold and has the manager started again from the group
+// (retryPromotionWatermark), which installs the authority and the
+// watermark, or the hold, of the record the group holds now.
+func resolvePromotionWatermark(ctx context.Context, reader client.Reader, store *failoverWatermarkStore, nn types.NamespacedName,
+	uid types.UID, event FailoverRecord, now time.Time) (string, bool, error) {
+	var cur v1beta1.MysqlFailoverGroup
+	if err := reader.Get(ctx, nn, &cur); err != nil {
+		return "", false, err
+	}
+	if uid != "" && cur.UID != uid {
+		return "", false, nil
+	}
+	view, resolveErr := store.Resolve(ctx, &cur)
+	statusRecord, oobRecord, _ := safeFailoverRecordCopies(view, now)
+	rec := NewerFailoverRecord(statusRecord, oobRecord)
+	if !rec.sameEvent(event) {
+		return "", false, nil
+	}
+	if rec.PromotionGtidExecuted != "" {
+		return rec.PromotionGtidExecuted, true, nil
+	}
+	if resolveErr != nil {
+		return "", true, resolveErr
+	}
+	return cur.Status.PromotionGtidExecuted(), true, nil
+}
+
+// failoverRestoreSource is the object the failover record is restored
+// from: the start's uncached read when it has one of the same CR
+// incarnation, else the cached fg. The cache can be a write behind at a
+// leader change, and the restored record and the sequence floor must
+// include a record already committed, or the first promotion is numbered
+// at or below it.
+func failoverRestoreSource(fg, view *v1beta1.MysqlFailoverGroup) *v1beta1.MysqlFailoverGroup {
+	if view == nil || view == fg || view.UID != fg.UID {
+		return fg
+	}
+	return view
 }
 
 // restoreFailoverRecordFrom is the manager-side part of restoreFailoverState:
 // the observed authority, the watermark and the newer failover record of
 // fg's two durable copies. The simulator calls it through
 // RestoreFailoverStateForSim.
-func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, logger *slog.Logger) {
+//
+// watermarkErr is why the watermark the out-of-band record names by
+// reference could not be placed in fg (failoverWatermarkStore.Resolve), nil
+// when fg carries it or names none. When the restored record is that event
+// and no copy carries its watermark, the watermark is unknown rather than
+// absent: the manager keeps none and holds automatic promotion
+// (promotionWatermarkUnavailable) instead of judging candidates by an
+// older event's.
+func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, logger *slog.Logger, watermarkErr error) {
 	tm.topologyGeneration = fg.Status.TopologyGeneration
+	if fg.Status.ActiveSite != "" {
+		tm.topologyGeneration = max(1, tm.topologyGeneration)
+	}
 	tm.deploymentActiveSite = fg.Status.ActiveSite
 	// Observed, not named: this process did not make that site primary.
 	tm.lastActiveSite = fg.Status.ActiveSite
+	tm.restoreFenceGateStatus(fg.Status.FenceGate)
 	// The promotion GTID gates which candidates are safe to promote and how
 	// a returning old primary is judged, so it must survive a restart. It
 	// is taken from the newer record below; this is the status copy.
@@ -1569,8 +2062,10 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 		tm.deploymentTopologyPending()
 	}
 
-	statusRecord := FailoverRecordFromStatus(fg)
-	failoverRecord, fromAnnotations, err := EffectiveFailoverRecord(fg, tm.clock.Now())
+	now := tm.clock.Now()
+	statusRecord, oobRecord, err := safeFailoverRecordCopies(fg, now)
+	failoverRecord := NewerFailoverRecord(statusRecord, oobRecord)
+	fromAnnotations := compareFailoverRecords(oobRecord, statusRecord) > 0
 	if err != nil {
 		var readErr *FailoverRecordReadError
 		if errors.As(err, &readErr) {
@@ -1594,26 +2089,48 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 	// than one msg with a source field: `restored lastFailoverTarget from CR
 	// status` is a documented stable event (site/content/docs/8.observability/7.log-schema.md), and
 	// the out-of-band case is worth alerting on in its own right — it means
-	// this group's status writes were failing when it last promoted.
+	// this group's status writes were failing when it last promoted. The
+	// numbers say why a copy won: the annotation's can be stamped earlier
+	// than status and still be the newer record.
 	if failoverRecord.LastFailoverTarget != "" {
 		tm.SetLastFailoverTarget(failoverRecord.LastFailoverTarget)
 		if fromAnnotations {
 			logger.Warn("restored lastFailoverTarget from out-of-band annotations",
 				"fg", nn.String(), "target", failoverRecord.LastFailoverTarget,
-				"statusTarget", statusRecord.LastFailoverTarget)
+				"statusTarget", statusRecord.LastFailoverTarget,
+				"sequence", failoverRecord.Sequence, "statusSequence", statusRecord.Sequence)
 		} else {
-			logger.Info("restored lastFailoverTarget from CR status", "fg", nn.String(), "target", failoverRecord.LastFailoverTarget)
+			logger.Info("restored lastFailoverTarget from CR status", "fg", nn.String(), "target", failoverRecord.LastFailoverTarget,
+				"sequence", failoverRecord.Sequence)
 		}
 	}
+	// The sequencer restores from everything the group holds, copies the
+	// restore ignores included: the next promotion must number above every
+	// number that is still stored.
+	tm.SetLastFailoverSequence(failoverRecord.Sequence, FailoverSequenceFloor(fg))
+	// What the durable copies hold, the watermark included: an emergency
+	// promotion attempt's marker is removed only once they hold its
+	// watermark (recordLacksAttemptWatermark). A watermark the status copy
+	// of an older event stands in for below is not the event's.
+	tm.noteRestoredFailoverRecord(failoverRecord)
 	if !failoverRecord.LastFailover.IsZero() {
 		tm.SetLastFailover(failoverRecord.LastFailover)
 		if fromAnnotations {
 			logger.Warn("restored lastFailover from out-of-band annotations",
 				"fg", nn.String(), "lastFailover", failoverRecord.LastFailover,
-				"statusLastFailover", statusRecord.LastFailover)
+				"statusLastFailover", statusRecord.LastFailover,
+				"sequence", failoverRecord.Sequence, "statusSequence", statusRecord.Sequence)
 		} else {
-			logger.Info("restored lastFailover from CR status", "fg", nn.String(), "lastFailover", failoverRecord.LastFailover)
+			logger.Info("restored lastFailover from CR status", "fg", nn.String(), "lastFailover", failoverRecord.LastFailover,
+				"sequence", failoverRecord.Sequence)
 		}
+	}
+	// The record is chosen by number, the cooldown by time
+	// (failoverCooldownStart): a copy the restore did not take may be
+	// stamped later by another process's clock, and the cooldown runs from
+	// that later stamp until this process records a promotion.
+	if start := failoverCooldownStart(fg, now); start.After(failoverRecord.LastFailover) {
+		tm.cooldownAnchor = start
 	}
 	// The watermark goes with the newer record. An out-of-band record
 	// without one (written before it carried the watermark, or one too
@@ -1622,11 +2139,31 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 		tm.promotionGtidExecuted = failoverRecord.PromotionGtidExecuted
 		tm.groupHasData = true
 	}
+	if watermarkErr != nil && !oobRecord.IsZero() && failoverRecord.sameEvent(oobRecord) && failoverRecord.PromotionGtidExecuted == "" {
+		tm.promotionGtidExecuted = ""
+		tm.groupHasData = true
+		tm.promotionWatermarkUnavailable = watermarkErr.Error()
+		tm.promotionWatermarkEvent = failoverRecord
+		tm.promotionWatermarkLogged = now
+		logger.Error("promotion watermark unavailable; automatic promotion is held",
+			"fg", nn.String(), "target", failoverRecord.LastFailoverTarget, "lastFailover", failoverRecord.LastFailover,
+			"reason", watermarkErr.Error(), "error", watermarkErr)
+	}
 	if fromAnnotations && !failoverRecord.sameEvent(statusRecord) {
 		// A promotion survived in annotations but its generation did not reach
 		// /status. Invalidate old leases even if authority returned to the same site.
 		tm.topologyGeneration++
 		tm.deploymentActiveSite = failoverRecord.LastFailoverTarget
+	}
+	// Converge the annotation copy on the restored record (the status copy
+	// follows with the first status write): a copy left behind, an older
+	// operator's unnumbered record above all, is otherwise compared again
+	// with every later record, and a pair ordered by time can disagree with
+	// one ordered by number.
+	if !failoverRecord.IsZero() && oobRecord != failoverRecord {
+		cp := failoverRecord
+		tm.desiredFailoverState = &cp
+		tm.failoverStateDirty = true
 	}
 }
 
@@ -1641,10 +2178,49 @@ func (r *TopologyManagerRunner) stopAll() {
 	}
 	r.startFailures = nil
 	r.lastStartWarning = nil
+	// Every retired manager not joined yet, also one an earlier restart
+	// replaced (stopManagedTopology's wait is bounded, and it may have
+	// left retiring with work still running).
+	joining := make([]*managedTopology, 0, len(r.unjoined))
+	for mt := range r.unjoined {
+		joining = append(joining, mt)
+	}
 	r.mu.Unlock()
+	// Close every group's Dragonfly admission and cancel every manager
+	// before waiting for any of them, so no group's next step starts
+	// while an earlier group is being waited for.
 	for _, mt := range stopping {
-		stopManagedTopology(mt)
+		beginStopManagedTopology(mt)
+	}
+	for _, mt := range stopping {
+		waitStoppedManagedTopology(mt, managerStopWait)
 		clearManagedSiteGauges(mt.tm)
+	}
+	for _, mt := range joining {
+		joinManagedTopology(mt)
+	}
+}
+
+// joinManagedTopology blocks, without a bound, until none of mt's
+// goroutines can act: its Run, archiver poller and Dragonfly manager have
+// returned, and so has the work its polls started (TopologyManager.joinWork).
+// mt must be retired and cancelled. Bounding the wait is the manager's
+// graceful shutdown timeout, which keeps the leader Lease when it runs out.
+func joinManagedTopology(mt *managedTopology) {
+	if mt == nil {
+		return
+	}
+	if mt.dragonfly != nil {
+		mt.dragonfly.Join()
+	}
+	if mt.done != nil {
+		<-mt.done
+	}
+	if mt.archiverDone != nil {
+		<-mt.archiverDone
+	}
+	if mt.tm != nil && mt.done != nil {
+		mt.tm.joinWork()
 	}
 }
 
@@ -1657,6 +2233,115 @@ func (r *TopologyManagerRunner) Status(nn types.NamespacedName) (StatusResponse,
 		return StatusResponse{}, false
 	}
 	return mt.tm.Status(), true
+}
+
+// SidecarActiveSite answers a sidecar's /active-site request for the group
+// nn and records the report it carries (nil from a sidecar that predates
+// protocol 2), as an accepted in-process report. It returns false when no
+// manager runs the group.
+func (r *TopologyManagerRunner) SidecarActiveSite(nn types.NamespacedName, report *sidecar.SidecarReport) (sidecar.ActiveSiteAnswer, bool) {
+	req := AuxRequest{Accepted: report != nil}
+	if report == nil {
+		req.Reason = sidecar.RejectNoReport
+	}
+	return r.SidecarActiveSiteFrom(nn, report, req)
+}
+
+// SidecarActiveSiteFrom is SidecarActiveSite for a request as the operator's
+// handler received and authenticated it (AuxRequest), whatever group
+// incarnation the manager runs.
+func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
+	return r.sidecarActiveSite(nn, nil, report, req)
+}
+
+// SidecarActiveSiteFor is SidecarActiveSiteFrom for a request authenticated
+// against group incarnation uid (ActiveSiteIncarnation): a manager that
+// runs another incarnation now (the group was deleted and recreated under
+// the same name while the request was authenticated) answers nothing, so a
+// report validated for the old incarnation never reaches the new one's
+// gate.
+func (r *TopologyManagerRunner) SidecarActiveSiteFor(nn types.NamespacedName, uid types.UID, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
+	return r.sidecarActiveSite(nn, &uid, report, req)
+}
+
+func (r *TopologyManagerRunner) sidecarActiveSite(nn types.NamespacedName, uid *types.UID, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
+	r.mu.RLock()
+	mt, ok := r.managers[nn]
+	r.mu.RUnlock()
+	if ok && uid != nil && mt.uid != *uid {
+		return sidecar.ActiveSiteAnswer{}, false
+	}
+	if r.beforeActiveSiteAnswer != nil {
+		r.beforeActiveSiteAnswer()
+	}
+	// The manager is called after r.mu is released, so it may have been
+	// stopped (replaced or retired) in between: a stopped manager answers
+	// nothing (503), and the sidecar asks again.
+	if !ok || mt.tm.Stopped() {
+		return sidecar.ActiveSiteAnswer{}, false
+	}
+	return mt.tm.AnswerActiveSiteFrom(report, req)
+}
+
+// NoteLegacyEvidence hands the reconciler's legacy evidence for group nn to
+// its running manager (TopologyManager.NoteLegacyEvidence): the gate uses
+// it at once, whether or not the reconciler could record it in status.
+// No-op when no manager runs the group.
+func (r *TopologyManagerRunner) NoteLegacyEvidence(nn types.NamespacedName, ev LegacyEvidence) {
+	r.mu.RLock()
+	mt, ok := r.managers[nn]
+	r.mu.RUnlock()
+	if ok {
+		mt.tm.NoteLegacyEvidence(ev)
+	}
+}
+
+// AnswersActiveSite reports whether a running manager would answer an
+// /active-site request for group nn now. The handler asks before it
+// authenticates the request, so a non-leader, or a group no manager runs,
+// is answered 503 or 404 without a TokenReview. The answer itself checks
+// again: a manager stopped in between answers nothing.
+func (r *TopologyManagerRunner) AnswersActiveSite(nn types.NamespacedName) bool {
+	_, ok := r.ActiveSiteIncarnation(nn)
+	return ok
+}
+
+// ActiveSiteIncarnation is AnswersActiveSite with the UID of the group
+// incarnation the answering manager runs ("" for a manager a test
+// injected). The handler authenticates the request against it and answers
+// through SidecarActiveSiteFor with it.
+func (r *TopologyManagerRunner) ActiveSiteIncarnation(nn types.NamespacedName) (types.UID, bool) {
+	r.mu.RLock()
+	mt, ok := r.managers[nn]
+	r.mu.RUnlock()
+	if !ok || mt.tm.Stopped() {
+		return "", false
+	}
+	return mt.uid, true
+}
+
+// ManagesGroup reports whether a manager is registered for group nn (a
+// stopped one that is being replaced included).
+func (r *TopologyManagerRunner) ManagesGroup(nn types.NamespacedName) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.managers[nn]
+	return ok
+}
+
+// FenceGateView returns the fence gate's evidence for group nn's timing
+// ceiling (TopologyManager.FenceGateView), and whether a manager runs the
+// group. The reconciler lowers the sidecar timing ceiling only when every
+// live pod of the group reported protocol 3 itself
+// (sidecar_timing_ceiling.go).
+func (r *TopologyManagerRunner) FenceGateView(nn types.NamespacedName) (FenceGateView, bool) {
+	r.mu.RLock()
+	mt, ok := r.managers[nn]
+	r.mu.RUnlock()
+	if !ok || mt.tm == nil || mt.tm.Stopped() {
+		return FenceGateView{}, false
+	}
+	return mt.tm.FenceGateView(), true
 }
 
 // AllStatuses returns a map of all active topology manager statuses.
@@ -1693,9 +2378,25 @@ func (r *TopologyManagerRunner) retireManagerLocked(nn types.NamespacedName, mt 
 	}
 	if mt.tm != nil {
 		mt.tm.retire()
+		// A keyring rotation section ends its wait at once (client side:
+		// the server keeps rotating) and owes the fence, so it never holds
+		// the replacement's emergency promotion through RetiringBusy.
+		mt.tm.abortFollowerKeyRotation(errRotationManagerRetired)
 	}
 	if r.managers[nn] == mt {
 		delete(r.managers, nn)
+	}
+	if r.unjoined == nil {
+		r.unjoined = make(map[*managedTopology]struct{})
+	}
+	if _, ok := r.unjoined[mt]; !ok {
+		r.unjoined[mt] = struct{}{}
+		go func() {
+			joinManagedTopology(mt)
+			r.mu.Lock()
+			delete(r.unjoined, mt)
+			r.mu.Unlock()
+		}()
 	}
 	if mt.tm == nil {
 		return
@@ -1705,6 +2406,10 @@ func (r *TopologyManagerRunner) retireManagerLocked(nn types.NamespacedName, mt 
 	}
 	r.retiring[nn] = append(r.retiring[nn], mt)
 	r.stashRetiredFailoverLocked(nn, mt)
+	if r.retiredTopologyState == nil {
+		r.retiredTopologyState = make(map[types.NamespacedName]*managedTopology)
+	}
+	r.retiredTopologyState[nn] = mt
 	// A clone-hold sweep that was releasing a site when the manager
 	// retired may still be writing that site's keyring status; its guard
 	// against admitting a clone into the site is this manager's only.
@@ -1787,9 +2492,15 @@ func (r *TopologyManagerRunner) registerManager(nn types.NamespacedName, mt *man
 func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, view *v1beta1.MysqlFailoverGroup, mt *managedTopology) {
 	r.reservationMu.Lock()
 	defer r.reservationMu.Unlock()
+	// Reservations another incarnation of the CR admitted end here: that
+	// object is gone, and its rotation stamps with it.
+	if set, ok := r.rotationReservations[nn]; ok && !sameIncarnation(set.uid, mt.uid) {
+		delete(r.rotationReservations, nn)
+	}
 	pending := r.pendingKeyringRotationReservations(nn)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	replacedIncarnation := r.incarnations[nn]
 	r.adoptIncarnationLocked(nn, mt.uid)
 	w := ManagerWiring{
 		Slot:                   r.slotLocked(nn),
@@ -1824,28 +2535,47 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 		}
 	}
 	WireRegisteredManager(mt.tm, w)
+	// Requests computed for another incarnation of the CR are not this
+	// manager's: the new object's encryption pass publishes its own.
+	reqs, _ := r.followerKeyRequests[nn].forIncarnation(mt.uid)
+	mt.tm.SetFollowerKeyRequests(reqs)
+	if replacedIncarnation != "" && replacedIncarnation != mt.uid {
+		// The incarnation this manager replaces is gone, and so is its
+		// set. A set of any other UID stays: it may be a newer object's,
+		// published while this manager was starting (its own manager then
+		// replaces this one and takes it). The group's deletion drops
+		// whatever is left.
+		if sets := r.followerKeyRequests[nn]; sets != nil {
+			delete(sets, replacedIncarnation)
+			r.storeFollowerKeyRequestSetsLocked(nn, sets)
+		}
+	}
 	r.managers[nn] = mt
+	delete(r.retiredTopologyState, nn)
 }
 
 // stashRetiredFailoverLocked keeps the newer of nn's stashed record and
-// mt's in-memory failover record. A manager of an earlier incarnation of
+// mt's in-memory failover record by the failover record order
+// (KeepNewerRetiredFailover), the one carry applies. A manager of an earlier incarnation of
 // the CR stashes nothing, and its record replaces nothing. Caller holds
 // r.mu.
 func (r *TopologyManagerRunner) stashRetiredFailoverLocked(nn types.NamespacedName, mt *managedTopology) {
 	if !sameIncarnation(mt.uid, r.incarnations[nn]) {
 		return
 	}
-	rec, ok := mt.tm.failoverRecordSnapshot()
+	rec, ok := mt.tm.retiredFailoverRecord()
 	if !ok {
 		return
 	}
 	if r.retiredFailover == nil {
 		r.retiredFailover = make(map[types.NamespacedName]retiredFailoverRecord)
 	}
-	if cur, ok := r.retiredFailover[nn]; ok && sameIncarnation(cur.uid, mt.uid) && !rec.LastFailover.After(cur.rec.LastFailover) {
-		return
+	var stash *RetiredFailoverRecord
+	if cur, ok := r.retiredFailover[nn]; ok && sameIncarnation(cur.uid, mt.uid) {
+		stash = &cur.rec
 	}
-	r.retiredFailover[nn] = retiredFailoverRecord{uid: mt.uid, rec: rec}
+	KeepNewerRetiredFailover(&stash, rec)
+	r.retiredFailover[nn] = retiredFailoverRecord{uid: mt.uid, rec: *stash}
 }
 
 // adoptIncarnationLocked records uid as nn's CR incarnation. When it
@@ -1872,6 +2602,24 @@ func (r *TopologyManagerRunner) adoptIncarnationLocked(nn types.NamespacedName, 
 		delete(r.plannedClaims, nn)
 	}
 	delete(r.retiredFailover, nn)
+	delete(r.failoverSequencers, nn)
+}
+
+// failoverSequencerFor is nn's failover sequencer for the CR incarnation
+// uid, made on first use: every manager of the incarnation in this process
+// shares it (FailoverSequencer). A new incarnation gets a new one.
+func (r *TopologyManagerRunner) failoverSequencerFor(nn types.NamespacedName, uid types.UID) *FailoverSequencer {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failoverSequencers == nil {
+		r.failoverSequencers = make(map[types.NamespacedName]failoverSequencerEntry)
+	}
+	if e, ok := r.failoverSequencers[nn]; ok && sameIncarnation(e.uid, uid) {
+		return e.seq
+	}
+	e := failoverSequencerEntry{uid: uid, seq: NewFailoverSequencer()}
+	r.failoverSequencers[nn] = e
+	return e.seq
 }
 
 // retiringChangingSites reports whether a retiring manager of nn is still
@@ -1914,10 +2662,16 @@ func (r *TopologyManagerRunner) retiringUpdateInFlightLocked(nn types.Namespaced
 // The manager is wired to the group's planned-failover claim slot, as
 // registerManager wires every production manager.
 func (r *TopologyManagerRunner) SetManagerForTest(nn types.NamespacedName, tm *TopologyManager) {
+	r.SetManagerIncarnationForTest(nn, tm, "")
+}
+
+// SetManagerIncarnationForTest is SetManagerForTest for a manager of group
+// incarnation uid. Not for production use.
+func (r *TopologyManagerRunner) SetManagerIncarnationForTest(nn types.NamespacedName, tm *TopologyManager, uid types.UID) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	WireRegisteredManager(tm, ManagerWiring{Slot: r.slotLocked(nn)})
-	r.managers[nn] = &managedTopology{tm: tm}
+	r.managers[nn] = &managedTopology{tm: tm, uid: uid}
 }
 
 // RemoveRecloneAnnotationForTest removes the group's reclone annotation
@@ -1938,15 +2692,33 @@ func (r *TopologyManagerRunner) StopManager(nn types.NamespacedName) {
 	r.mu.Lock()
 	mt, ok := r.managers[nn]
 	if !ok {
+		// No registered manager (the last one retired, its replacement
+		// failed to start): the series its predecessors recorded go too.
+		managers := r.deletedGroupManagersLocked(nn)
 		r.mu.Unlock()
 		r.logger.Info("no topology manager found to stop", "fg", nn)
+		if len(managers) > 0 {
+			r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
+		}
+		// A manager retired earlier (a failed replacement, or a sync that
+		// saw the group gone) may have left the group's fence gate series:
+		// the group is being deleted, so they go now (Sol-11).
+		metrics.DeleteFenceGateGroup(nn.Namespace + "/" + nn.Name)
 		return
 	}
 	r.logger.Info("stopping topology manager via StopManager", "fg", nn)
 	r.retireManagerLocked(nn, mt)
+	managers := r.deletedGroupManagersLocked(nn)
 	r.mu.Unlock()
 	stopManagedTopology(mt)
 	clearManagedSiteGauges(mt.tm)
+	// The finalizer's path: the group is being deleted, and the runner's
+	// sync will find no manager of it to clean up after.
+	r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
+	// The group is gone: its fence gate counter goes too (V27).
+	if mt.tm != nil {
+		metrics.DeleteFenceGateGroup(mt.tm.metricsGroup())
+	}
 }
 
 // clearManagedSiteGauges drops site-scoped gauge series for every site
@@ -1955,10 +2727,106 @@ func clearManagedSiteGauges(tm *TopologyManager) {
 	if tm == nil {
 		return
 	}
+	// Halted under restartCostMu, so a pre-flush observation from an
+	// update worker that outlived Run either lands before the deletion
+	// below or is dropped (preflushObserved).
+	tm.restartCostMu.Lock()
+	defer tm.restartCostMu.Unlock()
+	tm.HaltSiteMetrics()
 	for i := range tm.sites {
 		metrics.DeleteSiteGauges(tm.cfg.Namespace, tm.cfg.Name, tm.sites[i].name)
 	}
 	metrics.SetRestoreReclonePending(tm.cfg.Namespace, tm.cfg.Name, "", nil)
+	// The fence gate gauges: a replacement sets them again on its first
+	// poll (V27). The legacy promotions counter stays until the group is
+	// deleted (StopManager).
+	metrics.DeleteFenceGateGauges(tm.metricsGroup())
+}
+
+// deletedGroupManagersLocked returns the managers of nn, a group being
+// deleted, that may still record follower key outcomes: its retiring
+// ones (a manager retired a moment ago among them), the last retired one
+// the runner keeps for a replacement (retiredTopologyState), and any
+// retired one whose work is not joined yet (unjoined), once each. Must
+// hold r.mu.
+func (r *TopologyManagerRunner) deletedGroupManagersLocked(nn types.NamespacedName) []*managedTopology {
+	managers := slices.Clone(r.retiring[nn])
+	if old := r.retiredTopologyState[nn]; old != nil && !slices.Contains(managers, old) {
+		managers = append(managers, old)
+	}
+	// Retired managers whose work has not been joined yet: one dropped
+	// from retiring (its Run returned) can still have a rotation section
+	// recording its outcome.
+	for mt := range r.unjoined {
+		if mt.tm != nil && mt.tm.cfg.Namespace == nn.Namespace && mt.tm.cfg.Name == nn.Name && !slices.Contains(managers, mt) {
+			managers = append(managers, mt)
+		}
+	}
+	return managers
+}
+
+// clearDeletedGroupFollowerKeyMetrics deletes the follower key and fence
+// audit series of nn, a deleted group, in the background, once none of
+// managers (the deleted group's managers, deletedGroupManagersLocked) can
+// record an outcome any more: its Run has returned (the poll records fence
+// repairs and key creations) and its rotation sections have ended
+// (retiring aborted them, client side, so they end within milliseconds).
+// It never blocks its caller.
+//
+// The final check and the deletion hold r.mu, as registration does.
+// Nothing is deleted when the name belongs to another object by then: a
+// manager of the name is registered, or the incarnation the runner last
+// adopted for the name, or a retiring manager of it, carries a UID none of
+// managers had (the group was created again, and its manager may be
+// between a restart and its replacement). The series are then that
+// object's. The returned channel closes when it is done.
+func (r *TopologyManagerRunner) clearDeletedGroupFollowerKeyMetrics(nn types.NamespacedName, managers []*managedTopology) <-chan struct{} {
+	var deleted []types.UID
+	for _, mt := range managers {
+		if mt != nil {
+			deleted = append(deleted, mt.uid)
+		}
+	}
+	another := func(uid types.UID) bool {
+		if len(deleted) == 0 {
+			return false
+		}
+		for _, d := range deleted {
+			if sameIncarnation(uid, d) {
+				return false
+			}
+		}
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, mt := range managers {
+			if mt == nil || mt.tm == nil {
+				continue
+			}
+			if mt.done != nil {
+				<-mt.done
+			}
+			mt.tm.followerMasterKey.sections.Wait()
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.managers[nn] != nil {
+			return
+		}
+		if uid, ok := r.incarnations[nn]; ok && another(uid) {
+			return
+		}
+		for _, mt := range r.retiring[nn] {
+			if another(mt.uid) {
+				return
+			}
+		}
+		metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, nn.Name)
+		metrics.DeleteFailoverAttemptGroupMetrics(nn.Namespace, nn.Name)
+	}()
+	return done
 }
 
 // managerStopWait bounds how long stopManagedTopology waits for Run to
@@ -1979,18 +2847,13 @@ func stopManagedTopologyWait(mt *managedTopology, wait time.Duration) {
 	if mt == nil {
 		return
 	}
-	// Close Dragonfly admission first: from here on the old manager starts
-	// no new request, Tick or promotion step.
-	if mt.dragonfly != nil {
-		mt.dragonfly.BeginStop()
-	}
-	if mt.tm != nil {
-		mt.tm.deploymentTopologyPending()
-		mt.tm.HaltSiteMetrics()
-	}
-	if mt.cancel != nil {
-		mt.cancel()
-	}
+	beginStopManagedTopology(mt)
+	waitStoppedManagedTopology(mt, wait)
+}
+
+// waitStoppedManagedTopology is stopManagedTopologyWait's wait, for a
+// manager beginStopManagedTopology has stopped.
+func waitStoppedManagedTopology(mt *managedTopology, wait time.Duration) {
 	if mt.done != nil {
 		timer := time.NewTimer(wait)
 		select {
@@ -2025,6 +2888,38 @@ func stopManagedTopologyWait(mt *managedTopology, wait time.Duration) {
 	}
 }
 
+// closeSiteConnectionsAfterWork closes a manager's site connections once
+// its Run (done) and every goroutine Run started have returned: an ordered
+// update's rollback, a bootstrap or a clone-hold sweep may still be using
+// them after Run (#367).
+func closeSiteConnectionsAfterWork(done <-chan struct{}, tm *TopologyManager, checkers []internalmysql.Checker) {
+	<-done
+	tm.joinWork()
+	for _, c := range checkers {
+		c.Close()
+	}
+}
+
+// beginStopManagedTopology closes the Dragonfly manager's admission (from
+// here on the old manager starts no new request, Tick or promotion step),
+// marks the deployment topology pending, halts the site metrics and
+// cancels the manager. It does not wait; calling it again is harmless.
+func beginStopManagedTopology(mt *managedTopology) {
+	if mt == nil {
+		return
+	}
+	if mt.dragonfly != nil {
+		mt.dragonfly.BeginStop()
+	}
+	if mt.tm != nil {
+		mt.tm.deploymentTopologyPending()
+		mt.tm.HaltSiteMetrics()
+	}
+	if mt.cancel != nil {
+		mt.cancel()
+	}
+}
+
 // updateCRStatus writes topology state to the CR status subresource. It
 // returns nil when the desired status is persisted (or is a confirmed no-op,
 // or the CR is gone) and a non-nil error when the write could not be
@@ -2032,6 +2927,57 @@ func stopManagedTopologyWait(mt *managedTopology, wait time.Duration) {
 // error to arm/disarm a per-poll retry so a transiently-denied write heals
 // once permissions return.
 func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.NamespacedName, snap TopologySnapshot) error {
+	r.mu.RLock()
+	mt := r.managers[nn]
+	r.mu.RUnlock()
+	return r.updateCRStatusFor(ctx, nn, snap, mt)
+}
+
+// updateCRStatusFor is updateCRStatus for a snapshot origin built: the
+// manager whose own-loss changes the write announces and acknowledges. A
+// write admitted before origin was retired still settles its own trail,
+// so the replacement, which takes over what is not acknowledged, does not
+// announce it again. nil announces with no memory of earlier writes.
+//
+// The bootstrap state the write reports is origin's live one, not the
+// snapshot's: the bootstrap goroutine changes it, and writes it with its
+// own short write (updateBootstrappingCondition), between polls. A write
+// whose inputs move while it is computed or retried (that state, or the
+// restore-reclone queue the conditions and the topology problems were
+// computed from) is computed again from the start, so a full status
+// write never stores an older bootstrap failure, phase or attribution
+// over a newer one, nor a digest that binds an attribution to a queue it
+// was not computed from.
+func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.NamespacedName, snap TopologySnapshot, origin *managedTopology) error {
+	for attempt := 1; ; attempt++ {
+		if origin != nil && origin.tm != nil {
+			snap.SetBootstrapView(origin.tm.BootstrapView())
+		}
+		err := r.writeCRStatus(ctx, nn, snap, origin)
+		if !errors.Is(err, errStatusInputsMoved) {
+			return err
+		}
+		if attempt >= maxStatusRecomputes {
+			r.logger.Warn("status write not made: its inputs kept changing while it was computed; the next poll writes it",
+				"fg", nn, "attempts", attempt)
+			if origin != nil && origin.tm != nil {
+				origin.tm.RequestStatusRefresh()
+			}
+			return err
+		}
+	}
+}
+
+// maxStatusRecomputes bounds how often updateCRStatusFor computes one
+// write again because its inputs moved.
+const maxStatusRecomputes = 4
+
+// errStatusInputsMoved: an input of a full status write changed between
+// the computation and the write.
+var errStatusInputsMoved = errors.New("the status write's inputs changed while it was computed")
+
+// writeCRStatus is one computation and write of updateCRStatusFor.
+func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.NamespacedName, snap TopologySnapshot, origin *managedTopology) error {
 	// Fetch the CR to get the latest resourceVersion and generation for the status update.
 	var freshFG v1beta1.MysqlFailoverGroup
 	if err := r.client.Get(ctx, nn, &freshFG); err != nil {
@@ -2354,6 +3300,13 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 		})
 	}
 
+	// Every cause behind the conditions above, attributed to its site
+	// (#366), from the same snapshot and object; stamped below with the
+	// digest that binds it to the written status. The standing clone
+	// failure is persisted beside it so a restarted operator restores it.
+	causes := topologyProblemCauses(snap, &freshFG, r.refusalReasons(nn))
+	freshFG.Status.BootstrapFailure = snap.BootstrapFailure
+
 	// Populate status.pitr and PITRArchiveReady from the archiver
 	// poller's cache. The poller's own writer (updatePITRArchiveStatus)
 	// also sets them after every poll round; both derive them from the
@@ -2379,9 +3332,39 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 	// Keyring promotion Events compare in-memory last-seen, so they must
 	// still run here: after an operator restart the CR already carries
 	// the overlay Alert and a DeepEqual skip would otherwise stay silent.
-	if equality.Semantic.DeepEqual(existingStatus, &freshFG.Status) {
+	compared := freshFG
+	compared.Status.Conditions = slices.Clone(freshFG.Status.Conditions)
+	applySafetyConditions(&compared, now, gen)
+	keepConditionTransitionTimes(existingStatus.Conditions, compared.Status.Conditions)
+	stampTopologyProblems(&compared, causes, gen)
+	unchanged := equality.Semantic.DeepEqual(existingStatus, &compared.Status)
+	if unchanged && len(snap.TopologyEvents) > 0 {
+		// A transition that started and ended since the last write can leave
+		// the status as it was. Its Events are submitted only once the API
+		// server confirms that status is stored: the read above can come
+		// from the informer cache, which answers while the API server does
+		// not, and lags a write that committed. A cache that lags sends the
+		// status through the write below.
+		stored, err := r.storedStatusEquals(ctx, nn, &compared.Status)
+		if apierrors.IsNotFound(err) {
+			r.logger.Warn("CR deleted, skipping status update", "fg", nn)
+			return nil
+		}
+		if err != nil {
+			r.logger.Error("confirm stored status before topology events", "fg", nn, "error", err)
+			return err
+		}
+		unchanged = stored
+	}
+	if unchanged {
+		freshFG = compared
 		r.logger.Debug("status unchanged, skipping update", "fg", nn)
+		if origin != nil && origin.tm != nil {
+			// The stored status holds the record: durable.
+			origin.tm.noteDurableFailoverRecord(ctx, statusFailoverRecord(&freshFG.Status))
+		}
 		r.emitKeyringPromotionEvents(&freshFG, snap)
+		r.announceTopologyEvents(origin, &freshFG, existingStatus, snap)
 		if r.deploymentLeases != nil {
 			r.deploymentLeases.confirmTopology(&freshFG, snap.DeploymentEpoch)
 		}
@@ -2397,11 +3380,28 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 	// Update replaced, so the reissue warning fires exactly for the
 	// transition this write persisted (not one another writer persisted).
 	var persistedActiveFrom string
+	// forgottenFenceFailures are the fence failures an administrator
+	// removed from status since this manager persisted them; the write
+	// leaves them out, and the manager forgets them once it lands.
+	var forgottenFenceFailures, cappedFenceFailures []FenceFailureEntry
+	// statusRecordStored: the write stored freshFG's failover record (the
+	// status copy is durable): the manager's committed emergency attempts
+	// it covers lose their markers (noteDurableFailoverRecord).
+	statusRecordStored := false
 	if err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
-		// Re-fetch the CR to get the latest resource version.
 		var fresh v1beta1.MysqlFailoverGroup
 		if err := r.client.Get(ctx, nn, &fresh); err != nil {
 			return err
+		}
+
+		if origin != nil && !sameIncarnation(origin.uid, fresh.UID) {
+			superseded = true
+			return nil
+		}
+		if origin != nil {
+			if err := r.armPrimaryObservation(ctx, origin.tm, &fresh); err != nil {
+				return err
+			}
 		}
 		pitrArchivePrev = pitrArchiveCondition(&fresh.Status)
 		persistedActiveFrom = fresh.Status.ActiveSite
@@ -2415,6 +3415,19 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 		if snapshotSupersededByAppliedGeneration(&fresh.Status, snap) {
 			superseded = true
 			return nil
+		}
+		// The bootstrap state and the restore-reclone queue must still be
+		// what the conditions and status.topologyProblems were computed
+		// from: the bootstrap goroutine may have stored a newer failure or
+		// phase (updateBootstrappingCondition), and the reconciler a newer
+		// queue, since. Checked on every attempt, after the read whose
+		// resourceVersion the write is conditioned on, so a change stored
+		// after this check makes the write conflict and come back here.
+		if origin != nil && origin.tm != nil && !origin.tm.BootstrapView().Equal(snap.BootstrapView()) {
+			return errStatusInputsMoved
+		}
+		if !equality.Semantic.DeepEqual(fresh.Status.RestoreReclones, freshFG.Status.RestoreReclones) {
+			return errStatusInputsMoved
 		}
 		// Apply status changes to the freshly-fetched object.
 		//
@@ -2456,6 +3469,7 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 		restore := fresh.Status.RestoreInPlace
 		reclones := fresh.Status.RestoreReclones
 		offlineFence := fresh.Status.RestoreOfflineFence
+		damage := fresh.Status.RestoreDamage
 		pitr := fresh.Status.PITR
 		// status.rollout belongs to the rollout pacer and the write path's
 		// start latch: freshFG's copy can be from before the latch.
@@ -2492,11 +3506,17 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 		fresh.Status.RestoreInPlace = restore
 		fresh.Status.RestoreReclones = reclones
 		fresh.Status.RestoreOfflineFence = offlineFence
+		fresh.Status.RestoreDamage = damage
 		fresh.Status.EncryptionAtRest = encryption
 		fresh.Status.PITRArchiveBindings = pitrBindings
+		fresh.Status.BinlogSeal = live.BinlogSeal
 		fresh.Status.Storage = siteStorage
 		fresh.Status.Dragonfly = dragonfly
 		fresh.Status.Rollout = rollout
+		// status.fenceGate: sidecarTiming is the reconciler's and is kept
+		// live; lastPrimary and the fence failures are this write's, less
+		// any failure an administrator removed since it was persisted.
+		fresh.Status.FenceGate, forgottenFenceFailures, cappedFenceFailures = keepFenceGateStatus(fresh.Status.FenceGate, live.FenceGate, snap)
 		for i, c := range reconcilerConds {
 			if c != nil {
 				setCondition(&fresh.Status.Conditions, *c)
@@ -2513,8 +3533,17 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 		} else {
 			removeCondition(&fresh.Status.Conditions, v1beta1.ConditionPITRArchiveReady)
 		}
+		applySafetyConditions(&fresh, now, gen)
 		r.applyPITRArchiveStatus(ctx, nn, &fresh)
+		keepConditionTransitionTimes(live.Conditions, fresh.Status.Conditions)
+		stampTopologyProblems(&fresh, causes, gen)
 		sentLost := statusLostGtid(&fresh.Status)
+		if origin != nil && origin.tm != nil {
+			// The write and the bookkeeping of the fence failures it left
+			// out, as one step for the removal check (Sol-10).
+			origin.tm.fenceStatusMu.Lock()
+			defer origin.tm.fenceStatusMu.Unlock()
+		}
 		if err := r.client.Status().Update(ctx, &fresh); err != nil {
 			// A CRD from before this operator's enum values refuses the
 			// whole write (active site, failover record and conditions
@@ -2523,6 +3552,7 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 			if !degraded {
 				return err
 			}
+			stampTopologyProblems(&fresh, causes, gen)
 			if retryErr := r.client.Status().Update(ctx, &fresh); retryErr != nil {
 				return retryErr
 			}
@@ -2533,17 +3563,28 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 			// again on every poll.
 			r.noteStatusDegradedForOlderCRD(nn, statusMT, errStatusLostGtidPruned)
 		}
+		if origin != nil && origin.tm != nil {
+			origin.tm.forgetFenceFailures(forgottenFenceFailures)
+			origin.tm.noteFenceGateStatus(fresh.Status.FenceGate, cappedFenceFailures...)
+		}
 		freshFG = fresh
+		statusRecordStored = true
 		return nil
 	}); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.logger.Warn("CR deleted during status update, skipping", "fg", nn)
 			return nil
 		}
+		if errors.Is(err, errStatusInputsMoved) {
+			return err
+		}
 		r.logger.Error("update fg status", "fg", nn, "error", err)
 		return err
 	}
 
+	if statusRecordStored && origin != nil && origin.tm != nil {
+		origin.tm.noteDurableFailoverRecord(ctx, statusFailoverRecord(&freshFG.Status))
+	}
 	// Emit Kubernetes Events only after the status update succeeds,
 	// so events are not emitted for transitions that failed to persist.
 	if superseded {
@@ -2553,7 +3594,7 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 	if newDivergentPromotion && r.recorder != nil {
 		r.recorder.Eventf(&freshFG, corev1.EventTypeWarning, v1beta1.ReasonDivergentSitePromoted, "%s", divergentPromotionMessage(*snap.DivergentPromotion))
 	}
-	r.emitFailoverEvents(&freshFG, existingStatus, snap)
+	r.emitFailoverEvents(&freshFG, existingStatus, snap, origin)
 	r.emitPITRArchiveReissueRisk(&freshFG, persistedActiveFrom)
 	r.emitOrderedUpdateStallEvent(&freshFG, existingStatus)
 	r.emitPITRArchiveEvents(&freshFG, pitrArchivePrev)
@@ -2599,12 +3640,27 @@ func MergeTopologySnapshotStatus(st *v1beta1.MysqlFailoverGroupStatus, snap Topo
 		st.ActiveSite = snap.DeploymentActiveSite
 	}
 	st.TopologyGeneration = snap.TopologyGeneration
+	// A manager that has not read a site yet (it started while the site
+	// was down) keeps the server_uuid the site last reported, and what it
+	// last answered.
+	storedUUID := make(map[string]string, len(st.Sites))
+	storedAnswer := make(map[string]v1beta1.SiteProbeAnswer, len(st.Sites))
+	for _, s := range st.Sites {
+		storedUUID[s.Name] = s.ServerUUID
+		storedAnswer[s.Name] = s.LastProbeAnswer
+	}
 	// Ensure the Sites slice is allocated to match the number of sites.
 	if len(st.Sites) != len(snap.Sites) {
 		st.Sites = make([]v1beta1.SiteStatus, len(snap.Sites))
 	}
 	for i, s := range snap.Sites {
 		st.Sites[i] = siteStatusFromSnapshot(s, snap.MaxLagSeconds)
+		if st.Sites[i].ServerUUID == "" {
+			st.Sites[i].ServerUUID = storedUUID[s.Name]
+		}
+		if st.Sites[i].LastProbeAnswer == "" {
+			st.Sites[i].LastProbeAnswer = storedAnswer[s.Name]
+		}
 	}
 
 	mergeFailoverTriple(st, snap)
@@ -2641,34 +3697,33 @@ func MergeTopologySnapshotStatus(st *v1beta1.MysqlFailoverGroupStatus, snap Topo
 
 	st.UpdatePhase = snap.UpdatePhase
 	stripActiveSiteSourceStatus(st)
+	mergeFenceGateStatus(st, snap)
 	return true
 }
 
 // mergeFailoverTriple moves the failover record status.lastFailover{time,
-// target, promotionGtidExecuted} of st forward to snap's: a snapshot whose
-// failover time is strictly older (second precision) than the stored one
-// leaves the record alone, and an equal one may change only
-// the target (a planned failover naming an unconfirmed target). The status
-// write's conflict retry applies it again over the live triple, so a newer
-// record committed in between (the planned engine's) is not overwritten.
+// target, promotionGtidExecuted, sequence} of st forward to snap's by the
+// failover record merge (mergeFailoverRecord): a snapshot whose record is
+// older than the stored one (by number when both are numbered, else by
+// time at second precision) leaves the record alone, and an equal one may
+// change only the target (a planned failover naming an unconfirmed
+// target) and supply a number or watermark the stored record lacks for
+// the same event. The status write's conflict retry applies it again over
+// the live triple, so a newer record committed in between (the planned
+// engine's) is not overwritten.
 func mergeFailoverTriple(st *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
-	snapAt := snap.LastFailover.UTC().Truncate(time.Second)
-	var storedAt time.Time
-	if t := st.LastFailoverTime(); t != nil {
-		storedAt = t.UTC().Truncate(time.Second)
+	rec := FailoverRecord{LastFailover: snap.LastFailover, LastFailoverTarget: snap.LastFailoverTarget,
+		PromotionGtidExecuted: snap.PromotionGtidExecuted}
+	if validFailoverSequence(snap.LastFailoverSequence) {
+		rec.Sequence = snap.LastFailoverSequence
 	}
-	if !snapAt.IsZero() && failoverStampFutureDated(storedAt, snap.ObservedAt) {
+	stored := statusFailoverRecord(st)
+	if !snap.LastFailover.IsZero() && failoverStampFutureDated(stored.LastFailover, snap.ObservedAt) {
 		// A stored record implausibly ahead of the writer's clock is no
 		// record (K023): restore ignores it, so it must not block this one.
-		storedAt = time.Time{}
+		stored = FailoverRecord{}
 	}
-	switch {
-	case snapAt.After(storedAt):
-		t := metav1.NewTime(snap.LastFailover)
-		st.SetLastFailover(&t, snap.LastFailoverTarget, snap.PromotionGtidExecuted)
-	case snapAt.Equal(storedAt):
-		st.SetLastFailover(st.LastFailoverTime(), snap.LastFailoverTarget, st.PromotionGtidExecuted())
-	}
+	setStatusFailoverRecord(st, stored, mergeFailoverRecord(stored, rec, tieTakesTarget))
 }
 
 // MergePlannedAuthority merges a manager's authority into st with
@@ -2728,7 +3783,7 @@ func validSnapshotActiveSite(snap TopologySnapshot) string {
 // disabled flip doesn't keep showing bounds from a previous
 // configuration. Before the first poll round the field is left alone.
 func (r *TopologyManagerRunner) populatePITRStatus(ctx context.Context, nn types.NamespacedName, fg *v1beta1.MysqlFailoverGroup) {
-	r.populatePITRStatusFor(nn, fg, r.renderedPITR(ctx, fg))
+	r.populatePITRStatusFor(nn, fg, r.pitrRenderView(ctx, fg).rendered)
 }
 
 // populatePITRStatusFor is populatePITRStatus with the group's rendered PITR
@@ -2838,23 +3893,30 @@ func (r *TopologyManagerRunner) populatePITRStatusFor(nn types.NamespacedName, f
 	fg.Status.PITR = out
 }
 
-// emitFailoverEvents fires Kubernetes Events when significant failover or
-// recovery state transitions occur. It compares the existing persisted status
-// against the snapshot being written to detect one-shot transitions.
-func (r *TopologyManagerRunner) emitFailoverEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
+// emitFailoverEvents fires Kubernetes Events when significant failover,
+// divergence, recovery, or own-loss transitions occur.
+//
+// Snapshots built by a TopologyManager carry a sequenced outbox
+// (HasTopologyEventOutbox / TopologyEvents, topology_event_outbox.go); their
+// Events come from the outbox in Seq order and are acknowledged on origin
+// also without a recorder. Bare snapshots built directly by unit tests
+// without an outbox fall back to comparing existingStatus against snap.
+func (r *TopologyManagerRunner) emitFailoverEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot, origin *managedTopology) {
+	if snap.HasTopologyEventOutbox || len(snap.TopologyEvents) > 0 {
+		r.announceTopologyEvents(origin, fg, existingStatus, snap)
+		return
+	}
 	if r.recorder == nil {
 		return
 	}
 
-	// Failover executed: new failover target differs from previously persisted target.
+	// Legacy fallback for unit tests constructing bare TopologySnapshots
+	// without a TopologyManager event outbox.
 	if snap.LastFailoverTarget != "" && snap.LastFailoverTarget != existingStatus.LastFailoverTarget() {
 		r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventFailoverExecuted,
 			"Failover completed: %s promoted as new primary", snap.LastFailoverTarget)
 	}
 
-	// Per-site recovery transitions: compare the previously persisted state
-	// against the new snapshot for each site independently, since multiple
-	// sites can be in recovery at once.
 	oldState := make(map[string]v1beta1.SiteRecoveryState, len(existingStatus.Sites))
 	oldDivergentCount := make(map[string]int64, len(existingStatus.Sites))
 	oldDetectedBy := make(map[string]v1beta1.DivergenceDetector, len(existingStatus.Sites))
@@ -2871,33 +3933,18 @@ func (r *TopologyManagerRunner) emitFailoverEvents(fg *v1beta1.MysqlFailoverGrou
 	recoveryActive := func(st v1beta1.SiteRecoveryState) bool {
 		return st == v1beta1.RecoveryStateInProgress || st == v1beta1.RecoveryStateBlocked
 	}
-	r.emitOwnLossEvents(fg, existingStatus, snap)
+	r.emitTopologyOutboxEvents(fg, existingStatus, snap, origin)
 	for _, s := range snap.Sites {
-		// Data loss detected: RecoveryBlocked appeared where it wasn't before,
-		// or the periodic re-verification found the divergent set has CHANGED
-		// while the site stayed blocked (it respawned writable, took writes,
-		// and was re-fenced). Re-emitting on a changed count keeps the Event
-		// stream in step with status.sites[].divergentTransactionCount — an admin who
-		// extracts only the first-reported set would lose the rest. An
-		// unchanged count is not re-emitted, and a status that never recorded
-		// a count is treated as unchanged rather than as a new report.
 		countChanged := false
 		if prev, ok := oldDivergentCount[s.Name]; ok && prev != s.DivergentTxnCount {
 			countChanged = true
 		}
-		// The same count can hide a different set (one extra reconciled
-		// while another appeared) or a comparison against another primary;
-		// both are new evidence. A field the old status never recorded
-		// (written before provenance existed) is not.
 		evidenceChanged := oldState[s.Name] == v1beta1.RecoveryStateBlocked &&
 			((oldSet[s.Name] != "" && oldSet[s.Name] != s.DivergentGtid) ||
 				(oldComparedTo[s.Name] != "" && s.DivergenceComparedTo != "" && oldComparedTo[s.Name] != s.DivergenceComparedTo))
 		if s.RecoveryState == v1beta1.RecoveryStateBlocked &&
 			(oldState[s.Name] != v1beta1.RecoveryStateBlocked || countChanged || evidenceChanged) {
 			if s.DivergenceDetectedBy == divergenceDetectedByAudit {
-				// A replica, usually replicating normally, holds history
-				// the primary lacks; "did not replicate before failover"
-				// would send the reader to the wrong playbook.
 				r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventDivergentReplicaDetected,
 					"%d transactions on %s are missing from the primary%s (%s); ordered updates and planned failovers will not promote it. Reclone it or make the primary contain them",
 					s.DivergentTxnCount, s.Name, comparedToSuffix(s.DivergenceComparedTo), truncateGtidHint(s.DivergentGtid))
@@ -2907,12 +3954,6 @@ func (r *TopologyManagerRunner) emitFailoverEvents(fg *v1beta1.MysqlFailoverGrou
 					s.DivergentTxnCount, s.Name)
 			}
 		}
-		// Recovery complete: RecoveryInProgress/RecoveryBlocked cleared. A
-		// marker cleared because the site became WRITABLE (promotion or
-		// re-assert) is not a recovery completion — the site did not rejoin
-		// as a replica — so no Normal event is emitted for it.
-		// Nor is a rejoin that turned into a reclone: the site lacks
-		// transactions it issued, and OwnTransactionsLost says so above.
 		if recoveryActive(oldState[s.Name]) && !recoveryActive(s.RecoveryState) && s.State != state.StateWritable &&
 			s.RecoveryState != v1beta1.RecoveryStateRecloneRequired {
 			if oldState[s.Name] == v1beta1.RecoveryStateBlocked && oldDetectedBy[s.Name] == divergenceDetectedByAudit {
@@ -2936,62 +3977,128 @@ type ownLossAnnouncement struct {
 	failures int
 }
 
-// emitOwnLossEvents announces a site that lacks transactions it issued
-// itself when the report appears and when its set changes, and closes it
-// when it is gone, with the cause. A report that ends with the site
-// writable was not repaired: the site was made the primary as it is.
+// emitOwnLossEvents is a convenience alias for emitTopologyOutboxEvents used
+// by unit tests focused on own-loss Event formatting and deduplication.
+func (r *TopologyManagerRunner) emitOwnLossEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot, mt *managedTopology) {
+	r.emitTopologyOutboxEvents(fg, existingStatus, snap, mt)
+}
+
+// emitTopologyOutboxEvents drains snap.TopologyEvents in Seq order and emits
+// the corresponding Kubernetes Events (FailoverExecuted, DataLossDetected,
+// DivergentReplicaDetected, DivergenceResolved, OldPrimaryRecovered,
+// OwnTransactionsLost, OwnTransactionsLostResolved,
+// OwnTransactionsLostSitePromoted), then reconciles per-site own-loss
+// announcement state (and OwnTransactionsLostRecloneFailing).
 //
-// What was announced last is remembered per manager (ownLossAnnounced);
-// the stored status is consulted only for the first write after a start,
-// because an installed CRD that predates status.sites[].lostGtid prunes
-// the field.
-func (r *TopologyManagerRunner) emitOwnLossEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
-	nn := FailoverGroupNamespacedName(fg)
-	r.mu.RLock()
-	mt := r.managers[nn]
-	r.mu.RUnlock()
+// Each entry with Seq <= mt.eventAnnouncedSeq is skipped so retries,
+// concurrent status writers, and older snapshots do not duplicate Events.
+// mt is the manager the snapshot came from; nil keeps no memory between calls.
+func (r *TopologyManagerRunner) emitTopologyOutboxEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot, mt *managedTopology) {
 	stored := make(map[string]string, len(existingStatus.Sites))
 	for _, s := range existingStatus.Sites {
 		stored[s.Name] = s.LostGtid
 	}
+	announced := map[string]ownLossAnnouncement{}
+	var announcedSeq uint64
 	if mt != nil {
-		mt.ownLossAnnouncedMu.Lock()
-		defer mt.ownLossAnnouncedMu.Unlock()
+		mt.eventOutboxMu.Lock()
+		defer mt.eventOutboxMu.Unlock()
+		if mt.ownLossAnnounced == nil {
+			mt.ownLossAnnounced = map[string]ownLossAnnouncement{}
+		}
+		announced, announcedSeq = mt.ownLossAnnounced, mt.eventAnnouncedSeq
+	}
+	prevOf := func(site string) ownLossAnnouncement {
+		if a, ok := announced[site]; ok {
+			return a
+		}
+		return ownLossAnnouncement{lostGtid: stored[site]}
+	}
+	current := make(map[string]SiteSnapshot, len(snap.Sites))
+	for _, s := range snap.Sites {
+		current[s.Name] = s
+	}
+	lastOwnLoss := make(map[string]int, len(snap.TopologyEvents))
+	for i, e := range snap.TopologyEvents {
+		if e.Kind == TopologyEventOwnLoss && e.OwnLoss != nil {
+			lastOwnLoss[e.OwnLoss.Site] = i
+		}
+	}
+	for i, e := range snap.TopologyEvents {
+		if e.Seq <= announcedSeq {
+			// Announced by an earlier write.
+			continue
+		}
+		switch e.Kind {
+		case TopologyEventFailoverExecuted:
+			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventFailoverExecuted,
+				"Failover completed: %s promoted as new primary", e.Site)
+		case TopologyEventDivergenceDetected:
+			if e.DivergenceDetectedBy == divergenceDetectedByAudit {
+				// A replica, usually replicating normally, holds history
+				// the primary lacks; "did not replicate before failover"
+				// would send the reader to the wrong playbook.
+				r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventDivergentReplicaDetected,
+					"%d transactions on %s are missing from the primary%s (%s); ordered updates and planned failovers will not promote it. Reclone it or make the primary contain them",
+					e.DivergentTxnCount, e.Site, comparedToSuffix(e.DivergenceComparedTo), truncateGtidHint(e.DivergentGtid))
+			} else {
+				r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventDataLossDetected,
+					"%d divergent transactions on %s did not replicate before failover",
+					e.DivergentTxnCount, e.Site)
+			}
+		case TopologyEventDivergenceResolved:
+			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventDivergenceResolved,
+				"Replica %s no longer holds transactions the primary lacks", e.Site)
+		case TopologyEventOldPrimaryRecovered:
+			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventOldPrimaryRecovered,
+				"Old primary %s recovered and is now replicating", e.Site)
+		case TopologyEventOwnLoss:
+			if e.OwnLoss == nil {
+				continue
+			}
+			t := *e.OwnLoss
+			s := t.siteView()
+			prev, known := announced[t.Site]
+			ends := t.LostGtid == ""
+			if ends {
+				if !known {
+					prev = ownLossAnnouncement{lostGtid: stored[t.Site]}
+				}
+				if prev.lostGtid == "" {
+					prev.lostGtid = t.EndedGtid
+				}
+			} else {
+				if !known {
+					prev = ownLossAnnouncement{}
+				}
+				if cur, ok := current[t.Site]; ok && lastOwnLoss[t.Site] == i && cur.LostGtid == t.LostGtid {
+					// The site's newest change, and the report still stands:
+					// announce it as the snapshot shows it (holder, count, a
+					// divergence block recorded since). An earlier change of
+					// the same set keeps its own details.
+					s = cur
+				}
+			}
+			r.announceOwnLossChange(fg, prev, s, ends)
+			next := ownLossAnnouncement{lostGtid: t.LostGtid}
+			if t.LostGtid != "" && t.LostGtid == prev.lostGtid {
+				next.failures = prev.failures
+			}
+			announced[t.Site] = next
+		}
+	}
+	if snap.TopologyEventSeq < announcedSeq {
+		// Built before a snapshot whose write announced newer changes:
+		// its sites show an older state, not a change.
+		return
+	}
+	if mt != nil {
+		mt.eventAnnouncedSeq = snap.TopologyEventSeq
 	}
 	for _, s := range snap.Sites {
-		prev := ownLossAnnouncement{lostGtid: stored[s.Name]}
-		if mt != nil {
-			if a, ok := mt.ownLossAnnounced[s.Name]; ok {
-				prev = a
-			}
-		}
+		prev := prevOf(s.Name)
+		r.announceOwnLossChange(fg, prev, s, false)
 		next := ownLossAnnouncement{lostGtid: s.LostGtid}
-		switch {
-		case s.LostGtid != "" && s.LostGtid != prev.lostGtid:
-			what := fmt.Sprintf("replication cannot bring them back and a promotion would issue their GTIDs again. The operator does not replicate or promote it and reclones it (by hand: kubectl bloodraven reclone %s %s --cold)", fg.Name, s.Name)
-			switch {
-			case s.RecoveryState == v1beta1.RecoveryStateBlocked:
-				what = fmt.Sprintf("replication cannot bring them back and a promotion would issue their GTIDs again. It also holds transactions the primary lacks, so it is not recloned automatically: decide about those, then reclone it (kubectl bloodraven reclone %s %s)", fg.Name, s.Name)
-			case s.LostToWitness:
-				holder := lostHeldBy(s.LostComparedTo)
-				what = fmt.Sprintf("the primary does not hold them either, so the site keeps replicating and is not recloned automatically; it is not promoted while %s holds them. Reclone %s to discard them, or replay them onto the primary (this site then receives them by replication), or reclone %s (kubectl bloodraven reclone %s %s --cold)",
-					holder, holder, s.Name, fg.Name, s.Name)
-			}
-			r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventOwnTransactionsLost,
-				"%s lacks %d transactions it issued itself that %s holds (%s); %s",
-				s.Name, s.LostTxnCount, lostHeldBy(s.LostComparedTo), truncateGtidHint(s.LostGtid), what)
-		case s.LostGtid == "" && prev.lostGtid != "" && s.State == state.StateWritable:
-			r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventOwnTransactionsLostSitePromoted,
-				"%s is the primary although it lacks transactions it issued itself (%s) and was not recloned; unless its server_uuid was changed first it issues their GTIDs again",
-				s.Name, truncateGtidHint(prev.lostGtid))
-		case s.LostGtid == "" && prev.lostGtid != "":
-			why := s.LostCleared
-			if why == "" {
-				why = "a new comparison no longer finds transactions it issued and lacks"
-			}
-			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventOwnTransactionsLostResolved,
-				"%s is no longer reported as lacking transactions it issued itself: %s", s.Name, why)
-		}
 		if s.LostGtid != "" && s.LostGtid == prev.lostGtid {
 			next.failures = prev.failures
 		}
@@ -3001,13 +4108,83 @@ func (r *TopologyManagerRunner) emitOwnLossEvents(fg *v1beta1.MysqlFailoverGroup
 				"the automatic reclone of %s, which lacks transactions it issued itself, has failed %d times in a row (%s); every attempt makes the primary send its whole data set. See the BootstrapFailed condition for the clone's error, or reclone it by hand once the cause is fixed: kubectl bloodraven reclone %s %s --cold",
 				s.Name, s.RecloneFailures, s.RecloneWaiting, fg.Name, s.Name)
 		}
-		if mt != nil {
-			if mt.ownLossAnnounced == nil {
-				mt.ownLossAnnounced = map[string]ownLossAnnouncement{}
-			}
-			mt.ownLossAnnounced[s.Name] = next
-		}
+		announced[s.Name] = next
 	}
+}
+
+// eventAnnouncedCopy returns what mt's status writes announced, for a
+// manager that takes its event outbox over.
+func (mt *managedTopology) eventAnnouncedCopy() (map[string]ownLossAnnouncement, uint64) {
+	mt.eventOutboxMu.Lock()
+	defer mt.eventOutboxMu.Unlock()
+	return maps.Clone(mt.ownLossAnnounced), mt.eventAnnouncedSeq
+}
+
+// announceOwnLossChange emits the Event for the change of site s's report
+// from prev, the report announced last, to what s shows: a new or changed
+// set, its end with the cause, or its end by a promotion. ends says that
+// s is the end of a report the manager had, which is closed also when
+// nothing announced its set (a report restored without it).
+func (r *TopologyManagerRunner) announceOwnLossChange(fg *v1beta1.MysqlFailoverGroup, prev ownLossAnnouncement, s SiteSnapshot, ends bool) {
+	closes := s.LostGtid == "" && (prev.lostGtid != "" || ends)
+	switch {
+	case s.LostGtid != "" && s.LostGtid != prev.lostGtid:
+		what := fmt.Sprintf("replication cannot bring them back and a promotion would issue their GTIDs again. The operator does not replicate or promote it and reclones it (by hand: kubectl bloodraven reclone %s %s --cold)", fg.Name, s.Name)
+		switch {
+		case s.RecoveryState == v1beta1.RecoveryStateBlocked:
+			what = fmt.Sprintf("replication cannot bring them back and a promotion would issue their GTIDs again. It also holds transactions the primary lacks, so it is not recloned automatically: decide about those, then reclone it (kubectl bloodraven reclone %s %s)", fg.Name, s.Name)
+		case s.LostToWitness:
+			holder := lostHeldBy(s.LostComparedTo)
+			what = fmt.Sprintf("the primary does not hold them either, so the site keeps replicating and is not recloned automatically; it is not promoted while %s holds them. Reclone %s to discard them, or replay them onto the primary (this site then receives them by replication), or reclone %s (kubectl bloodraven reclone %s %s --cold)",
+				holder, holder, s.Name, fg.Name, s.Name)
+		}
+		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventOwnTransactionsLost,
+			"%s lacks %d transactions it issued itself that %s holds (%s); %s",
+			s.Name, s.LostTxnCount, lostHeldBy(s.LostComparedTo), truncateGtidHint(s.LostGtid), what)
+	case closes && s.State == state.StateWritable:
+		set := truncateGtidHint(prev.lostGtid)
+		if set == "" {
+			set = "the set was not stored"
+		}
+		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventOwnTransactionsLostSitePromoted,
+			"%s is the primary although it lacks transactions it issued itself (%s) and was not recloned; unless its server_uuid was changed first it issues their GTIDs again",
+			s.Name, set)
+	case closes:
+		why := s.LostCleared
+		if why == "" {
+			why = "a new comparison no longer finds transactions it issued and lacks"
+		}
+		r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventOwnTransactionsLostResolved,
+			"%s is no longer reported as lacking transactions it issued itself: %s", s.Name, why)
+	}
+}
+
+// announceTopologyEvents submits the topology outbox Events of a status
+// write that succeeded (or found its status stored) and acknowledges
+// origin's outbox up to the snapshot, so origin's later snapshots, and a
+// manager that takes its outbox over, do not carry the transitions again.
+func (r *TopologyManagerRunner) announceTopologyEvents(origin *managedTopology, fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
+	if r.recorder != nil {
+		r.emitTopologyOutboxEvents(fg, existingStatus, snap, origin)
+	}
+	if origin != nil {
+		origin.tm.ackTopologyEventOutbox(snap.TopologyEventSeq)
+	}
+}
+
+// storedStatusEquals reports whether the status the API server holds for
+// nn is want, read past the informer cache when an uncached reader is
+// wired.
+func (r *TopologyManagerRunner) storedStatusEquals(ctx context.Context, nn types.NamespacedName, want *v1beta1.MysqlFailoverGroupStatus) (bool, error) {
+	var reader client.Reader = r.client
+	if r.apiReader != nil {
+		reader = r.apiReader
+	}
+	var live v1beta1.MysqlFailoverGroup
+	if err := reader.Get(ctx, nn, &live); err != nil {
+		return false, err
+	}
+	return equality.Semantic.DeepEqual(&live.Status, want), nil
 }
 
 // emitPITRArchiveReissueRisk fires when a status write persisted an
@@ -3194,8 +4371,8 @@ func (r *TopologyManagerRunner) emitKeyringPromotionEvents(fg *v1beta1.MysqlFail
 		if len(snap.RestoreReclonePromotionRefused) > 0 {
 			r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventPromotionRefusedReclonePending,
 				"automatic promotion refused: %s not yet recloned after the in-place restore and hold pre-restore data; "+
-					"bring the primary back, or accept that data by removing status.restoreReclones "+
-					"(kubectl patch mfg <group> --subresource=status --type=json -p '[{\"op\":\"remove\",\"path\":\"/status/restoreReclones\"}]')",
+					"bring the primary back, or follow the break-glass reclone-queue release runbook "+
+					"(/docs/backup-and-restore/backup-restore#break-glass-releasing-the-reclone-queue) to accept that data",
 				strings.Join(snap.RestoreReclonePromotionRefused, ", "))
 		}
 		mt.lastRestoreReclonePromotionRefused = append([]string(nil), snap.RestoreReclonePromotionRefused...)
@@ -3213,8 +4390,37 @@ func (r *TopologyManagerRunner) emitKeyringPromotionEvents(fg *v1beta1.MysqlFail
 		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventPromotionRefusedCandidateBehind,
 			"emergency failover to %s refused: the old primary %s answered the fence and %s did not catch up with it (%d transactions missing, waited %s: %s); old primary %s; next attempt at %s",
 			c.Candidate, c.OldPrimary, c.Candidate, c.MissingTransactions, c.Waited.Round(time.Millisecond), c.Reason,
-			catchUpOldPrimaryOutcomeText(c.OldPrimaryOutcome), c.RetryAt.UTC().Format(time.RFC3339))
+			catchUpOldPrimaryOutcomeText(c.OldPrimaryOutcome, c.Keeps, c.KeepsReleased), c.RetryAt.UTC().Format(time.RFC3339))
 		mt.lastCatchUpRefusalSeq = c.Seq
+	}
+	if w := snap.OldPrimaryFenceWait; w != nil && w.Seq != mt.lastFenceWaitSeq {
+		if w.Blocked {
+			r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventFailoverBlockedOldPrimaryFenceFailed,
+				"emergency failover to %s held back: the old primary %s may still take writes, %s; it waits until its sidecar fences it",
+				w.Candidate, w.OldPrimary, w.Reason)
+		} else {
+			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventFailoverAwaitingOldPrimaryFence,
+				"emergency failover to %s held back until the old primary %s is fenced: its fence is not proven yet; %s",
+				w.Candidate, w.OldPrimary, w.Reason)
+		}
+		mt.lastFenceWaitSeq = w.Seq
+	}
+	if g := snap.LegacyFenceGrant; g != nil && g.Seq != mt.lastLegacyGrantSeq {
+		// One Event per promotion, naming every member proven on the
+		// legacy path (V26); a single member keeps the original wording.
+		paths, verb := g.Path, "is"
+		if len(g.Members) > 1 {
+			parts := make([]string, len(g.Members))
+			for i, m := range g.Members {
+				parts[i] = m.OldPrimary + ": " + m.Path
+			}
+			paths, verb = strings.Join(parts, ", "), "are"
+		}
+		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventFailoverLegacyOldPrimaryUnproven,
+			"emergency failover from %s promoted %s without a lease proof: a sidecar without the operator lease (<= v1.10.0) may run there (%s); "+
+				"let the ordered update hand off the primary to a current sidecar, and check that %s %s not writable",
+			g.OldPrimary, g.Candidate, paths, g.OldPrimary, verb)
+		mt.lastLegacyGrantSeq = g.Seq
 	}
 	if snap.BootstrapRefusedRestoreHold != mt.lastBootstrapRefusedRestoreHold {
 		if snap.BootstrapRefusedRestoreHold != "" {
@@ -3588,18 +4794,45 @@ func bootstrapLabel(source string) string {
 }
 
 // updateBootstrappingCondition updates ONLY the Bootstrapping condition on the
-// CR, stamped with generation (the manager's applied generation). It is
-// invoked from the bootstrap goroutine on phase transitions; using a
-// dedicated path (rather than updateCRStatus with a partially populated
-// TopologySnapshot) prevents inadvertently clearing unrelated conditions.
-func (r *TopologyManagerRunner) updateBootstrappingCondition(ctx context.Context, nn types.NamespacedName, generation int64, phase, errMsg, source string) {
+// CR, stamped with generation (the manager's applied generation), and
+// status.bootstrapFailure (failure, nil while none stands), so a failure
+// is durable from the first write that reports it. It is invoked from the
+// bootstrap goroutine on phase transitions; using a dedicated path (rather
+// than updateCRStatus with a partially populated TopologySnapshot)
+// prevents inadvertently clearing unrelated conditions. It does not write
+// status.topologyProblems: the changed condition no longer matches its
+// digest, so the attribution reads as unknown until the full status write
+// the phase change requests.
+//
+// view is the manager's bootstrap state, sampled in one critical section,
+// and origin the manager that sampled it. Every attempt, conflict retries
+// included, re-checks after reading the object that origin is still the
+// group's manager, that the object is the incarnation it was started for,
+// and that view is still origin's: a view the manager has moved past is
+// not written (errBootstrapViewMoved), because the newer one is written by
+// its own call or by the full status write, and writing the older one
+// after it would undo it. A write that the API server accepts after such
+// a change is not possible: the change's own write reads the object after
+// this one is stored, or makes this one conflict. It returns nil once
+// view is stored.
+func (r *TopologyManagerRunner) updateBootstrappingCondition(ctx context.Context, nn types.NamespacedName, origin *managedTopology, generation int64, view BootstrapView) error {
+	// An unchanged status counts as proof that a failed clone has been
+	// recorded before its identity annotation is removed. Read it live.
+	reader := r.apiReader
+	if reader == nil {
+		reader = r.client
+	}
 	err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
 		var fresh v1beta1.MysqlFailoverGroup
-		if err := r.client.Get(ctx, nn, &fresh); err != nil {
+		if err := reader.Get(ctx, nn, &fresh); err != nil {
+			return err
+		}
+		if err := r.bootstrapWriterCurrent(nn, origin, &fresh, view); err != nil {
 			return err
 		}
 		before := fresh.Status.DeepCopy()
-		setBootstrappingCondition(&fresh.Status.Conditions, generation, metav1.Now(), BootstrapPhase(phase), errMsg, source)
+		setBootstrappingCondition(&fresh.Status.Conditions, generation, metav1.Now(), BootstrapPhase(view.Phase), view.Error, view.Source)
+		fresh.Status.BootstrapFailure = view.Failure
 		if equality.Semantic.DeepEqual(before, &fresh.Status) {
 			return nil
 		}
@@ -3608,10 +4841,42 @@ func (r *TopologyManagerRunner) updateBootstrappingCondition(ctx context.Context
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			r.logger.Warn("CR deleted during bootstrapping condition update, skipping", "fg", nn)
-			return
+			return err
+		}
+		if errors.Is(err, errBootstrapViewMoved) || errors.Is(err, errBootstrapWriterRetired) {
+			r.logger.Debug("bootstrapping condition update skipped", "fg", nn, "reason", err)
+			return err
 		}
 		r.logger.Error("update bootstrapping condition", "fg", nn, "error", err)
 	}
+	return err
+}
+
+// errBootstrapViewMoved: the bootstrap state a status write was computed
+// from is no longer the manager's.
+var errBootstrapViewMoved = errors.New("the manager's bootstrap state changed since the write was computed")
+
+// errBootstrapWriterRetired: the manager that would write is no longer the
+// group's, or the group is another incarnation.
+var errBootstrapWriterRetired = errors.New("the topology manager is no longer the group's")
+
+// bootstrapWriterCurrent checks, on an object just read for a write, that
+// origin is still nn's manager for that incarnation and that view is still
+// its bootstrap state.
+func (r *TopologyManagerRunner) bootstrapWriterCurrent(nn types.NamespacedName, origin *managedTopology, fresh *v1beta1.MysqlFailoverGroup, view BootstrapView) error {
+	if origin == nil {
+		return nil
+	}
+	r.mu.RLock()
+	current := r.managers[nn]
+	r.mu.RUnlock()
+	if current != origin || origin.tm == nil || !sameIncarnation(origin.uid, fresh.UID) {
+		return errBootstrapWriterRetired
+	}
+	if !origin.tm.BootstrapView().Equal(view) {
+		return errBootstrapViewMoved
+	}
+	return nil
 }
 
 // siteStatusFromSnapshot is the status.sites[] entry of one site snapshot.
@@ -3620,6 +4885,7 @@ func siteStatusFromSnapshot(s SiteSnapshot, maxLagSeconds int64) v1beta1.SiteSta
 	status := v1beta1.SiteStatus{
 		Name:                    s.Name,
 		State:                   apiSiteState(s.State),
+		LastProbeAnswer:         s.LastProbeAnswer,
 		SourceHost:              s.SourceHost,
 		SourceConvergenceState:  v1beta1.SourceConvergenceState(s.SourceConvergenceState),
 		SourceConvergenceReason: s.SourceConvergenceReason,
@@ -3635,11 +4901,29 @@ func siteStatusFromSnapshot(s SiteSnapshot, maxLagSeconds int64) v1beta1.SiteSta
 	status.Replication = lagHysteresis(s.PublishedReplication,
 		siteReplicationState(s.State, s.Replication, s.ReplicaStatusRead, s.ReplicationHealthy, maxLagSeconds),
 		s.Replication, maxLagSeconds)
+	status.ServerUUID = s.ServerUUID
+	status.GtidExecuted = s.GtidExecuted
 	if s.Replication != nil {
 		status.SecondsBehindSource = s.Replication.SecondsBehindSource
 		status.GtidExecuted = s.Replication.ExecutedGtidSet
+		status.ReplicationError = truncateUTF8(s.Replication.LastError, maxReplicationErrorBytes)
 	}
 	return status
+}
+
+// maxReplicationErrorBytes bounds status.sites[].replicationError (the
+// CRD's maxLength).
+const maxReplicationErrorBytes = 512
+
+// truncateUTF8 returns s cut to at most n bytes at a rune boundary.
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func conditionBool(v bool) metav1.ConditionStatus {
@@ -3654,7 +4938,7 @@ func conditionBool(v bool) metav1.ConditionStatus {
 // copy, which would undo a concurrent reconciler write.
 // AutomaticFailoverHeld is the planned-failover automation hold: a runner
 // status write must never drop it.
-var reconcilerOwnedConditions = []string{v1beta1.ConditionEncryptionAtRestReady, v1beta1.ConditionS3CredentialsReady, v1beta1.ConditionPITRMysqlConfAccepted, v1beta1.ConditionPITRArchiveBindingReady, v1beta1.ConditionAutomaticFailoverHeld}
+var reconcilerOwnedConditions = []string{v1beta1.ConditionRestoreInPlaceDamagedPrimaryFenced, v1beta1.ConditionEncryptionAtRestReady, v1beta1.ConditionS3CredentialsReady, v1beta1.ConditionPITRMysqlConfAccepted, v1beta1.ConditionPITRArchiveBindingReady, v1beta1.ConditionAutomaticFailoverHeld}
 
 // setCondition sets or updates a condition in the slice, preserving LastTransitionTime
 // if the status has not changed.
@@ -3720,13 +5004,21 @@ func buildSiteDSNFromCreds(username, password string, fg *v1beta1.MysqlFailoverG
 }
 
 // catchUpOldPrimaryOutcomeText words CandidateNotCaughtUpError.OldPrimary
-// for the PromotionRefusedCandidateBehind Event.
-func catchUpOldPrimaryOutcomeText(outcome string) string {
+// for the PromotionRefusedCandidateBehind Event; keeps is the old primary
+// whose writes were to go back (CandidateNotCaughtUpError.Keeps), and
+// keepsReleased whether its release confirmed it.
+func catchUpOldPrimaryOutcomeText(outcome, keeps string, keepsReleased bool) string {
 	switch outcome {
 	case OldPrimaryUnfenced:
 		return "unfenced and serving writes again"
 	case OldPrimaryLeftFenced:
 		return "left fenced: it was read-only before the failover fenced it"
+	case OldPrimaryLeftFencedBesideAnother:
+		if !keepsReleased {
+			return fmt.Sprintf("left fenced: it was writable, and so was old primary %s, whose release did not unfence it "+
+				"(see the operator log); neither holds writes, and neither is to be recloned before their transactions are compared", keeps)
+		}
+		return fmt.Sprintf("left fenced: it was writable, and old primary %s got its writes back", keeps)
 	default:
 		return "not unfenced (see the operator log: it restarted, lost transactions, or the unfence failed)"
 	}

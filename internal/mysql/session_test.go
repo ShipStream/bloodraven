@@ -112,6 +112,7 @@ func TestSession_MethodsRunOnThePinnedServer(t *testing.T) {
 		"SELECT @@server_uuid, @@global.gtid_executed",
 		"SHOW REPLICA STATUS",
 		"STOP REPLICA",
+		mysql.SetSessionSQLModeStatement,
 		"CHANGE REPLICATION SOURCE TO SOURCE_HOST='pdx', SOURCE_USER='repl', SOURCE_PASSWORD='pw', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1",
 		"START REPLICA",
 		"STOP REPLICA",

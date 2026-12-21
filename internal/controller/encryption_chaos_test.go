@@ -466,7 +466,9 @@ func TestEncryptionChaos_APIFailureStallsWithoutBricking(t *testing.T) {
 // the pod is already running. Anything else rolls the pod — and rolling
 // an unsealed pod destroys the tmpfs keyring.
 func TestEncryptionChaos_OperatorRestartAtEveryPhaseBoundary(t *testing.T) {
-	raw := []byte("keyring")
+	// A real keyring document with an InnoDB master key: an Escrowed site
+	// without a Deployment has its escrow checked by the seal gate.
+	raw := defaultCoverageKeyring("dc1")
 	digest := keyringDigest(raw)
 
 	cases := []struct {
@@ -651,7 +653,6 @@ func TestEncryptionChaos_UnsealedPodRestartDoesNotSealTheOldEscrow(t *testing.T)
 	// Now the rotation genuinely completes with a new digest that is not
 	// yet escrowed. Still not sealable.
 	rotated := liveKeyring(keyringDigest([]byte("post-rotation")), false)
-	rotated.RotateDone = true
 	r.keyringStatus = scriptedKeyring(map[string]*internalmysql.KeyringStatus{"dc2": rotated})
 	if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
 		t.Fatalf("post-rotation reconcile: %v", err)
@@ -860,7 +861,7 @@ func TestEncryptionChaos_RotationRefusedDuringTopologyOperations(t *testing.T) {
 			r, c := encReconciler(t, scriptedKeyring(nil), fg)
 			store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
 			for _, s := range []string{"dc1", "dc2"} {
-				if _, err := store.put(ctx, fg, s, []byte("k")); err != nil {
+				if _, err := store.put(ctx, fg, s, testEscrowDoc); err != nil {
 					t.Fatalf("seed: %v", err)
 				}
 			}

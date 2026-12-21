@@ -35,8 +35,10 @@ const (
 	// False/InProgress before.
 	//
 	// MysqlStandbyCluster: True/SourceDiscovered when BucketReadable and
-	// SourceConfigKnown are both True; otherwise False with the reason of
-	// the first of the two that is not.
+	// SourceConfigKnown are both True and PITRArchiveBindingReady is True
+	// or absent; otherwise the status, reason and message of the first of
+	// the three that is not (False, or Unknown for a binding still to be
+	// taken).
 	ConditionReady = "Ready"
 )
 
@@ -87,7 +89,11 @@ const (
 	// subsystem.
 	ConditionEncryptionAtRestReady = "EncryptionAtRestReady"
 	// ConditionPITRArchiveBindingReady reports the group's PITR archive
-	// bindings.
+	// bindings. A MysqlStandbyCluster has it too, for the binding of the
+	// source archive it reads at its current destination: True/Bound,
+	// False/KeyChangeRefused, EncryptionChangeRefused, KeySourceRemoved,
+	// KeyMaterialLost, KeySnapshotCreateFailed or BindingLimitReached, or
+	// Unknown/Authenticating until a scan verifies the archive there.
 	ConditionPITRArchiveBindingReady = "PITRArchiveBindingReady"
 	// ConditionPITRArchiveReady reports whether every site's PITR archiver is
 	// running. It is separate from Degraded, which replication reasons
@@ -123,6 +129,15 @@ const (
 	ConditionArtifactCleanup  = "ArtifactCleanup"
 	ConditionJobCreated       = "JobCreated"
 	ConditionMetadataComplete = "MetadataComplete"
+	// ConditionKeptPastRetention is present on a finished MysqlBackup whose
+	// spec.retentionPolicy is Keep, and is written by each retention pass
+	// of its profile: True/RetentionPolicyKeep when the profile's retention
+	// would delete the backup without the Keep (setting retentionPolicy
+	// back to Profile deletes it), False/WithinRetention when retention
+	// would keep it anyway. It is information about the last pass, not a
+	// promise: time passing alone moves a backup out of keepWithinDays. It
+	// is removed when retentionPolicy is Profile.
+	ConditionKeptPastRetention = "KeptPastRetention"
 )
 
 // MysqlBackupVerification condition types.
@@ -245,7 +260,11 @@ const (
 	// site and not promoted the standby yet, or a planned failover has
 	// fenced its source and not promoted its target yet. The pause is
 	// bounded and ends without anyone acting; the message names the
-	// operation. The same topology from any other cause is NoPrimary.
+	// operation. The same topology from any other cause is NoPrimary. It is
+	// also the Pending reason of a MysqlDatabase with something to apply
+	// while its group is in such a pause (an ordered update's handoff; a
+	// planned failover reports PlannedFailoverInProgress); a Ready tenant
+	// keeps Ready through the pause.
 	ReasonPlannedWritePause = "PlannedWritePause"
 	// ReasonOwnTransactionsLost is the RecoveryPending and Degraded reason,
 	// and the Warning Event reason, for a site that lacks transactions it
@@ -314,6 +333,12 @@ const (
 	ReasonPendingTimedOut   = "PendingTimedOut"
 	ReasonProducerStopStuck = "ProducerStopStuck"
 	ReasonProfileReadOnly   = "ProfileReadOnly"
+	// ReasonRetentionPolicyKeep is KeptPastRetention=True: only
+	// spec.retentionPolicy Keep stops retention from deleting the backup.
+	ReasonRetentionPolicyKeep = "RetentionPolicyKeep"
+	// ReasonWithinRetention is KeptPastRetention=False: the profile's
+	// retention would keep the backup without the Keep as well.
+	ReasonWithinRetention = "WithinRetention"
 	// ReasonRunning is the Ready=False reason of a MysqlBackup whose Job
 	// runs.
 	ReasonRunning             = "Running"
@@ -360,12 +385,18 @@ const (
 	ReasonPlannedFailoverInProgress = "PlannedFailoverInProgress"
 	ReasonPreExistingOwnerUser      = "PreExistingOwnerUser"
 	ReasonPreExistingUser           = "PreExistingUser"
-	ReasonPrimaryUnavailable        = "PrimaryUnavailable"
-	ReasonRestoreInProgress         = "RestoreInProgress"
-	ReasonUserClaimedBySibling      = "UserClaimedBySibling"
-	ReasonUserReserved              = "UserReserved"
-	ReasonUserSecretIncomplete      = "UserSecretIncomplete"
-	ReasonUserSecretMissing         = "UserSecretMissing"
+	// ReasonPrimaryNotVerified keeps a MysqlDatabase Pending when its
+	// applied state could not be verified on a new primary within the
+	// verification bound after a failover (the primary stayed unreachable,
+	// read-only or unsettled). Only the verification bound and ceiling set
+	// it, so it is distinguishable from an apply-time PrimaryUnavailable.
+	ReasonPrimaryNotVerified   = "PrimaryNotVerified"
+	ReasonPrimaryUnavailable   = "PrimaryUnavailable"
+	ReasonRestoreInProgress    = "RestoreInProgress"
+	ReasonUserClaimedBySibling = "UserClaimedBySibling"
+	ReasonUserReserved         = "UserReserved"
+	ReasonUserSecretIncomplete = "UserSecretIncomplete"
+	ReasonUserSecretMissing    = "UserSecretMissing"
 )
 
 // MysqlStandbyCluster condition reasons.
@@ -381,6 +412,13 @@ const (
 	ReasonAuthFailed              = "AuthFailed"
 	ReasonConfigError             = "ConfigError"
 	ReasonDumpFound               = "DumpFound"
+	// PITRArchiveBindingReady=False reasons of a standby: the
+	// spec.source.decryption Secret or key of a bound Passphrase archive is
+	// gone (the standby keeps reading with its key snapshot, but a restore
+	// that reads the Secret would have no key), or the key snapshot of a
+	// verified archive could not be created (quota, admission, RBAC).
+	ReasonKeySnapshotCreateFailed = "KeySnapshotCreateFailed"
+	ReasonKeySourceRemoved        = "KeySourceRemoved"
 	ReasonListFailed              = "ListFailed"
 	ReasonListSucceeded           = "ListSucceeded"
 	ReasonMetadataUnreadable      = "MetadataUnreadable"
@@ -554,4 +592,14 @@ const (
 const (
 	DeploymentLeaseRevokedByOperator      = "OperatorRevoked"
 	DeploymentLeaseRevokedTopologyChanged = "TopologyChanged"
+)
+
+const (
+	// ConditionRestoreInPlaceDamagedPrimaryFenced reports the persistent full-instance restore fence.
+	ConditionRestoreInPlaceDamagedPrimaryFenced = "RestoreInPlaceDamagedPrimaryFenced"
+
+	ReasonRestoreFailedAfterJob      = "RestoreFailedAfterJob"
+	ReasonRepaired                   = "Repaired"
+	ReasonAwaitingPrimaryObservation = "AwaitingPrimaryObservation"
+	ReasonRestoreDamagedPrimary      = "RestoreDamagedPrimary"
 )

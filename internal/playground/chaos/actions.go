@@ -304,9 +304,12 @@ func (a *Actions) LabelNode(ctx context.Context, name string, labels map[string]
 //
 // Why scrub taints across all nodes (not just the replica's): the
 // readonly taint is per-FG, and it's applied to every non-writable
-// site's node. The replica node usually carries it, and the
-// local-path-provisioner helper that fulfills a PVC does not tolerate
-// it. Clearing it on every node is cheap and idempotent.
+// site's node. The replica node usually carries it. setup.sh and the
+// reset make the local-path-provisioner helper that fulfills a PVC
+// tolerate it (#294), but a provisioner that has not loaded that template
+// (a cluster set up before it, a k3s server that re-applied its
+// local-path-config) evicts the helper. Scenarios also rely on the wipe
+// removing the taints. Clearing it on every node is cheap and idempotent.
 //
 // The operator taints a node only when its site loses writability
 // (state.EvalPerSiteTransition): a replica that goes read-only →

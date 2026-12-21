@@ -170,7 +170,10 @@ func TestIDAssignment_PlatformRendering(t *testing.T) {
 			fg := build()
 			fg.Spec.IDAssignment = v1beta1.IDAssignmentPlatform
 			templates, hashes := idAssignmentRender(t, fg)
-			changes := fg.Spec.EncryptionEnabled() || (fg.Spec.Backup != nil && fg.Spec.Backup.PITR != nil)
+			// Under Operator the sidecar always defaults to mysqld's uid/gid
+			// (for kill(2), PITR and encryption), so Platform changes the pod
+			// template and hash for every group.
+			changes := true
 			r, _ := encReconciler(t, scriptedKeyring(nil), fg)
 			reconcileOnce(t, r)
 			for _, site := range fg.Spec.Sites {
@@ -230,24 +233,17 @@ func TestIDAssignment_PlatformKeepsUserIDs(t *testing.T) {
 
 func TestSidecarDefaultsMySQLIDs(t *testing.T) {
 	for _, tc := range []struct {
-		encryption, pitr bool
-		mode             v1beta1.IDAssignment
-		want             bool
+		mode v1beta1.IDAssignment
+		want bool
 	}{
-		{want: false},
-		{pitr: true, want: true},
-		{encryption: true, want: true},
-		{pitr: true, mode: v1beta1.IDAssignmentOperator, want: true},
-		{pitr: true, mode: v1beta1.IDAssignmentPlatform, want: false},
-		{encryption: true, mode: v1beta1.IDAssignmentPlatform, want: false},
+		{mode: "", want: true},
+		{mode: v1beta1.IDAssignmentOperator, want: true},
+		{mode: v1beta1.IDAssignmentPlatform, want: false},
 	} {
 		fg := newTestFG()
-		if tc.encryption {
-			fg = encTestFG()
-		}
 		fg.Spec.IDAssignment = tc.mode
-		if got := sidecarDefaultsMySQLIDs(fg, tc.pitr); got != tc.want {
-			t.Errorf("encryption=%v pitr=%v idAssignment=%q: got %v, want %v", tc.encryption, tc.pitr, tc.mode, got, tc.want)
+		if got := sidecarDefaultsMySQLIDs(fg); got != tc.want {
+			t.Errorf("idAssignment=%q: got %v, want %v", tc.mode, got, tc.want)
 		}
 	}
 }

@@ -71,4 +71,4 @@
 
 **Front:** Confusable pair: `maxLagSeconds` versus `maxLagWait`.
 
-**Back:** `spec.replication.maxLagSeconds` (default 300) drives only the `ReplicationLagging` Degraded condition; `spec.plannedFailover.maxLagWait` (default 5m) is the timeout on the GTID superset gate.
+**Back:** `spec.replication.maxLagSeconds` (default 300) reports lag (a site's `Lagging` state and the `ReplicationLagging` Degraded condition); `spec.plannedFailover.maxLagWait` (default 5m) is the timeout on the GTID superset gate.

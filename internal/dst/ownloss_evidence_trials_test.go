@@ -116,35 +116,51 @@ func TestTrial_WitnessReportSurvivesASilentWitness(t *testing.T) {
 //
 //   - p009: a clone into beta, a replica, is issued and fails. beta keeps
 //     its data and its server_uuid.
-//   - p012: alpha, the primary, crashes; beta is promoted and issues
-//     transactions. p016: alpha returns and rejoins beta. p024: alpha's
-//     receiver stalls, so alpha stops receiving what beta issues; gamma
-//     keeps receiving it.
-//   - p034: beta crashes and alpha is promoted without beta's last
-//     transactions. p036: beta's data directory comes back twelve ticks
-//     old, without those transactions; p040: it boots and rejoins alpha,
+//   - p012: alpha, the primary, crashes; beta is promoted (p032, once the
+//     emergency failover gate has waited out alpha's operator lease) and
+//     issues transactions. p038: alpha returns and rejoins beta. p046:
+//     alpha's receiver stalls, so alpha stops receiving what beta issues;
+//     gamma keeps receiving it.
+//   - p056: beta crashes and alpha is promoted (p076) without beta's last
+//     transactions. p058: beta's data directory comes back twelve ticks
+//     old, without those transactions; p082: it boots and rejoins alpha,
 //     which lacks them too.
 //   - gamma holds them. The audit finds gamma divergent, and must look at
 //     the site that issued those transactions: beta no longer holds them,
 //     and promoted it would issue their GTIDs again. beta gets a witness
 //     report.
-//   - p064: a planned failover to beta is requested, and refused.
+//   - p106: a planned failover to beta is requested, and refused.
 //
 // Before the fix the clone marker was written when the clone was issued,
 // the cross-check filtered on the identities no clone had superseded
 // without reading the site, and so never read beta: no report, and the
 // planned failover made beta writable.
+//
+// The scheduler's draws are seeded (failedCloneSchedSeed). With the first
+// seed the scheduler replaces the manager at p032 in the middle of beta's
+// promotion, and again at p035. The retired manager's in-flight promotion
+// is refused by the promotion's last gate (its fence gate went to the
+// replacement), and its successor has not promoted beta when alpha returns
+// at p038: alpha, the recorded target and GTID-complete, is re-asserted,
+// beta never issues a transaction, and the trial never reaches the history
+// it is about. That outcome is safe and matches the operator; the trial
+// uses a seed whose draws leave the promotion alone.
 func TestTrial_FailedCloneDoesNotHideAWitnessReport(t *testing.T) {
-	r, logs := runEvidenceTrial(t, evidenceTrial([]Op{
+	trial := evidenceTrial([]Op{
 		{At: 9, Kind: OpFailedClone, Site: "beta"},
 		{At: 12, Kind: OpCrash, Site: "alpha", Fenced: true},
-		{At: 16, Kind: OpRecover, Site: "alpha", Fenced: true},
-		{At: 24, Kind: OpStallFetch, Site: "alpha"},
-		{At: 34, Kind: OpCrash, Site: "beta", Fenced: true},
-		{At: 36, Kind: OpRegressSite, Site: "beta", K: 12},
-		{At: 38, Kind: OpHealFetch, Site: "alpha"},
-		{At: 40, Kind: OpRegressBoot, Site: "beta", Fenced: true},
-	}, 90, Op{At: 64, Kind: OpPlannedFailover, Site: "beta"}))
+		{At: 38, Kind: OpRecover, Site: "alpha", Fenced: true},
+		{At: 46, Kind: OpStallFetch, Site: "alpha"},
+		{At: 56, Kind: OpCrash, Site: "beta", Fenced: true},
+		{At: 58, Kind: OpRegressSite, Site: "beta", K: 12},
+		{At: 80, Kind: OpHealFetch, Site: "alpha"},
+		{At: 82, Kind: OpRegressBoot, Site: "beta", Fenced: true},
+	}, 112, Op{At: 106, Kind: OpPlannedFailover, Site: "beta"})
+	trial.Actors.SchedSeed = failedCloneSchedSeed
+	r, logs := runEvidenceTrial(t, trial)
+	if !promotedAt(r, "beta", 32) || !promotedAt(r, "alpha", 76) {
+		t.Errorf("beta was not promoted at p032 and alpha at p076: the trial did not take the history this test is about")
+	}
 	requireHistory(t, r, logs,
 		`msg="own transactions lost" site=beta`,
 		`comparedTo=gamma`)
@@ -163,4 +179,20 @@ func TestTrial_FailedCloneDoesNotHideAWitnessReport(t *testing.T) {
 	if !failed {
 		t.Error("the failed clone was not recorded: the operator could not read beta at p009")
 	}
+}
+
+// failedCloneSchedSeed seeds the yield scheduler of
+// TestTrial_FailedCloneDoesNotHideAWitnessReport: the first seed whose
+// draws promote beta at p032 and alpha at p076, the history its comment
+// walks through.
+const failedCloneSchedSeed = 6
+
+// promotedAt reports whether r made site writable (read_only=0) at poll p.
+func promotedAt(r TrialResult, site string, p int) bool {
+	for _, e := range r.Events {
+		if e.Site == site && e.Kind == EvSetRO && e.Detail == "on=false" && e.Poll == p {
+			return true
+		}
+	}
+	return false
 }

@@ -88,13 +88,10 @@ const (
 // PITRArchiveReissueRiskDetected at the promotion, PITRArchiveHistoryReset
 // on restores); refusing the site as a failover candidate would turn a
 // recoverable archive problem into an outage of a two-site group.
-func (tm *TopologyManager) verifyCloneServerUUIDRotated(ctx context.Context, recipient mysql.Checker, site, before string) cloneIdentityVerdict {
-	if before == "" {
-		tm.logger.Info("clone recipient server_uuid rotation not verified", "site", site,
-			"reason", "the recipient's server_uuid before the clone is unknown")
-		return cloneIdentityUnknownBefore
-	}
-	var after string
+//
+// after is the recipient's server_uuid read after the clone, "" when it
+// was not read.
+func (tm *TopologyManager) verifyCloneServerUUIDRotated(ctx context.Context, recipient mysql.Checker, site, before string) (verdict cloneIdentityVerdict, after string) {
 	var err error
 	for attempt := 0; attempt < cloneServerUUIDProbeAttempts; attempt++ {
 		if after, err = readServerUUID(ctx, recipient); err == nil || ctx.Err() != nil {
@@ -102,19 +99,27 @@ func (tm *TopologyManager) verifyCloneServerUUIDRotated(ctx context.Context, rec
 		}
 	}
 	if err != nil {
+		after = ""
+	}
+	if before == "" {
+		tm.logger.Info("clone recipient server_uuid rotation not verified", "site", site,
+			"reason", "the recipient's server_uuid before the clone is unknown")
+		return cloneIdentityUnknownBefore, after
+	}
+	if err != nil {
 		tm.logger.Warn("clone recipient server_uuid rotation not verified", "site", site,
 			"reason", fmt.Sprintf("could not read the recipient's server_uuid after the clone: %v", err))
-		return cloneIdentityUnreadAfter
+		return cloneIdentityUnreadAfter, ""
 	}
 	if after != before {
 		tm.logger.Info("clone recipient server_uuid rotated", "site", site, "previousServerUuid", before, "serverUuid", after)
-		return cloneIdentityRotated
+		return cloneIdentityRotated, after
 	}
 	tm.logger.Warn("clone recipient kept its server_uuid", "site", site, "serverUuid", after)
 	if tm.CloneServerUUIDNotRotatedCallback != nil {
 		tm.CloneServerUUIDNotRotatedCallback(site, after)
 	}
-	return cloneIdentityKept
+	return cloneIdentityKept, after
 }
 
 // The comparison above needs the recipient's server_uuid from before the
@@ -211,8 +216,17 @@ type pendingCloneIdentity struct {
 	installed bool
 	// releaseHold: the recipient's Clone keyring hold was kept at the end
 	// of a bootstrap because of this record, or may have been by an
-	// earlier manager; it is released when the record is settled.
+	// earlier manager; it is released when the record is settled, or as
+	// soon as its clone is known to have failed.
 	releaseHold bool
+	// failed: the recipient's clone_status shows a failed clone the record
+	// cannot rule out as its own (settleCloneIdentity). Nothing is waiting
+	// for a restart, so the keyring hold may go (cloneRestartUnconfirmed),
+	// but the record, which is the evidence that a clone into the site has
+	// no successful outcome, is removed only once status.bootstrapFailure
+	// is stored for the site, or a later bootstrap of it has its own
+	// outcome (settleFailedClone).
+	failed bool
 }
 
 // cloneIdentityTracker is the manager's view of the stored records.
@@ -313,6 +327,9 @@ func (tm *TopologyManager) recordCloneIdentity(ctx context.Context, site, server
 		// site's timeline too, unless an operator from before that did
 		// it wrote it: make sure, best effort.
 		tm.noteSiteServerUUID(ctx, site, serverUUID)
+		// The record now stands for this clone too, which has no outcome
+		// yet: an earlier one's failure no longer releases the hold.
+		tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.failed = false })
 		return nil
 	}
 	if err := store.Record(ctx, site, rec); err != nil {
@@ -411,8 +428,9 @@ func (tm *TopologyManager) handOverCloneHoldRelease(site string) bool {
 // cloneCompletedInProcess is the check of the manager that ran the clone,
 // right after verifyCloneOutcome confirmed it. before is the server_uuid
 // this run read; when that read failed, an older record of the site still
-// names a server_uuid the recipient had before this clone.
-func (tm *TopologyManager) cloneCompletedInProcess(ctx context.Context, recipient mysql.Checker, site, before string) {
+// names a server_uuid the recipient had before this clone. It returns the
+// server_uuid the clone installed, "" when it could not be read.
+func (tm *TopologyManager) cloneCompletedInProcess(ctx context.Context, recipient mysql.Checker, site, before string) string {
 	tm.cloneIdentity.settleMu.Lock()
 	defer tm.cloneIdentity.settleMu.Unlock()
 	p, recorded := tm.pendingCloneIdentity(site)
@@ -422,22 +440,23 @@ func (tm *TopologyManager) cloneCompletedInProcess(ctx context.Context, recipien
 	if before == "" && recorded {
 		before = p.rec.ServerUUID
 	}
-	verdict := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, before)
+	verdict, after := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, before)
 	if !recorded {
 		// No record whose removal waits for the marker: the installed
 		// clone is marked on the site's timeline now, best effort.
 		tm.markSiteCloned(ctx, site)
-		return
+		return after
 	}
 	if verdict == cloneIdentityUnreadAfter {
 		// The clone is installed; only the read is missing. The poll loop
 		// compares once the recipient answers.
 		tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.restarted, p.installed = true, true })
 		tm.markSiteCloned(ctx, site)
-		return
+		return after
 	}
 	tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.decided, p.installed = true, true })
 	tm.finishCloneIdentity(ctx, site)
+	return after
 }
 
 // settleCloneIdentity gives site's recorded clone its outcome if the
@@ -480,7 +499,16 @@ func (tm *TopologyManager) settleCloneIdentity(ctx context.Context, recipient my
 	case st == nil || prev != nil && begin == *prev:
 		notVerified("the clone its server_uuid was recorded for did not begin")
 	case state == mysql.CloneStateFailed:
-		notVerified("the clone its server_uuid was recorded for failed")
+		// A failed clone keeps its server_uuid, so there is nothing to
+		// verify; but the record is the only durable sign that a clone
+		// into the site has no successful outcome. It is kept until that
+		// is stored as status.bootstrapFailure (settleFailedClone). With
+		// no clone_status row from before the record (prev nil), the
+		// failed row may be an earlier clone's: the failure is recorded
+		// all the same, worded as an unconfirmed outcome.
+		tm.logger.Info("clone recipient server_uuid rotation not verified", "site", site,
+			"reason", "the clone its server_uuid was recorded for failed")
+		tm.settleFailedClone(ctx, site, p, st, prev != nil)
 	case state != mysql.CloneStateCompleted:
 		// Still copying, or waiting for the restart that installs it.
 	case prev == nil:
@@ -500,7 +528,7 @@ func (tm *TopologyManager) settleCloneIdentity(ctx context.Context, recipient my
 		// The recorded clone's Completed row: it installed.
 		tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.restarted, p.installed = true, true })
 		tm.markSiteCloned(ctx, site)
-		if tm.verifyCloneServerUUIDRotated(ctx, recipient, site, p.rec.ServerUUID) == cloneIdentityUnreadAfter {
+		if verdict, _ := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, p.rec.ServerUUID); verdict == cloneIdentityUnreadAfter {
 			return
 		}
 		tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.decided = true })
@@ -569,7 +597,7 @@ func (tm *TopologyManager) settlePendingCloneIdentities(ctx context.Context) {
 // With no store wired nothing is recorded, and the hold is released as it
 // was before the record existed.
 func (tm *TopologyManager) cloneRestartUnconfirmed(ctx context.Context, recipient mysql.Checker, site string) bool {
-	if p, ok := tm.pendingCloneIdentity(site); !ok || p.decided || p.restarted {
+	if p, ok := tm.pendingCloneIdentity(site); !ok || p.decided || p.restarted || p.failed {
 		return false
 	}
 	// One look now, also for a manager that is shutting down: a clone
@@ -578,9 +606,106 @@ func (tm *TopologyManager) cloneRestartUnconfirmed(ctx context.Context, recipien
 	tm.settleCloneIdentity(lookCtx, recipient, site)
 	cancel()
 	p, ok := tm.pendingCloneIdentity(site)
-	if !ok || p.decided || p.restarted {
+	if !ok || p.decided || p.restarted || p.failed {
 		return false
 	}
 	tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.releaseHold = true })
 	return true
+}
+
+// settleFailedClone settles a record whose clone failed (st is the failed
+// clone_status row; confirmed says the
+// row is newer than the one recorded before the clone, so it is this
+// record's clone or a later one's). Caller holds settleMu.
+//
+// The keyring hold kept for the clone's restart is handed over at once: a
+// failed clone installs nothing, so settling the failure must not hold up
+// the site's keyring. The record goes only once the failure cannot be
+// lost: without it, and without status.bootstrapFailure, a restarted
+// operator would see the recipient as an ordinary broken replica.
+func (tm *TopologyManager) settleFailedClone(ctx context.Context, site string, p pendingCloneIdentity, st *mysql.CloneStatus, confirmed bool) {
+	tm.markCloneIdentity(site, p.rec, func(q *pendingCloneIdentity) { q.failed = true })
+	if p.releaseHold && tm.handOverCloneHoldRelease(site) {
+		tm.markCloneIdentity(site, p.rec, func(q *pendingCloneIdentity) { q.releaseHold = false })
+	}
+	switch tm.adoptCloneFailure(site, p.rec, st, confirmed) {
+	case cloneFailureWait:
+		return
+	case cloneFailureStored:
+		if err := tm.persistBootstrapStatus(); err != nil {
+			tm.logger.Warn("could not store the failed clone as status.bootstrapFailure; keeping its clone record",
+				"site", site, "error", err)
+			return
+		}
+	case cloneFailureSuperseded:
+	}
+	tm.markCloneIdentity(site, p.rec, func(q *pendingCloneIdentity) { q.decided = true })
+	tm.finishCloneIdentity(ctx, site)
+}
+
+// cloneFailureAdoption is what adoptCloneFailure decided.
+type cloneFailureAdoption int
+
+const (
+	// cloneFailureWait: keep the record and look again later (a bootstrap
+	// is running, whose outcome decides, or another site's failure stands
+	// in the one status.bootstrapFailure slot).
+	cloneFailureWait cloneFailureAdoption = iota
+	// cloneFailureStored: the manager holds the failure for the site; it
+	// must be stored before the record goes.
+	cloneFailureStored
+	// cloneFailureSuperseded: a later bootstrap of the site succeeded, or
+	// the failure it recorded has resolved: nothing to store.
+	cloneFailureSuperseded
+)
+
+// adoptCloneFailure makes the failed clone into site the manager's
+// standing bootstrap failure, unless the manager knows a newer outcome for
+// the site, or cannot hold it yet.
+func (tm *TopologyManager) adoptCloneFailure(site string, rec CloneIdentity, st *mysql.CloneStatus, confirmed bool) cloneFailureAdoption {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	switch tm.bootstrapPhase {
+	case BootstrapPhaseCloning, BootstrapPhaseRestarting, BootstrapPhaseSetupRepl:
+		// A bootstrap is running (this one's own failure, from its
+		// goroutine, or a new attempt): its outcome is recorded first.
+		return cloneFailureWait
+	case BootstrapPhaseDone:
+		if tm.bootstrapRecipient == site {
+			return cloneFailureSuperseded
+		}
+	case BootstrapPhaseFailed:
+		if tm.bootstrapFailedTarget == site {
+			if tm.bootstrapFailureResolved {
+				return cloneFailureSuperseded
+			}
+			return cloneFailureStored
+		}
+		if !tm.bootstrapFailureResolved && (tm.bootstrapFailedTarget == "" || tm.getSite(tm.bootstrapFailedTarget) != nil) {
+			// Another failure stands, and status holds one. The record
+			// keeps this site out of the deployment API's waiver until
+			// that one resolves.
+			return cloneFailureWait
+		}
+	}
+	detail := "no error recorded"
+	if st != nil && (st.ErrorNo != 0 || st.ErrorMessage != "") {
+		detail = fmt.Sprintf("error %d: %s", st.ErrorNo, st.ErrorMessage)
+	}
+	var err error
+	if confirmed {
+		err = fmt.Errorf("clone into %s failed (clone_status %s)", site, detail)
+	} else {
+		err = fmt.Errorf("clone into %s has no confirmed outcome: the recipient's latest clone failed (clone_status %s), "+
+			"and its clone status from before the clone was not recorded, so that failure may be an earlier clone's", site, detail)
+	}
+	// A failed clone keeps the recipient's server_uuid: the recorded one.
+	uuid := rec.ServerUUID
+	if !confirmed {
+		uuid = ""
+	}
+	tm.bootstrapSource = ""
+	tm.markBootstrapFailedLocked(site, uuid, err)
+	tm.logger.Error("recorded a failed clone found in the recipient's clone status", "site", site, "confirmed", confirmed, "error", err)
+	return cloneFailureStored
 }

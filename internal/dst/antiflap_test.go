@@ -22,18 +22,23 @@ import (
 //
 // The restarted process must refuse: the cooldown from beta's promotion is
 // still running, and the only question is whether it knows that.
+//
+// A crashed site's sidecar is gone with it, so each promotion waits for the
+// emergency failover gate: the crashed primary's operator lease (30 polls)
+// plus the fence budget after the demotion is published, about 42 polls
+// after the crash. Each crashed site stays down past that.
 func antiFlapTrial(extraOps ...Op) Trial {
 	const (
 		warmup   = 8
-		cooldown = 60
-		healAt   = 40
+		cooldown = 90
+		healAt   = 116
 	)
 	ops := []Op{
 		{At: 10, Kind: OpCrash, Site: "alpha", Fenced: true},   // beta gets promoted
-		{At: 22, Kind: OpRecover, Site: "alpha", Fenced: true}, // alpha returns as a replica
-		{At: 26, Kind: OpRestartOperator},                      // fresh process, inside the cooldown
-		{At: 28, Kind: OpCrash, Site: "beta", Fenced: true},    // now it wants alpha
-		{At: 34, Kind: OpRecover, Site: "beta", Fenced: true},
+		{At: 56, Kind: OpRecover, Site: "alpha", Fenced: true}, // alpha returns as a replica
+		{At: 60, Kind: OpRestartOperator},                      // fresh process, inside the cooldown
+		{At: 62, Kind: OpCrash, Site: "beta", Fenced: true},    // now it wants alpha
+		{At: 110, Kind: OpRecover, Site: "beta", Fenced: true},
 	}
 	ops = append(ops, extraOps...)
 	// Ops must be applied in schedule order; the harness relies on it.
@@ -73,8 +78,8 @@ func violationsNamed(vs []Violation, name string) []Violation {
 //
 // With status writes denied for the whole fault window, the CR status copy
 // of lastFailover never lands. If that were the only durable copy, the
-// process that starts at poll 26 would rehydrate nothing, treat the cooldown
-// as expired, and promote alpha the moment beta dies at poll 28 — the
+// process that starts at poll 60 would rehydrate nothing, treat the cooldown
+// as expired, and promote alpha once beta dies at poll 62 — the
 // CooldownViolated(restart) class. The out-of-band store is what makes it
 // refuse.
 func TestAntiFlapSurvivesStatusOutageAcrossRestart(t *testing.T) {
@@ -131,10 +136,17 @@ func TestAntiFlapSurvivesStateOutageAcrossRestart(t *testing.T) {
 // regression. If this ever starts reporting AntiFlapStateLost, the
 // classification has drifted and the expected class would start masking real
 // findings.
+//
+// An emergency promotion's prepared attempt marker is a third carrier: the
+// next process resolves it and records the promotion, cooldown included
+// (TestAttemptMarker_CarriesTheCooldownWhenBothRecordPathsAreDenied). The
+// marker outlives a denial, so the residue needs it removed too
+// (OpWipeAttemptStore, after the promotion and before the restart).
 func TestAntiFlapLostWhenEveryDurablePathIsDenied(t *testing.T) {
 	trial := antiFlapTrial(
 		Op{At: 9, Kind: OpStatusOutage},
 		Op{At: 9, Kind: OpStateOutage},
+		Op{At: 58, Kind: OpWipeAttemptStore}, // the attempt marker too
 	)
 	r := RunTrial(trial, true, nil)
 
@@ -256,5 +268,29 @@ func TestFingerprint_StateLostKeepsPrecedenceOverReplacement(t *testing.T) {
 		if got := fingerprint([]Violation{{Invariant: "CooldownViolated", Detail: c.detail}}); got != c.want {
 			t.Errorf("fingerprint(%q) = %s, want %s", c.detail, got, c.want)
 		}
+	}
+}
+
+func TestStatusLossHoldsPromotionAcrossReplacement(t *testing.T) {
+	trial := antiFlapTrial()
+	trial.SeedHistory = true
+	trial.Actors.Enabled = true
+	// The history needs alpha to come back writable and stay so without
+	// the operator's word (its status is lost). A sidecar with topology
+	// runs the startup safety net, which fences a pod the operator does
+	// not name active; a lease-only sidecar (no topology, no safety net)
+	// leaves the writable boot alone.
+	trial.SidecarTopology = false
+	trial.Ops = []Op{
+		{At: 10, Kind: OpCrash, Site: "alpha", Fenced: true},
+		{At: 10, Kind: OpLoseGroupStatus},
+		{At: 10, Kind: OpRestartOperator},
+		{At: 16, Kind: OpRestartOperator},
+		{At: 24, Kind: OpRecover, Site: "alpha", BootWritable: true},
+		{At: 31, Kind: OpCrash, Site: "alpha", Fenced: true},
+	}
+	r := RunTrial(trial, true, nil)
+	if len(r.PromotionPolls) == 0 || r.PromotionPolls[0] < 31 {
+		t.Fatalf("want the first promotion after the recovered primary was observed and lost again; promotions at %v", r.PromotionPolls)
 	}
 }

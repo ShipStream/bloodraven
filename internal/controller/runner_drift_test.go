@@ -21,7 +21,8 @@ import (
 )
 
 // driftFixture is a group with its digest key and one Deployment per site
-// that carries the hash (and pitr-render annotation) of render.
+// that carries the hash (and pitr-render annotation) of render, as the
+// running renderer wrote it.
 func driftFixture(t *testing.T, fg *v1beta1.MysqlFailoverGroup, annotate bool) []client.Object {
 	t.Helper()
 	key := bytes.Repeat([]byte{1}, digestKeyBytes)
@@ -35,10 +36,15 @@ func driftFixture(t *testing.T, fg *v1beta1.MysqlFailoverGroup, annotate bool) [
 		if annotate {
 			ann[v1beta1.PITRRenderAnnotation] = render.Canonical()
 		}
-		objs = append(objs, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
 			Name: resourceName(fg.Name, site.Name), Namespace: fg.Namespace,
 			Labels: commonLabels(fg.Name, site.Name), Annotations: ann,
-		}})
+		}}
+		// Written by the running renderer: the template is left empty,
+		// which only the legacy comparison of another renderer's
+		// Deployment would read.
+		stampRenderedBy(d)
+		objs = append(objs, d)
 	}
 	return objs
 }

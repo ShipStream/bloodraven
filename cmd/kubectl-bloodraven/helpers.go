@@ -111,8 +111,8 @@ func plannedFailoverSummary(fg *v1beta1.MysqlFailoverGroup) string {
 	}
 	// A terminal marker that names the run ends it whatever the phase says
 	// (the operator could not write status).
-	if outcome, reason, ok := plannedTerminalMarker(fg); ok {
-		return fmt.Sprintf("Ended(%s)%s", plannedOutcomeReason(outcome, reason), held)
+	if m, ok := plannedTerminalMarker(fg); ok {
+		return fmt.Sprintf("Ended(%s)%s", plannedOutcomeReason(m.Outcome, m.Reason), held)
 	}
 	if r := pf.Result; r != nil && pf.Phase == v1beta1.PlannedFailoverPhaseFailed {
 		return fmt.Sprintf("%s(%s)%s", pf.Phase, plannedOutcomeReason(r.Outcome, r.Reason), held)
@@ -126,20 +126,20 @@ func plannedFailoverSummary(fg *v1beta1.MysqlFailoverGroup) string {
 	return string(pf.Phase) + held
 }
 
-// plannedTerminalMarker returns the outcome and reason of the terminal
-// marker when it names the group's current run: the run ended, whatever
+// plannedTerminalMarker returns the terminal marker when it names the
+// group's current run: the run ended, whatever
 // status.plannedFailover.phase still says (the operator could not write
 // status, §6.4).
-func plannedTerminalMarker(fg *v1beta1.MysqlFailoverGroup) (v1beta1.PlannedFailoverOutcome, v1beta1.PlannedFailoverReason, bool) {
+func plannedTerminalMarker(fg *v1beta1.MysqlFailoverGroup) (brcontroller.TerminalMarker, bool) {
 	pf := fg.Status.PlannedFailover
 	if pf == nil || pf.RunID == "" {
-		return "", "", false
+		return brcontroller.TerminalMarker{}, false
 	}
 	m, ok := brcontroller.ParseTerminalMarker(fg.Annotations[v1beta1.PlannedFailoverTerminalAnnotation])
 	if !ok || m.RunID != pf.RunID {
-		return "", "", false
+		return brcontroller.TerminalMarker{}, false
 	}
-	return m.Outcome, m.Reason, true
+	return m, true
 }
 
 // plannedOutcomeReason renders a terminal result: the reason alone for a

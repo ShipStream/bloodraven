@@ -12,10 +12,13 @@ import (
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=`.spec.profileName`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Retention",type=string,JSONPath=`.spec.retentionPolicy`
 // +kubebuilder:printcolumn:name="Started",type=date,JSONPath=`.status.startTime`
 // +kubebuilder:printcolumn:name="Completed",type=date,JSONPath=`.status.completionTime`
 // +kubebuilder:printcolumn:name="Location",type=string,JSONPath=`.status.artifactStorage.location`,priority=1
 // +kubebuilder:printcolumn:name="Size",type=string,JSONPath=`.status.size`,priority=1
+// +kubebuilder:printcolumn:name="Schemas",type=integer,JSONPath=`.status.dump.schemaCount`,priority=1
+// +kubebuilder:printcolumn:name="Inventory",type=string,JSONPath=`.status.dump.inventory`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="metadata.name must be at most 63 characters: it is a label value on the objects the run creates"
 // +kubebuilder:validation:XValidation:rule="self.spec.failoverGroupRef.name == oldSelf.spec.failoverGroupRef.name",message="spec.failoverGroupRef is immutable; create a new object instead"
@@ -86,6 +89,49 @@ type MysqlBackupSpec struct {
 	// +kubebuilder:default=Delete
 	// +optional
 	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
+
+	// RetentionPolicy decides whether the profile's retention may delete
+	// this backup:
+	//   - Profile (default) puts it under the profile's retention
+	//     (keepLast, keepWithinDays, keepFailed).
+	//   - Keep exempts it: retention never deletes it, and it takes no
+	//     keepLast or keepFailed slot from the profile's other backups. It
+	//     does not hold binary logs: the PITR archive's retention ignores
+	//     it unless a verification or a restore holds it, so once the
+	//     backups that retention keeps started after it, the backup
+	//     restores as a full dump but point-in-time recovery from it fails
+	//     closed (typically PITRArchiveGap). The KeptPastRetention
+	//     condition says whether the last retention pass would have
+	//     deleted it without the Keep.
+	// It can be changed at any time, and only an operator that knows the
+	// field honours it. Setting it back to Profile ranks the backup by its
+	// completion time again at the next retention pass: a backup outside
+	// the profile's retention is deleted, and one inside it can push
+	// another backup out of keepLast. A scheduled retry of a kept backup
+	// that failed is kept too. It does not protect the backup from a
+	// delete by hand or from the deletion of its failover group.
+	// +kubebuilder:default=Profile
+	// +optional
+	RetentionPolicy BackupRetentionPolicy `json:"retentionPolicy,omitempty"`
+}
+
+// BackupRetentionPolicy is spec.retentionPolicy of a MysqlBackup.
+// +kubebuilder:validation:Enum=Profile;Keep
+type BackupRetentionPolicy string
+
+const (
+	// BackupRetentionPolicyProfile puts the backup under its profile's
+	// retention.
+	BackupRetentionPolicyProfile BackupRetentionPolicy = "Profile"
+	// BackupRetentionPolicyKeep exempts the backup from retention.
+	BackupRetentionPolicyKeep BackupRetentionPolicy = "Keep"
+)
+
+// KeptByPolicy reports whether spec.retentionPolicy exempts the backup
+// from retention. Anything but Keep, the empty value of an object stored
+// before the field existed included, is Profile.
+func (b *MysqlBackup) KeptByPolicy() bool {
+	return b.Spec.RetentionPolicy == BackupRetentionPolicyKeep
 }
 
 // LocalFailoverGroupRef is a same-namespace reference to a MysqlFailoverGroup.
@@ -228,6 +274,17 @@ type MysqlBackupStatus struct {
 	// +kubebuilder:validation:Pattern=`^(ar1-[a-z2-7]{26})?$`
 	PITRArchiveID string `json:"pitrArchiveID,omitempty"`
 
+	// Dump describes what the producing dump contains: the schema filters
+	// it ran with, the consistency mode mysqlsh reported, and the schema
+	// inventory its own metadata lists. It is recorded once the backup
+	// succeeded, from the producing Job and the metadata of the attempt
+	// that produced the artifact; absent on a backup
+	// that did not succeed or that completed before the field existed,
+	// which means unknown. Read coverage from it, not from the profile's
+	// current dump settings, which may have been edited since.
+	// +optional
+	Dump *BackupDumpStatus `json:"dump,omitempty"`
+
 	// CleanupStartTime is when the deletion of this backup committed to
 	// removing its artifact. It is recorded just before the first cleanup
 	// Job is created, against the spec that said Delete. It is removed
@@ -253,6 +310,112 @@ type MysqlBackupStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
+// BackupDumpStatus describes the content of a finished dump.
+type BackupDumpStatus struct {
+	// Filters are the schema filters the producing Job dumped with: the
+	// ones in the backup stamp it pinned (which the artifact's stamp
+	// records), as its containers received them, and only when they agree
+	// with the options the Job handed mysqlsh. Present with both lists
+	// empty for a dump of every schema. Absent means unknown: the Job
+	// pinned no stamp, its filters depend on environment the operator
+	// cannot reconstruct, or the stamp and the dump options disagree.
+	// +optional
+	Filters *BackupDumpFilters `json:"filters,omitempty"`
+
+	// Consistent is the consistent flag mysqlsh recorded in the dump's
+	// @.json: the consistency mode the dump ran with (mysqlsh's
+	// consistent option, on by default). It reports the mode mysqlsh used,
+	// not a verification of the result; see GtidExecutedInconsistent.
+	// Absent when unknown.
+	// +optional
+	Consistent *bool `json:"consistent,omitempty"`
+
+	// GtidExecutedInconsistent is the gtidExecutedInconsistent flag
+	// mysqlsh recorded in the dump's @.json: true when mysqlsh could not
+	// guarantee that the gtidExecuted it recorded matches the dumped
+	// data. It is a separate observation from Consistent, and a dump can
+	// carry both as true; a point-in-time restore refuses a dump with it
+	// set (PITRBackupInconsistent). Absent when unknown.
+	// +optional
+	GtidExecutedInconsistent *bool `json:"gtidExecutedInconsistent,omitempty"`
+
+	// Inventory says how much of the dump's schema list Schemas holds:
+	// Complete (every schema the dump contains), Truncated (the first
+	// names in byte order of a list over the bounds; a schema not listed
+	// may still be in the dump) or Unknown (the list could not be read or
+	// could not be tied to the producing attempt; InventoryMessage says
+	// why).
+	// +required
+	Inventory BackupSchemaInventory `json:"inventory"`
+
+	// Schemas lists the schemas the dump's own metadata (mysqlsh's @.json
+	// of the attempt that produced the artifact) says it contains, sorted
+	// by byte order. Only an Inventory of Complete proves that a schema missing
+	// from it is not in the dump.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=1000
+	// +kubebuilder:validation:items:MaxLength=64
+	Schemas []string `json:"schemas,omitempty"`
+
+	// SchemaCount is the number of schemas the dump contains, also when
+	// Schemas is truncated. Absent when the inventory is Unknown.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	SchemaCount *int32 `json:"schemaCount,omitempty"`
+
+	// InventoryMessage explains an Unknown inventory.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	InventoryMessage string `json:"inventoryMessage,omitempty"`
+}
+
+// BackupDumpFilters are the schema filters a dump ran with.
+type BackupDumpFilters struct {
+	// IncludeSchemas is the dump's includeSchemas; empty for none.
+	// +optional
+	// +listType=atomic
+	IncludeSchemas []string `json:"includeSchemas,omitempty"`
+	// ExcludeSchemas is the dump's excludeSchemas; empty for none.
+	// +optional
+	// +listType=atomic
+	ExcludeSchemas []string `json:"excludeSchemas,omitempty"`
+}
+
+// BackupSchemaInventory is status.dump.inventory of a MysqlBackup.
+// +kubebuilder:validation:Enum=Complete;Truncated;Unknown
+type BackupSchemaInventory string
+
+const (
+	// BackupSchemaInventoryComplete: status.dump.schemas lists every
+	// schema the dump contains.
+	BackupSchemaInventoryComplete BackupSchemaInventory = "Complete"
+	// BackupSchemaInventoryTruncated: the dump contains more schemas than
+	// status.dump.schemas lists.
+	BackupSchemaInventoryTruncated BackupSchemaInventory = "Truncated"
+	// BackupSchemaInventoryUnknown: the dump's schema list was not read.
+	BackupSchemaInventoryUnknown BackupSchemaInventory = "Unknown"
+)
+
+// ContainsSchema reports whether the dump is known to contain schema
+// (known true), known not to contain it (known false), or whether that
+// is not known. Only a Complete inventory can say a schema is absent.
+func (d *BackupDumpStatus) ContainsSchema(schema string) (contains, known bool) {
+	if d == nil {
+		return false, false
+	}
+	switch d.Inventory {
+	case BackupSchemaInventoryComplete, BackupSchemaInventoryTruncated:
+		for _, s := range d.Schemas {
+			if s == schema {
+				return true, true
+			}
+		}
+		return false, d.Inventory == BackupSchemaInventoryComplete
+	}
+	return false, false
+}
+
 // BackupEncryptionStatus attributes a backup artifact's encryption.
 type BackupEncryptionStatus struct {
 	// Mode is Passphrase for an encrypted artifact and None for plaintext.
@@ -274,7 +437,9 @@ type BackupArtifactStorage struct {
 	Type BackupStorageType `json:"type"`
 
 	// Location is the artifact location the producing Job wrote, e.g.
-	// "s3://bucket/prefix/backup-name/" or "/backups/subpath/backup-name".
+	// "s3://bucket/prefix/ns_namespace/backup-name/" or
+	// "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
+	// backup created before the namespace directory).
 	// +optional
 	Location string `json:"location,omitempty"`
 	// Bucket is the S3 bucket the artifact was written to.

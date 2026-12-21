@@ -604,6 +604,7 @@ func TestClearFailoverStateDeletesOnlyOwnedAnnotations(t *testing.T) {
 	fg := failoverStateFG()
 	fg.Annotations[v1beta1.LastFailoverAnnotation] = "2030-01-01T00:00:00Z"
 	fg.Annotations[v1beta1.LastFailoverTargetAnnotation] = "beta"
+	fg.Annotations[v1beta1.FailoverSequenceAnnotation] = "3 2030-01-01T00:00:00Z beta"
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(fg).Build()
 	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
 
@@ -619,6 +620,9 @@ func TestClearFailoverStateDeletesOnlyOwnedAnnotations(t *testing.T) {
 	}
 	if _, ok := got.Annotations[v1beta1.LastFailoverTargetAnnotation]; ok {
 		t.Errorf("%s survived clear", v1beta1.LastFailoverTargetAnnotation)
+	}
+	if _, ok := got.Annotations[v1beta1.FailoverSequenceAnnotation]; ok {
+		t.Errorf("%s survived clear", v1beta1.FailoverSequenceAnnotation)
 	}
 	if got.Annotations["unrelated.example.com/keep-me"] != "yes" {
 		t.Errorf("clear clobbered unrelated annotations: %v", got.Annotations)

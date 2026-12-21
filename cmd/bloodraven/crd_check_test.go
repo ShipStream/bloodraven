@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,9 +10,11 @@ import (
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/shipstream/bloodraven/internal/crdcompat"
+	"github.com/shipstream/bloodraven/internal/ownerrefs"
 )
 
 func TestReportCRDCheck(t *testing.T) {
@@ -82,5 +85,59 @@ func TestCRDCheckErrorNamesAMissingPermission(t *testing.T) {
 	other := crdCheckError(errors.New("connection refused"))
 	if isForbidden(other) || strings.Contains(other.Error(), "ClusterRole") {
 		t.Fatalf("an unreachable API server is reported as a permission problem: %v", other)
+	}
+}
+
+func TestReportOwnerRefCheck(t *testing.T) {
+	job := ownerrefs.Resource{Group: "batch", Version: "v1", Resource: "jobs", Kind: "Job"}
+	stale := func(name string) ownerrefs.Dependent {
+		return ownerrefs.Dependent{Resource: job, Namespace: "orders", Name: name, Stale: []int{0},
+			Refs: []metav1.OwnerReference{{APIVersion: "shipstream.io/v1alpha1", Kind: "MysqlBackup", Name: name, UID: "u"}}}
+	}
+	var many []ownerrefs.Dependent
+	for i := 0; i < 7; i++ {
+		many = append(many, stale(fmt.Sprintf("job-%d", i)))
+	}
+	for _, tc := range []struct {
+		name     string
+		scan     ownerrefs.Scan
+		err      error
+		wantLogs []string
+		noLogs   []string
+	}{
+		{name: "clean", scan: ownerrefs.Scan{Checked: map[string]int{"Job": 3, "Secret": 2}},
+			wantLogs: []string{"level=INFO", `msg="` + msgCRDCheckOwnerRefsOK + `"`, "checked=5"}, noLogs: []string{"level=WARN"}},
+		{name: "stale dependents warn with a few examples", scan: ownerrefs.Scan{Stale: many},
+			wantLogs: []string{"level=WARN", msgCRDCheckOwnerRefs, "dependents=7", `byKind="Job=7"`, "Job orders/job-4", crdCheckOwnerRefDocs},
+			noLogs:   []string{"job-5", "level=ERROR"}},
+		{name: "stale dependents from a complete scan", scan: ownerrefs.Scan{Stale: many[:1]},
+			wantLogs: []string{`msg="` + msgCRDCheckOwnerRefs + `"`, "partial=false"}, noLogs: []string{msgCRDCheckOwnerRefsSkip}},
+		{name: "a kind that cannot be listed", scan: ownerrefs.Scan{Unchecked: map[string]error{"Lease": errors.New("forbidden")}},
+			wantLogs: []string{msgCRDCheckOwnerRefsSkip, "kind=Lease", "forbidden"}, noLogs: []string{`msg="` + msgCRDCheckOwnerRefs + `"`}},
+		{name: "a scan that failed", err: errors.New("context deadline exceeded"),
+			wantLogs: []string{msgCRDCheckOwnerRefsSkip, "deadline"}, noLogs: []string{`msg="` + msgCRDCheckOwnerRefs + `"`}},
+		// A scan cut short still names what it found before.
+		{name: "a scan that failed after finding stale dependents", scan: ownerrefs.Scan{Stale: many[:2],
+			Unchecked: map[string]error{"Secret": context.DeadlineExceeded}}, err: context.DeadlineExceeded,
+			wantLogs: []string{msgCRDCheckOwnerRefsSkip, "deadline", `msg="` + msgCRDCheckOwnerRefs + `"`, "dependents=2", "partial=true"},
+			noLogs:   []string{"kind=Secret"}},
+		{name: "stale dependents beside a kind that cannot be listed", scan: ownerrefs.Scan{Stale: many[:1],
+			Unchecked: map[string]error{"Lease": errors.New("forbidden")}},
+			wantLogs: []string{"kind=Lease", `msg="` + msgCRDCheckOwnerRefs + `"`, "partial=true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			reportOwnerRefCheck(tc.scan, tc.err, slog.New(slog.NewTextHandler(&logs, nil)))
+			for _, want := range tc.wantLogs {
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("the log lacks %q:\n%s", want, logs.String())
+				}
+			}
+			for _, not := range tc.noLogs {
+				if strings.Contains(logs.String(), not) {
+					t.Errorf("the log has %q:\n%s", not, logs.String())
+				}
+			}
+		})
 	}
 }

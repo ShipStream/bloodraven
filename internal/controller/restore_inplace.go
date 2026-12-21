@@ -87,17 +87,20 @@ func (r *MysqlFailoverGroupReconciler) plannedFailoverBlocksRestore(fg *v1beta1.
 func inPlaceRestoreFreezesTopology(fg *v1beta1.MysqlFailoverGroup) bool {
 	// Preflight may wait indefinitely on a renewed deployment hold. No MySQL
 	// mutation has started, so emergency failover must remain available.
-	return inPlaceRestoreInFlight(fg) && fg.Status.RestoreInPlace != nil && fg.Status.RestoreInPlace.Phase != v1beta1.RestoreInPlacePreflight
+	return effectiveRestoreDamage(fg) != nil || inPlaceRestoreInFlight(fg) && fg.Status.RestoreInPlace != nil && fg.Status.RestoreInPlace.Phase != v1beta1.RestoreInPlacePreflight
 }
 
 // inPlaceRestoreFencesPrimaryService reports whether the current
 // in-place restore phase should cause syncPodLabels to strip the
 // primary role label on the active site (and thus drain the -primary
 // Service). True for full-instance restores in Fencing, Restoring, or
-// Resuming phases; false for per-schema restores (other tenants keep
+// Resuming phases, or while a damage record holds. False for per-schema restores (other tenants keep
 // writing) and when no in-place restore is in flight. The scope is the
 // one the run was accepted with (see inPlaceRunScope), not the spec's.
 func inPlaceRestoreFencesPrimaryService(fg *v1beta1.MysqlFailoverGroup) bool {
+	if effectiveRestoreDamage(fg) != nil {
+		return true
+	}
 	if fg.Status.RestoreInPlace == nil {
 		// Spec set but not yet observed — be conservative and fence
 		// starting with the next reconcile. Safer than letting a
@@ -339,6 +342,26 @@ func validateInPlaceRestoreSpec(spec *v1beta1.RestoreInPlaceSpec) error {
 // error when it has already stamped a terminal status (i.e. the
 // reconciler should not crash-loop on a user-recoverable error).
 func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (time.Duration, error) {
+	if fg.Annotations[v1beta1.RestoreAcceptDamagedAnnotation] != "" &&
+		(fg.Status.RestoreDamage == nil || restoreRepairPending(fg)) {
+		if err := r.clearDamageAcceptance(ctx, fg); err != nil {
+			return 0, err
+		}
+	}
+	if damage := fg.Status.RestoreDamage; damage != nil {
+		if q := fg.Status.RestoreOfflineFence; q != nil && q.PriorEventScheduler == "" {
+			wait, err := r.ensureRestoreOfflineFence(ctx, fg, q)
+			if wait != "" {
+				return 2 * time.Second, err
+			}
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	if wait, err := r.acceptRestoreDamage(ctx, fg); wait > 0 || err != nil {
+		return wait, err
+	}
 	// A run that ended (Succeeded or Failed) no longer reads its source
 	// backup: release the hold it took (holdRestoreBackup).
 	r.releaseTerminalRestoreHold(ctx, fg, restoreKindInPlace)
@@ -377,6 +400,20 @@ func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestore(ctx context.Conte
 	// Preflight. Keeping the initial transition in one place makes the
 	// phase-dispatch below trivially table-driven.
 	if cur == nil {
+		if damage := fg.Status.RestoreDamage; damage != nil {
+			if _, schema := inPlaceRestoreScope(spec); schema != "" {
+				r.rejectInPlaceRestore(ctx, fg, prev, lastConsumedConfirm(prev), damage.Site, nil,
+					restoreDamageMessage(damage)+" A per-schema restore cannot repair the instance.")
+				return 0, nil
+			}
+			stopped, err := restoreExecutionStopped(ctx, r.restoreHoldReader(), fg.Namespace, fg.Name)
+			if err != nil {
+				return 0, err
+			}
+			if !stopped {
+				return 15 * time.Second, nil
+			}
+		}
 		// The previous run's reclone queue must be settled against that
 		// run's own (terminal) status before a new run replaces it: once
 		// the new run's status is written, a Job the previous run created
@@ -430,6 +467,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestore(ctx context.Conte
 			RunConfirm:       spec.Confirm,
 			RunID:            string(uuid.NewUUID()),
 			StartTime:        &now,
+			BackupRef:        boundBackupRefForConfirm(prev, spec),
 			Message:          "validating preconditions",
 		}
 		applyRestoreMetadataToInPlaceStatus(next, r.restoreSourceMetadata(ctx, fg, spec.Source))
@@ -443,15 +481,23 @@ func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestore(ctx context.Conte
 	// exists cancels the run. That is how a GitOps revert to the previous,
 	// already executed manifest looks: building the Job from that spec
 	// would restore what the revert was meant to undo. Nothing has run,
-	// so the last executed confirm is kept. An advancing confirm is
+	// but the run's confirm is used: otherwise a value moved back to one
+	// still newer than confirmTokenUsed would start a new run on the next
+	// pass, and a cancel would only be a restart. An advancing confirm is
 	// rebound to the run before the Job is built (inPlaceRestoring).
 	if cur.RunConfirm != "" && spec.Confirm != cur.RunConfirm && cur.JobName == "" && !cur.JobCreating {
 		switch cur.Phase {
 		case v1beta1.RestoreInPlacePreflight, v1beta1.RestoreInPlaceFencing, v1beta1.RestoreInPlaceRestoring:
 			if advances, err := confirmAdvances(spec.Confirm, cur.RunConfirm); err != nil || !advances {
-				r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, cur.ConfirmTokenUsed,
-					fmt.Sprintf("cancelled: spec.restoreInPlace.confirm changed from %s to %s, which does not advance past it, before the restore Job was created; nothing was restored",
-						cur.RunConfirm, spec.Confirm), v1beta1.EventRestoreInPlaceCanceled)
+				used := cur.ConfirmTokenUsed
+				if later, err := confirmAdvances(cur.RunConfirm, used); err == nil && later {
+					used = cur.RunConfirm
+				}
+				if !r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, used,
+					fmt.Sprintf("cancelled: spec.restoreInPlace.confirm changed from %s to %s, which does not advance past it, before the restore Job was created; nothing was restored. "+
+						"The cancelled run's confirm is used: set a confirm newer than %s to restore", cur.RunConfirm, spec.Confirm, used), v1beta1.EventRestoreInPlaceCanceled) {
+					return 0, fmt.Errorf("record the cancelled in-place restore")
+				}
 				return 0, nil
 			}
 		}
@@ -505,8 +551,13 @@ func (r *MysqlFailoverGroupReconciler) inPlacePreflight(ctx context.Context, fg 
 	// below, which could otherwise hold the rejection back indefinitely.
 	// Nothing has been fenced yet, so the confirm is not consumed.
 	if err := validateInPlaceRestoreSpec(spec); err != nil {
-		r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, cur.ConfirmTokenUsed, err.Error(), v1beta1.EventRestoreInPlaceRejected)
+		runConfirm, backupRef := r.bindUnusedConfirmBackupRef(ctx, fg, cur)
+		r.stampTerminalFailureWithBinding(ctx, fg, cur.TargetSite, cur.Scope, cur.ConfirmTokenUsed, runConfirm, backupRef, err.Error(), v1beta1.EventRestoreInPlaceRejected)
 		return 0, nil
+	}
+	// Every check below is for the scope the run was accepted with.
+	if ended, err := r.endOnScopeChange(ctx, fg); ended || err != nil {
+		return 0, err
 	}
 	// Pin and hold the source backup before anything waits or is fenced
 	// (#275): from here on retention, artifact cleanup and the PITR binlog
@@ -551,7 +602,8 @@ func (r *MysqlFailoverGroupReconciler) inPlacePreflight(ctx context.Context, fg 
 		defer m.EndPlanned(fg)
 	}
 
-	if fg.Status.ActiveSite == "" {
+	damage := fg.Status.RestoreDamage
+	if fg.Status.ActiveSite == "" && damage == nil {
 		next := &v1beta1.RestoreInPlaceStatus{
 			Phase:            v1beta1.RestoreInPlacePreflight,
 			Scope:            cur.Scope,
@@ -566,6 +618,9 @@ func (r *MysqlFailoverGroupReconciler) inPlacePreflight(ctx context.Context, fg 
 		return 15 * time.Second, nil
 	}
 	target := fg.Status.ActiveSite
+	if damage != nil {
+		target = damage.Site
+	}
 
 	// The active site must look writable. We refuse to run in-place
 	// restore while a failover is in progress or the primary is fenced
@@ -578,7 +633,8 @@ func (r *MysqlFailoverGroupReconciler) inPlacePreflight(ctx context.Context, fg 
 			break
 		}
 	}
-	if activeStatus == nil || activeStatus.State != v1beta1.SiteStateWritable {
+	if activeStatus == nil || (activeStatus.State != v1beta1.SiteStateWritable &&
+		(damage == nil || activeStatus.State != v1beta1.SiteStateReadOnly)) {
 		observedState := "<unknown>"
 		if activeStatus != nil {
 			observedState = string(activeStatus.State)
@@ -599,7 +655,7 @@ func (r *MysqlFailoverGroupReconciler) inPlacePreflight(ctx context.Context, fg 
 		return 15 * time.Second, nil
 	}
 
-	_, schema := inPlaceRestoreScope(spec)
+	_, schema := inPlaceRunScope(fg)
 	if schema == "" {
 		// A full-instance restore fences application sessions with
 		// offline_mode, which only works if the operator account itself
@@ -610,14 +666,14 @@ func (r *MysqlFailoverGroupReconciler) inPlacePreflight(ctx context.Context, fg 
 			r.rejectInPlaceRestore(ctx, fg, cur, cur.ConfirmTokenUsed, target, cur.Scope, msg)
 			return 0, nil
 		}
-		if q := fg.Status.RestoreOfflineFence; q != nil && (q.Site != target || fenceOwner(q) != restoreRunOwner(fg)) {
+		if q := fg.Status.RestoreOfflineFence; damage == nil && q != nil && (q.Site != target || fenceOwner(q) != restoreRunOwner(fg)) {
 			// An earlier restore's fence that has not been released yet
 			// (its run is no longer active, so this releases it now).
 			if _, err := r.reconcileRestoreOfflineFence(ctx, fg); err != nil {
 				return 0, err
 			}
 		}
-		if q := fg.Status.RestoreOfflineFence; q != nil && (q.Site != target || fenceOwner(q) != restoreRunOwner(fg)) && waitErr == nil {
+		if q := fg.Status.RestoreOfflineFence; q != nil && (q.Site != target || (damage == nil && fenceOwner(q) != restoreRunOwner(fg))) && waitErr == nil {
 			waitErr = errPreviousRestoreFence
 		}
 		if waitErr != nil {
@@ -702,6 +758,9 @@ func (r *MysqlFailoverGroupReconciler) inPlacePreflight(ctx context.Context, fg 
 // via syncPodLabels, which keys on the current phase. By the time we
 // move on to Restoring the label sweep has run at least once.
 func (r *MysqlFailoverGroupReconciler) inPlaceFencing(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (time.Duration, error) {
+	if ended, err := r.endOnScopeChange(ctx, fg); ended || err != nil {
+		return 0, err
+	}
 	cur := fg.Status.RestoreInPlace
 
 	// Ensure pod labels reflect the fenced state before we advance. If
@@ -760,6 +819,11 @@ func (r *MysqlFailoverGroupReconciler) inPlaceFencing(ctx context.Context, fg *v
 			return 2 * time.Second, nil
 		}
 		cur = fg.Status.RestoreInPlace
+		if fg.Status.RestoreDamage != nil {
+			if err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), cur.TargetSite); err != nil {
+				return 0, err
+			}
+		}
 	}
 
 	next := &v1beta1.RestoreInPlaceStatus{
@@ -805,6 +869,28 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 		jobExists = false
 	}
 
+	if isFullInstance && !jobExists && r.Runner != nil && fg.Status.RestoreOfflineFence == nil &&
+		cur.JobName == "" && !cur.JobCreating {
+		next := cur.DeepCopy()
+		next.Phase = v1beta1.RestoreInPlaceFencing
+		next.Message = "recording the database fence before launching the restore"
+		if !r.setInPlaceRestoreStatus(ctx, fg, next) {
+			return 0, fmt.Errorf("return restore to Fencing")
+		}
+		return 2 * time.Second, nil
+	}
+
+	if q := fg.Status.RestoreOfflineFence; isFullInstance && q != nil && q.Site == target && q.PriorEventScheduler == "" {
+		wait, err := r.ensureRestoreOfflineFence(ctx, fg, q)
+		if wait != "" {
+			return 2 * time.Second, err
+		}
+		if err != nil {
+			return 0, err
+		}
+		cur = fg.Status.RestoreInPlace
+	}
+
 	// Keep the restore credentials Secret in place — the Job mounts it, and a
 	// restarting pod needs it to still be there. A failure is terminal only
 	// while no Job exists: once one does, nothing destructive may be aborted by
@@ -822,15 +908,8 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 		return 0, nil
 	}
 	if !jobExists {
-		// The fence was applied for the scope accepted at Preflight. A Job
-		// for a different scope would drop what the fence does not cover
-		// (or keep a whole-instance fence for a single schema), so an edit
-		// that lands before the Job exists ends this run instead.
-		if specScope, _ := inPlaceRestoreScope(spec); cur.Scope != nil && !sameRestoreScope(specScope, cur.Scope) {
-			r.stampTerminalFailure(ctx, fg, target, cur.Scope, cur.ConfirmTokenUsed,
-				fmt.Sprintf("spec.restoreInPlace scope changed from %s to %s after the restore was accepted; nothing was restored. Bump confirm to restore with the new scope",
-					restoreScopeString(cur.Scope), restoreScopeString(specScope)), v1beta1.EventRestoreInPlaceRejected)
-			return 0, nil
+		if ended, err := r.endOnScopeChange(ctx, fg); ended || err != nil {
+			return 0, err
 		}
 		// A confirm bumped before the Job exists re-authorizes this run:
 		// the Job is built from the current spec, so it runs under the new
@@ -866,6 +945,8 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 	}
 
 	if !jobExists {
+		// The spec the Job is built from, and the scope check above read.
+		builtGeneration := fg.Generation
 		built, err := r.buildInPlaceRestoreJob(ctx, fg, target, credsName, isFullInstance, schema)
 		if err != nil {
 			r.stampTerminalFailure(ctx, fg, target, cur.Scope, inPlaceRunConfirm(cur, spec), err.Error(), v1beta1.EventRestoreInPlaceBuildFailed)
@@ -885,19 +966,51 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 			return wait, err
 		}
 		cur = fg.Status.RestoreInPlace
+		if isFullInstance {
+			if err := r.Create(ctx, built.DeepCopy(), client.DryRunAll); err != nil {
+				if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) || apierrors.IsBadRequest(err) {
+					r.stampTerminalFailure(ctx, fg, target, cur.Scope, inPlaceRunConfirm(cur, spec),
+						fmt.Sprintf("restore Job admission dry run: %v", err), v1beta1.EventRestoreInPlaceBuildFailed)
+					return 0, nil
+				}
+				return 0, fmt.Errorf("dry-run in-place restore Job: %w", err)
+			}
+		}
+		if isFullInstance && fg.Status.RestoreOfflineFence != nil && r.Runner != nil {
+			confirmed, err := r.Runner.restoreFenceConfirmed(ctx, client.ObjectKeyFromObject(fg), target)
+			if err != nil {
+				return 0, fmt.Errorf("confirm restore fence before authorizing loader: %w", err)
+			}
+			if !confirmed {
+				return 2 * time.Second, nil
+			}
+		}
+
 		// Write-ahead: record that the Job may start, with the confirm it
 		// is built with, before it exists. A crash or a lost status write
 		// right after Create then still shows that this run may have
-		// executed. No Job is created unless the write succeeded.
+		// executed. No Job is created unless the write succeeded. The
+		// write is refused when the spec changed since the Job was built
+		// (an edit stored after the scope check), so that edit is judged
+		// on the next pass instead of being run over; once the intent is
+		// stored, the Job runs the spec it was built from.
 		intent := cur.DeepCopy()
 		intent.JobCreating = true
 		intent.RunConfirm = inPlaceRestoreJobConfirm(built)
 		intent.Message = "creating restore Job"
-		if !r.setInPlaceRestoreStatus(ctx, fg, intent) {
+		if !r.writeInPlaceRestoreStatus(ctx, fg, intent, &builtGeneration) {
 			return 0, fmt.Errorf("record in-place restore Job creation before creating Job %s", built.Name)
 		}
+		if _, schema := inPlaceRunScope(fg); schema == "" && fg.Status.RestoreDamage == nil {
+			return 0, fmt.Errorf("the API server did not retain restoreDamage; install the current CRDs before running a full-instance restore")
+		}
+		if isFullInstance && fg.Status.RestoreOfflineFence != nil {
+			if err := r.writeRestoreDamageMarker(ctx, fg, false); err != nil {
+				return 0, err
+			}
+		}
 		if err := r.Create(ctx, built); err != nil {
-			if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) || apierrors.IsBadRequest(err) {
+			if fg.Status.RestoreDamage == nil && (apierrors.IsInvalid(err) || apierrors.IsForbidden(err) || apierrors.IsBadRequest(err)) {
 				// The API server refused the Job outright, so none was
 				// created: withdraw the write-ahead so a retry stays a
 				// run that never executed.
@@ -1019,6 +1132,23 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 	}
 
 	if phase == v1beta1.BackupPhaseSucceeded {
+		if fg.Status.RestoreDamage != nil {
+			if !jobFinished(&job) {
+				return 2 * time.Second, nil
+			}
+			if !completeRestoreLoader(&job) {
+				r.stampTerminalFailure(ctx, fg, target, cur.Scope, acceptedConfirm,
+					"the restore Job did not prove exactly one successful loader execution", v1beta1.EventRestoreInPlaceFailed)
+				return 0, nil
+			}
+			stopped, err := restoreExecutionStopped(ctx, r.restoreHoldReader(), fg.Namespace, fg.Name)
+			if err != nil {
+				return 0, err
+			}
+			if !stopped {
+				return 2 * time.Second, nil
+			}
+		}
 		now := metav1.Now()
 		curMeta := restoreMetadataFromInPlaceStatus(cur)
 		meta := curMeta
@@ -1066,10 +1196,10 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 	// is not silently re-armed on the same confirm; the user must bump confirm
 	// to a strictly newer timestamp to retry. stampTerminalFailure emits
 	// the RestoreInPlaceFailed Event.
-	r.stampTerminalFailure(ctx, fg, target, cur.Scope, acceptedConfirm, message, v1beta1.EventRestoreInPlaceFailed)
-	// Even on failure we unfence so the cluster is not indefinitely
-	// stuck read-only. stampTerminalFailure triggers the runner to
-	// clear the topologyFrozen flag on next sync.
+	if r.stampTerminalFailure(ctx, fg, target, cur.Scope, acceptedConfirm, message, v1beta1.EventRestoreInPlaceFailed) &&
+		fg.Status.RestoreDamage != nil && fg.Status.RestoreOfflineFence != nil {
+		return 0, r.writeRestoreDamageMarker(ctx, fg, false)
+	}
 	return 0, nil
 }
 
@@ -1116,7 +1246,9 @@ func (r *MysqlFailoverGroupReconciler) inPlaceResuming(ctx context.Context, fg *
 		Message:          "in-place restore complete",
 	}
 	applyRestoreMetadataToInPlaceStatus(next, restoreMetadataFromInPlaceStatus(cur))
-	r.setInPlaceRestoreStatus(ctx, fg, next)
+	if !r.setInPlaceRestoreStatus(ctx, fg, next) {
+		return 0, fmt.Errorf("commit successful in-place restore of %s", target)
+	}
 	r.Recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventRestoreInPlaceSucceeded,
 		"in-place restore complete (scope=%s, site=%s)", restoreScopeString(cur.Scope), target)
 	return 0, nil
@@ -1124,10 +1256,25 @@ func (r *MysqlFailoverGroupReconciler) inPlaceResuming(ctx context.Context, fg *
 
 // setInPlaceRestoreStatus patches fg.status.restoreInPlace.
 func (r *MysqlFailoverGroupReconciler) setInPlaceRestoreStatus(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, s *v1beta1.RestoreInPlaceStatus) bool {
+	return r.writeInPlaceRestoreStatus(ctx, fg, s, nil)
+}
+
+// errSpecChangedSinceBuild refuses a status write whose group no longer has
+// the generation the caller acted on.
+var errSpecChangedSinceBuild = errors.New("the group's spec changed since the restore Job was built")
+
+// writeInPlaceRestoreStatus is setInPlaceRestoreStatus, refused (false)
+// when atGeneration is set and the stored group has another generation.
+// The update carries the resourceVersion of the object compared, so an edit
+// stored in between makes it conflict and be compared again.
+func (r *MysqlFailoverGroupReconciler) writeInPlaceRestoreStatus(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, s *v1beta1.RestoreInPlaceStatus, atGeneration *int64) bool {
 	err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
 		fresh := &v1beta1.MysqlFailoverGroup{}
 		if err := r.Get(ctx, client.ObjectKeyFromObject(fg), fresh); err != nil {
 			return err
+		}
+		if atGeneration != nil && fresh.Generation != *atGeneration {
+			return errSpecChangedSinceBuild
 		}
 		// Invalidate even a same-site or ultimately failed restore before any
 		// destructive work. The phase and generation commit atomically.
@@ -1141,6 +1288,10 @@ func (r *MysqlFailoverGroupReconciler) setInPlaceRestoreStatus(ctx context.Conte
 			!inPlaceRestoreTerminal(prev) && prev.Phase != "" {
 			s.BackupRef = prev.BackupRef.DeepCopy()
 		}
+		previousDamage := fresh.Status.RestoreDamage != nil
+		if s != nil {
+			recordRestoreDamage(fresh, s, atGeneration != nil)
+		}
 		fresh.Status.RestoreInPlace = s
 		if err := r.Status().Update(ctx, fresh); err != nil {
 			return err
@@ -1151,8 +1302,15 @@ func (r *MysqlFailoverGroupReconciler) setInPlaceRestoreStatus(ctx context.Conte
 			}
 		}
 		*fg = *fresh
+		if !previousDamage && fresh.Status.RestoreDamage != nil && r.Recorder != nil {
+			r.Recorder.Event(fresh, corev1.EventTypeWarning, v1beta1.EventRestoreInPlaceDamagedPrimaryFenced, restoreDamageMessage(fresh.Status.RestoreDamage))
+		}
 		return nil
 	})
+	if errors.Is(err, errSpecChangedSinceBuild) {
+		log.FromContext(ctx).Info("in-place restore Job not created: the spec changed since it was built; re-checking", "fg", fg.Name)
+		return false
+	}
 	if err != nil && !apierrors.IsNotFound(err) {
 		log.FromContext(ctx).Error(err, "update in-place restore status", "fg", fg.Name)
 		return false
@@ -1171,6 +1329,7 @@ func (r *MysqlFailoverGroupReconciler) setInPlaceRestoreStatus(ctx context.Conte
 	if r.Runner != nil {
 		r.Runner.hydrateDeploymentGeneration(fg)
 		r.Runner.SetRestorePeerHold(ctx, fg)
+		r.Runner.requestRestoreSafetyStatus(fg)
 	}
 	return true
 }
@@ -1178,21 +1337,37 @@ func (r *MysqlFailoverGroupReconciler) setInPlaceRestoreStatus(ctx context.Conte
 // stampTerminalFailure writes a Failed status with the given message
 // and preserves prior metadata (scope, startTime, target).
 //
-// confirmUsed records the spec.restoreInPlace.confirm value that this
-// terminal failure belongs to. It MUST be set for a genuine execution
-// failure (an accepted confirm whose restore Job was built/created and
-// then failed): recording it makes the terminal Failed stable on the
-// same confirm, so the reconciler does not silently re-arm and re-run
-// the destructive restore — a user must bump confirm to a strictly
-// newer RFC 3339 timestamp to retry (matching the RestoreInPlaceFailed
-// and ConfirmTokenUsed contract). For a run that never executed (a
-// validation rejection, a cancellation) it MUST be the last confirm that
-// did execute (lastConsumedConfirm, "" when none), never the rejected
-// one: that keeps the rejected confirm usable once the spec is fixed,
-// keeps the invalid-timestamp behavior (a still-invalid spec.Confirm keeps
-// failing confirmAdvances, so the status holds), and still stops an older
-// manifest from re-running the restore it already ran.
-func (r *MysqlFailoverGroupReconciler) stampTerminalFailure(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, target string, scope *v1beta1.RestoreScope, confirmUsed, msg, eventReason string) {
+// confirmUsed records the spec.restoreInPlace.confirm value this terminal
+// failure leaves used (status.confirmTokenUsed, the last used confirm: it
+// need not have run a Job). A confirm authorises one request, as accepted
+// at Preflight, now. It MUST be the run's confirm (inPlaceRunConfirm) when
+// the run's Job was created or may have been, when the fenced run could
+// not go on by itself (PeerStopFailed: a retry would fence again in a
+// loop), when the run's source cannot be used (a Job or credentials that
+// cannot be built, a backup that cannot be held, in Preflight too: see
+// holdInPlaceRestoreBackup), when the scope was edited after the run was
+// accepted (endOnScopeChange), or when confirm was moved back (a cancel).
+// Recording it makes the terminal Failed stable on the same confirm, so
+// the reconciler does not silently re-arm and re-run the destructive
+// restore — a user must bump confirm to a strictly newer RFC 3339
+// timestamp to retry. For a refusal before the run was accepted (an
+// invalid spec, a missing privilege), a removed spec and a changed peer
+// set it MUST be the last used confirm (lastConsumedConfirm, "" when
+// none), never the rejected one: that keeps the rejected confirm usable
+// once the spec is fixed, keeps the invalid-timestamp behavior (a
+// still-invalid spec.Confirm keeps failing confirmAdvances, so the status
+// holds), and still stops an older manifest from re-running the restore it
+// already ran. The restore docs ("When the confirm counts as used") list
+// every ending.
+//
+// It reports whether the terminal status was stored. The Event is emitted
+// only then: an Event saying the run ended (and its confirm is used) must
+// not stand beside a status that still shows the run in flight.
+func (r *MysqlFailoverGroupReconciler) stampTerminalFailure(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, target string, scope *v1beta1.RestoreScope, confirmUsed, msg, eventReason string) bool {
+	return r.stampTerminalFailureWithBinding(ctx, fg, target, scope, confirmUsed, "", nil, msg, eventReason)
+}
+
+func (r *MysqlFailoverGroupReconciler) stampTerminalFailureWithBinding(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, target string, scope *v1beta1.RestoreScope, confirmUsed, runConfirm string, backupRef *v1beta1.RestoreBackupRef, msg, eventReason string) bool {
 	now := metav1.Now()
 	cur := fg.Status.RestoreInPlace
 	var start *metav1.Time
@@ -1212,29 +1387,97 @@ func (r *MysqlFailoverGroupReconciler) stampTerminalFailure(ctx context.Context,
 		TargetSite:       target,
 		Scope:            scope,
 		ConfirmTokenUsed: confirmUsed,
+		RunConfirm:       runConfirm,
+		BackupRef:        backupRef,
 		StartTime:        start,
 		CompletionTime:   &now,
 		Message:          msg,
 	}
 	applyRestoreMetadataToInPlaceStatus(next, restoreMetadataFromInPlaceStatus(cur))
-	r.setInPlaceRestoreStatus(ctx, fg, next)
+	if !r.setInPlaceRestoreStatus(ctx, fg, next) {
+		return false
+	}
 	if eventReason != "" {
 		r.Recorder.Eventf(fg, corev1.EventTypeWarning, eventReason, "%s", msg)
 	}
+	return true
+}
+
+// boundBackupRefForConfirm returns the backupRef (without HoldID) that
+// prev bound to spec.Confirm while the request waited without consuming
+// its confirm (#369). Passing it into Preflight makes holdRestoreBackup
+// refuse a same-name replacement under that confirm (and consume it),
+// while a newer confirm drops the old binding and resolves the name fresh.
+func boundBackupRefForConfirm(prev *v1beta1.RestoreInPlaceStatus, spec *v1beta1.RestoreInPlaceSpec) *v1beta1.RestoreBackupRef {
+	if prev == nil || spec == nil || spec.Source.BackupRef == nil || spec.Source.BackupRef.Name == "" {
+		return nil
+	}
+	if prev.RunConfirm == "" || prev.RunConfirm != spec.Confirm {
+		return nil
+	}
+	if prev.BackupRef == nil || prev.BackupRef.UID == "" || prev.BackupRef.Name != spec.Source.BackupRef.Name {
+		return nil
+	}
+	return &v1beta1.RestoreBackupRef{
+		Name: prev.BackupRef.Name,
+		UID:  prev.BackupRef.UID,
+	}
+}
+
+// bindUnusedConfirmBackupRef resolves and returns the (runConfirm, backupRef)
+// binding to record on a non-consuming terminal rejection (#369).
+//
+// If prev already binds this spec.Confirm to spec.Source.BackupRef.Name,
+// the original bound UID is preserved (never overwritten with a
+// replacement backup's UID). Otherwise, the named MysqlBackup is read
+// uncached and its UID is recorded with HoldID: "" (no hold).
+//
+// Returns ("", nil) when the spec has no valid confirm, no backupRef, or
+// the named backup does not exist yet.
+func (r *MysqlFailoverGroupReconciler) bindUnusedConfirmBackupRef(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, prev *v1beta1.RestoreInPlaceStatus) (string, *v1beta1.RestoreBackupRef) {
+	spec := fg.Spec.RestoreInPlace
+	if spec == nil || spec.Source.BackupRef == nil || spec.Source.BackupRef.Name == "" {
+		return "", nil
+	}
+	if _, err := parseConfirmTimestamp(spec.Confirm); err != nil {
+		return "", nil
+	}
+	name := spec.Source.BackupRef.Name
+	if prev != nil && prev.RunConfirm == spec.Confirm && prev.BackupRef != nil && prev.BackupRef.Name == name && prev.BackupRef.UID != "" {
+		return spec.Confirm, prev.BackupRef.DeepCopy()
+	}
+	var backup v1beta1.MysqlBackup
+	if err := r.restoreHoldReader().Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: name}, &backup); err != nil || backup.UID == "" {
+		return "", nil
+	}
+	return spec.Confirm, &v1beta1.RestoreBackupRef{Name: backup.Name, UID: string(backup.UID)}
+}
+
+func sameRestoreBackupRef(a, b *v1beta1.RestoreBackupRef) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // rejectInPlaceRestore stamps a validation rejection: Failed, keeping the
-// last executed confirm (keepConfirm) rather than consuming the rejected
-// one, so a fixed spec can run on the same confirm. Because the confirm is
-// not consumed, every later reconcile re-validates the same spec; when
-// prev already records this exact rejection it is left alone. Re-stamping
+// last used confirm (keepConfirm) rather than consuming the rejected
+// one, so a fixed spec can run on the same confirm. When spec.Source.BackupRef
+// resolves to an existing MysqlBackup, its UID is bound to spec.Confirm
+// (with HoldID: "") so a same-name replacement while waiting is refused
+// once the request is accepted (#369). Because the confirm is not consumed,
+// every later reconcile re-validates the same spec; when prev already
+// records this exact rejection and binding it is left alone. Re-stamping
 // would bump completionTime, and that status write would trigger the next
 // reconcile, a hot loop of writes and events.
 func (r *MysqlFailoverGroupReconciler) rejectInPlaceRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, prev *v1beta1.RestoreInPlaceStatus, keepConfirm, target string, scope *v1beta1.RestoreScope, msg string) {
-	if prev != nil && prev.Phase == v1beta1.RestoreInPlaceFailed && prev.ConfirmTokenUsed == keepConfirm && prev.Message == msg {
+	runConfirm, backupRef := r.bindUnusedConfirmBackupRef(ctx, fg, prev)
+	if prev != nil && prev.Phase == v1beta1.RestoreInPlaceFailed &&
+		prev.ConfirmTokenUsed == keepConfirm && prev.Message == msg &&
+		prev.RunConfirm == runConfirm && sameRestoreBackupRef(prev.BackupRef, backupRef) {
 		return
 	}
-	r.stampTerminalFailure(ctx, fg, target, scope, keepConfirm, msg, v1beta1.EventRestoreInPlaceRejected)
+	r.stampTerminalFailureWithBinding(ctx, fg, target, scope, keepConfirm, runConfirm, backupRef, msg, v1beta1.EventRestoreInPlaceRejected)
 }
 
 // errPreviousRestoreFence holds Preflight while an earlier restore's
@@ -1251,6 +1494,9 @@ func (r *MysqlFailoverGroupReconciler) inPlaceFencePrivilegeRejection(ctx contex
 	}
 	err := r.Runner.RestoreFencePrivileges(ctx, client.ObjectKeyFromObject(fg), target)
 	if errors.Is(err, errRestoreFenceNoPrivilege) {
+		if strings.Contains(err.Error(), "performance_schema") {
+			return fmt.Sprintf("%s%v on %s. Enable performance_schema at MySQL startup or give the operator account SELECT on performance_schema.threads as indicated. The restore rechecks this prerequisite with the same confirm.", restorePrivilegeRejectionPrefix, err, target), nil
+		}
 		return fmt.Sprintf("%s%v on %s. A full-instance restore disconnects application sessions with offline_mode and kills the ones "+
 			"that remain, and the operator account must keep working under it; grant these ON *.* to the operator account (%s). "+
 			"The restore is retried with the same confirm about once a minute",
@@ -1331,8 +1577,8 @@ func (r *MysqlFailoverGroupReconciler) noteRestorePrivilegeCheck(fg *v1beta1.Mys
 	r.restorePrivRejected[nn] = restorePrivilegeCheck{confirm: spec.Confirm, generation: fg.Generation, at: time.Now()}
 }
 
-// lastConsumedConfirm is the confirm of the most recent restore that
-// executed, as recorded on the previous status (nil when there was none).
+// lastConsumedConfirm is the last used confirm, as recorded on the
+// previous status (nil when there was none).
 func lastConsumedConfirm(prev *v1beta1.RestoreInPlaceStatus) string {
 	if prev == nil {
 		return ""
@@ -1385,7 +1631,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestoreWithoutSpec(ctx co
 }
 
 // inPlaceJobReader reads the in-place restore Job. A missing Job ends a
-// run as JobLost and releases every guard, so the lookup must be
+// run as JobLost. The lookup must be
 // authoritative: right after Create (and the status write that records
 // it) the Job informer may not have seen the Job yet, and a cache miss
 // would end the run under a Job that is running. It uses the uncached
@@ -1405,6 +1651,34 @@ func inPlaceRunConfirm(cur *v1beta1.RestoreInPlaceStatus, spec *v1beta1.RestoreI
 		return cur.RunConfirm
 	}
 	return spec.Confirm
+}
+
+// endOnScopeChange ends the run when spec.restoreInPlace asks for another
+// scope than the one the run was accepted with, before its Job exists
+// (Preflight, Fencing, or Restoring before the Job). The fence and the
+// checks before it were made for the accepted scope, and a Job for another
+// one would drop what the fence does not cover. The confirm authorised the
+// accepted request only, so it is used: the edited scope runs under a newer
+// confirm, which re-resolves its source too. ended says the terminal status
+// was stored; err that it could not be, so nothing may go on.
+func (r *MysqlFailoverGroupReconciler) endOnScopeChange(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (ended bool, err error) {
+	spec, cur := fg.Spec.RestoreInPlace, fg.Status.RestoreInPlace
+	if spec == nil || cur == nil || cur.Scope == nil {
+		return false, nil
+	}
+	specScope, _ := inPlaceRestoreScope(spec)
+	if sameRestoreScope(specScope, cur.Scope) {
+		return false, nil
+	}
+	confirm := inPlaceRunConfirm(cur, spec)
+	if !r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, confirm,
+		fmt.Sprintf("spec.restoreInPlace scope changed from %s to %s after the restore was accepted under confirm %s; nothing was restored. "+
+			"That confirm authorised the %s restore and is used: bump spec.restoreInPlace.confirm to restore with the new scope",
+			restoreScopeString(cur.Scope), restoreScopeString(specScope), confirm, restoreScopeString(cur.Scope)),
+		v1beta1.EventRestoreInPlaceRejected) {
+		return false, fmt.Errorf("record the end of the in-place restore whose scope changed")
+	}
+	return true, nil
 }
 
 // stampInPlaceJobLost ends a run whose restore Job is gone before its
@@ -1508,6 +1782,7 @@ func (r *MysqlFailoverGroupReconciler) buildInPlaceRestoreJob(ctx context.Contex
 			// The operator applies the offline_mode fence before it creates
 			// this Job; the script refuses to drop anything without it.
 			corev1.EnvVar{Name: "BLOODRAVEN_REQUIRE_OFFLINE_MODE", Value: "1"},
+			corev1.EnvVar{Name: "BLOODRAVEN_RESTORE_EXECUTION_LOCK", Value: "1"},
 		)
 	} else {
 		extraEnv = append(extraEnv,
@@ -1530,6 +1805,15 @@ func (r *MysqlFailoverGroupReconciler) buildInPlaceRestoreJob(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
+	if isFullInstance {
+		deadline := *job.Spec.ActiveDeadlineSeconds
+		if deadline >= 31536000 {
+			return nil, fmt.Errorf("the full-instance loader deadline must be shorter than MySQL's maximum session timeout")
+		}
+		container := &job.Spec.Template.Spec.Containers[0]
+		container.Env = append(container.Env, corev1.EnvVar{Name: "BLOODRAVEN_RESTORE_JOB_DEADLINE", Value: fmt.Sprint(deadline)})
+	}
+
 	// Stamp the confirm token so inPlaceRestoring can distinguish this
 	// request's Job from a leftover Job that shares the fixed name. It is
 	// the run's durable confirm (inPlaceRestoring binds a confirm bumped
@@ -1551,7 +1835,11 @@ func (r *MysqlFailoverGroupReconciler) buildInPlaceRestoreJob(ctx context.Contex
 // signal that the -primary Service has shed endpoints and the fence is
 // observable to clients.
 func (r *MysqlFailoverGroupReconciler) primaryPodLabelFenced(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) bool {
-	if fg.Status.ActiveSite == "" {
+	target := fg.Status.ActiveSite
+	if damage := effectiveRestoreDamage(fg); damage != nil {
+		target = damage.Site
+	}
+	if target == "" {
 		return false
 	}
 	pods := &corev1.PodList{}
@@ -1560,7 +1848,7 @@ func (r *MysqlFailoverGroupReconciler) primaryPodLabelFenced(ctx context.Context
 		client.MatchingLabels{
 			labelAppName:      "mysql",
 			labelInstance:     fg.Name,
-			v1beta1.SiteLabel: fg.Status.ActiveSite,
+			v1beta1.SiteLabel: target,
 		},
 	); err != nil {
 		return false

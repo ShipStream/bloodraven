@@ -246,7 +246,7 @@ func TestRestoreOfflineFence_ReleasedAfterRestoreEnds(t *testing.T) {
 			tm, mocks := withFenceRunner(r, c, fg)
 			mocks[site].offlineMode = true
 			mocks[site].fenceErr = tc.releaseErr
-			tm.SetRestoreOfflineFence(site, testRestoreConfirm)
+			tm.SetRestoreOfflineFence(site, testRestoreConfirm, false)
 
 			d, err := r.reconcileRestoreOfflineFence(context.Background(), fg)
 			if err != nil {
@@ -280,17 +280,17 @@ func TestTopologyManager_ReassertsRestoreOfflineFence(t *testing.T) {
 	site := fg.Spec.Sites[0].Name
 	tm, mocks := fenceTopologyManager(fg)
 
-	tm.SetRestoreOfflineFence(site, "c1")
+	tm.SetRestoreOfflineFence(site, "c1", false)
 	tm.reassertRestoreOfflineFence(context.Background())
 	if !mocks[site].offlineMode {
 		t.Fatal("the fence was not re-asserted")
 	}
 
 	off := false
-	if err := tm.ReleaseRestoreOfflineFence(context.Background(), site, "c1", &off); err != nil {
+	if err := tm.ReleaseRestoreOfflineFence(context.Background(), site, "c1", &off, ""); err != nil {
 		t.Fatal(err)
 	}
-	tm.SetRestoreOfflineFence(site, "c1") // stale runner sync
+	tm.SetRestoreOfflineFence(site, "c1", false) // stale runner sync
 	tm.reassertRestoreOfflineFence(context.Background())
 	if mocks[site].offlineMode {
 		t.Fatal("a released fence was re-armed")
@@ -650,7 +650,7 @@ func TestTopologyManager_PollReassertsRestoreOfflineFence(t *testing.T) {
 	site := fg.Spec.Sites[0].Name
 	tm, mocks := fenceTopologyManager(fg)
 	tm.SetTopologyFrozen(true)
-	tm.SetRestoreOfflineFence(site, "run-1")
+	tm.SetRestoreOfflineFence(site, "run-1", false)
 	tm.Poll(context.Background())
 	if !mocks[site].offlineMode {
 		t.Fatal("Poll did not re-assert the restore offline_mode fence")
@@ -910,8 +910,8 @@ func TestFullRestore_RevertedManifestBeforeJobCancels(t *testing.T) {
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: fg.Namespace, Name: inPlaceRestoreJobName(fg.Name, site)}, &job); err == nil {
 		t.Fatalf("a destructive Job was built from the reverted spec (job confirm %s)", inPlaceRestoreJobConfirm(&job))
 	}
-	if st := fg.Status.RestoreInPlace; st.Phase != v1beta1.RestoreInPlaceFailed || st.ConfirmTokenUsed != executed {
-		t.Fatalf("status = %+v, want a cancellation keeping %s", st, executed)
+	if st := fg.Status.RestoreInPlace; st.Phase != v1beta1.RestoreInPlaceFailed || st.ConfirmTokenUsed != "2026-04-18T09:00:00Z" {
+		t.Fatalf("status = %+v, want a cancellation using the run's confirm 2026-04-18T09:00:00Z", st)
 	}
 	if mocks[site].offlineMode || fg.Status.RestoreOfflineFence != nil {
 		t.Fatalf("offline_mode=%v fence=%+v, want no fence left", mocks[site].offlineMode, fg.Status.RestoreOfflineFence)

@@ -23,7 +23,7 @@ check root-doc 'README.md'                            false false false false fa
 check playground-doc 'playground/chaos-scenarios.md'  true  false false false false
 check makefile 'Makefile'                             true  true  true  true  true true true
 check ci-workflow '.github/workflows/ci.yml'          true  true  true  true  true true true
-check release-workflow '.github/workflows/release.yml' false false false false false
+check release-workflow '.github/workflows/release.yml' true false false false false
 check module 'go.sum'                                 true  false false true  true true
 check mixed $'internal/x.go\nsite/a.ts\n'             true  true  false false false
 check empty ''                                        true  true  true  true  true true true
@@ -52,6 +52,13 @@ check native-test 'internal/controller/pitr_restore_script_test.go' true false f
 check script-embedding 'internal/controller/backup.go' true false false true false
 check native-python-harness 'internal/controller/script_credentials_test.go' true false false true false
 check controller-go 'internal/controller/runner.go'   true  false false false false
+check tenant-reconciler 'internal/controller/mysqldatabase_reconciler.go' true false false true false
+check tenant-verifier 'internal/controller/mysqldatabase_verify.go' true false false true false
+check tenant-vectors 'internal/controller/cachingsha2_vectors_native_test.go' true false false true false
+# The admin dial (openAdminConnection, the bulk-read dial options) the native
+# tenant verification tests exercise; also the workload gate's credentials.
+check tenant-dial 'internal/controller/credentials.go' true false false true false true
+check cachingsha2 'internal/mysql/cachingsha2/cachingsha2.go' true false false true false true
 check gtid-sets 'internal/mysql/gtid.go'              true  false false true  false true
 check archive-crypto 'internal/backupcrypto/stream.go' true false false true false
 check pitr-fragments 'internal/controller/pitr.go'    true  false false true  false
@@ -65,11 +72,34 @@ check controller-restore-go 'internal/controller/restore.go' true false false fa
 check mysql-launcher 'internal/controller/mysql_launcher.go' true false false true false
 check mysql-launcher-native-test 'internal/controller/mysql_launcher_native_test.go' true false false true false
 check encryption-launcher-steps 'internal/controller/encryption.go' true false false true false
+check innodb-master-key-native-test 'internal/controller/innodb_master_key_native_test.go' true false false true false
+check keyring-seal-gate 'internal/controller/encryption_reconcile.go' true false false true false
+check follower-master-key 'internal/controller/follower_master_key.go' true false false true false
+check follower-key-rotation 'internal/controller/follower_key_rotation.go' true false false true false
+check follower-fence-audit 'internal/controller/follower_fence_audit.go' true false false true false
+check keyring-promotion 'internal/controller/keyring_promotion.go' true false false true false
+check credential-encoding 'internal/controller/credential_encoding.go' true false false true false
+check stored-password 'internal/controller/stored_password.go' true false false true false
+check credentials-sqlmode-native 'internal/controller/credentials_sqlmode_native_test.go' true false false true false
+check follower-master-key-test 'internal/controller/follower_master_key_test.go' true false false true false
+check innodb-master-key-fixture 'internal/mysql/testdata/innodb-master-key/own-key.keyring' true false false true false true
 check controller-reconciler 'internal/controller/reconciler.go' true false false false false true
+# The planned pre-flush and the mysql container's preStop, which the native
+# restart cost test pins; the opt-in benchmark is not run in CI.
+check restart-cost-preflush 'internal/controller/updater_preflush.go' true false false true false
+check restart-cost-preflush-config 'internal/controller/updater_preflush_config_test.go' true false false true false
+check restart-cost-prestop 'internal/controller/mysql_prestop.go' true false false true false
+check restart-cost-native-test 'internal/controller/restart_cost_native_test.go' true false false true false
+check restart-cost-benchmark 'internal/controller/restart_cost_bench_native_test.go' true false false false false
+check mysql-preflush 'internal/mysql/preflush.go'     true  false false true  false true
 # Go tests read the E2E workflows (shard matrix, job timeouts, scenario
-# lists), so editing one runs the Go jobs; other workflows do not.
+# lists, where arm64 runs), so editing one runs the Go jobs; other
+# workflows do not.
 check e2e-workflow '.github/workflows/e2e.yml'        true  false false false false
 check e2e-reusable-workflow '.github/workflows/_e2e.yml' true false false false false
+check e2e-images-workflow '.github/workflows/_e2e-images.yml' true false false false false
+check e2e-arm64-workflow '.github/workflows/e2e-arm64.yml' true false false false false
+check other-workflow '.github/workflows/scan.yml'      false false false false false
 # The Dragonfly rule: the client, the controller's Dragonfly files, the
 # image pins. None of them starts the PITR job.
 check dragonfly-client 'internal/dragonfly/position.go' true false false false true
@@ -88,7 +118,9 @@ check dragonfly-and-pitr $'internal/dragonfly/client.go\ninternal/pitrplan/plan.
 check workload-dashboard 'charts/bloodraven/dashboards/mysql-workload.json' true false false false false true
 check workload-example 'examples/mysqld-exporter-scrape.yaml' true false false false false true
 check workload-native 'internal/controller/mysql_workload_native_test.go' true false false false false true
-check workload-credentials 'internal/controller/init_users.go' true false false false false true
+# init_users.go renders the first-boot accounts under the sql_mode pin
+# (#398), which the tenant native step checks, so it is pitr as well.
+check workload-credentials 'internal/controller/init_users.go' true false false true false true
 
 check telemetry-server 'telemetry-server/src/main.rs'  false false false false false false true
 check telemetry-workflow '.github/workflows/deploy-telemetry.yml' false false false false false false true

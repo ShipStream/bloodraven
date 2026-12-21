@@ -5,6 +5,9 @@
 # separate explicit confirmation, replace an escrow Secret that no longer
 # hashes to the recorded digest (KeyringEscrowCorrupt).
 #
+# Break-glass, unsupported: this helper relies on the internal escrow Secret
+# layout (labels, digest annotation, ownerRef, immutable flag).
+#
 # Safety rules:
 #   - The live keyring is read and checked against the digest recorded in
 #     status BEFORE anything is written. A mismatch writes nothing.

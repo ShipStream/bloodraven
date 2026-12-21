@@ -25,7 +25,9 @@ spec:
     # (spec.backup.profiles[].storage.s3 on the source MysqlFailoverGroup).
     s3:
       bucket: <shipstream-backups-bucket>
-      # Required: the standby scans <prefix>/<dump>/ and <prefix>/binlogs/.
+      # Required, and dedicated to one source group: the standby scans
+      # <prefix>/ns_<namespace>/<dump>/, <prefix>/<dump>/ (dumps taken before
+      # the namespace directory) and <prefix>/binlogs/.
       prefix: orders/west
       region: us-west-2
       # Secret with AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (read-only).
@@ -33,6 +35,10 @@ spec:
     # Required when the source profile has encryption enabled.
     # The Secret must be copied to this namespace from the source cluster.
     # See site/content/docs/5.architecture/3.multi-cluster-dr.md — Passphrase distribution.
+    # The first scan that opens the archive with it copies the key into an
+    # immutable snapshot (status.pitrArchiveBindings) and later scans read
+    # with the snapshot; editing this Secret afterwards is reported
+    # (PITRArchiveBindingReady=False/KeyChangeRefused), never used.
     decryption:
       passphraseSecretKeyRef:
         name: orders-backup-passphrase

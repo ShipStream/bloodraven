@@ -137,9 +137,10 @@ cards:
   - token: SAFE
     title: Split-brain safe, and tested that way
     description: >-
-      Two sites never both accept writes. The operator fences the old primary, and each
-      sidecar self-fences with super_read_only when it can reach neither the operator nor
-      its peer. GTID divergence is detected, reported in divergentGtid, and blocks an
+      Two sites never both accept writes. The operator waits until the old primary's fence
+      is proven before promoting, and each sidecar self-fences (or kills a hung mysqld)
+      when demoted or when its operator lease expires without peer outage attestation.
+      GTID divergence is detected, reported in divergentGtid, and blocks an
       unsafe rejoin until a human decides.
     detail: operator fencing · sidecar super_read_only · divergentGtid
     to: /docs/operations/network-partitions
@@ -469,7 +470,7 @@ chaos-description: >-
   70+ scripted chaos scenarios, including operator crashes mid-failover, rolling updates,
   release upgrades, Dragonfly failover, and backup and PITR verification. Each one states a hypothesis,
   injects a real fault, asserts on operator behaviour and captures full forensics when it
-  fails. A smoke subset gates every release before artifacts are published.
+  fails. A smoke subset gates every release on amd64 and arm64 before artifacts are published.
 chaos-commands:
   - make chaos-run SCENARIO=06-self-fence-isolated-primary
   - make chaos-run-all-profile PROFILE=smoke

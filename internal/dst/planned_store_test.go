@@ -243,15 +243,15 @@ func TestSimStore_MetadataWrites(t *testing.T) {
 	}
 
 	// Deadline starts are written once per run and never moved forward.
-	start, out, err := s.MarkDeadlineStart(ctx, mustLoad(t, s), controller.DeadlineStatusStall, "r1", clk.Now())
+	start, out, err := s.MarkDeadlineStart(ctx, mustLoad(t, s), controller.DeadlineStatusStall, "r1", clk.Now(), 0)
 	wantOutcome(t, out, controller.WriteCommitted, err)
 	clk.Advance(90 * time.Second)
-	again, out, err := s.MarkDeadlineStart(ctx, mustLoad(t, s), controller.DeadlineStatusStall, "r1", clk.Now())
+	again, out, err := s.MarkDeadlineStart(ctx, mustLoad(t, s), controller.DeadlineStatusStall, "r1", clk.Now(), 0)
 	wantOutcome(t, out, controller.WriteCommitted, err)
 	if !again.Equal(start) {
 		t.Fatalf("deadline start moved: %v → %v", start, again)
 	}
-	other, _, _ := s.MarkDeadlineStart(ctx, mustLoad(t, s), controller.DeadlineStatusStall, "r2", clk.Now())
+	other, _, _ := s.MarkDeadlineStart(ctx, mustLoad(t, s), controller.DeadlineStatusStall, "r2", clk.Now(), 0)
 	if !other.After(start) {
 		t.Fatal("a new run must restart the deadline")
 	}
@@ -260,7 +260,7 @@ func TestSimStore_MetadataWrites(t *testing.T) {
 	if v := mustLoad(t, s).GetAnnotations()[v1beta1.PlannedFailoverStallSinceAnnotation]; !strings.HasPrefix(v, "r2:since=") {
 		t.Fatalf("r1 cleared r2's deadline: %q", v)
 	}
-	if _, out, _ := s.MarkDeadlineStart(ctx, mustLoad(t, s), controller.DeadlineKind("bogus"), "r1", clk.Now()); out == controller.WriteCommitted {
+	if _, out, _ := s.MarkDeadlineStart(ctx, mustLoad(t, s), controller.DeadlineKind("bogus"), "r1", clk.Now(), 0); out == controller.WriteCommitted {
 		t.Fatal("unknown deadline kind committed")
 	}
 
@@ -406,13 +406,13 @@ func TestMetadataNoOpsAreDecidedFromBase(t *testing.T) {
 	ctx := context.Background()
 	s, clk := newTestStore(t)
 	base := mustLoad(t, s)
-	start, out, _ := s.MarkDeadlineStart(ctx, base, controller.DeadlineStatusStall, "r1", clk.Now())
+	start, out, _ := s.MarkDeadlineStart(ctx, base, controller.DeadlineStatusStall, "r1", clk.Now(), 0)
 	if out != controller.WriteCommitted {
 		t.Fatalf("mark: %s", out)
 	}
 	stale := mustLoad(t, s)
 	s.SetRequest("beta") // the server moves on; stale already carries the deadline
-	got, out, err := s.MarkDeadlineStart(ctx, stale, controller.DeadlineStatusStall, "r1", clk.Now())
+	got, out, err := s.MarkDeadlineStart(ctx, stale, controller.DeadlineStatusStall, "r1", clk.Now(), 0)
 	if out != controller.WriteCommitted || err != nil || !got.Equal(start) {
 		t.Fatalf("re-mark on a stale base that has it: %s %v start %v, want Committed %v", out, err, got, start)
 	}

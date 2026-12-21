@@ -39,22 +39,21 @@ func main() {
 	}
 	defer mysql.Close()
 
-	// Set up signal handling for graceful shutdown
+	// The first SIGTERM or SIGINT begins the sidecar's termination: it keeps
+	// fencing until it has reported that this pod's mysqld stopped (or a
+	// cap). A second one stops it at once.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
-	go func() {
-		sig := <-sigCh
-		logger.Info("received signal, shutting down", "signal", sig)
-		cancel()
-	}()
+	terminate := make(chan struct{})
+	go sidecar.HandleShutdownSignals(ctx, sigCh, terminate, cancel, logger)
 
 	// RunDaemon logs its own startup errors. An archive store that
 	// cannot be built is not one of them: the sidecar keeps serving
 	// readiness and fencing and retries the store in the background.
-	if err := sidecar.RunDaemon(ctx, cfg, mysql, logger); err != nil {
+	if err := sidecar.RunDaemon(ctx, terminate, cfg, mysql, logger); err != nil {
 		os.Exit(1)
 	}
 	logger.Info("sidecar stopped")

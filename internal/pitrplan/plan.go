@@ -25,12 +25,14 @@ type Plan struct {
 	Lineage             Set // Λ
 	Replay              Set // P
 	PostStop            Set // Q
-	Divergent           Set // D (⊆ X on success; the set to exclude on a DivergentHistory refusal)
+	Divergent           Set // D (⊆ X on success; the set to exclude on a DivergentHistory refusal, or on a SplitBrain refusal that names one)
 	OnHistoryExclusions Set // D-48
 	Lost                Set // latest-mode loss evidence (⊆ X on success), whichever rows were downloaded
-	// LostUnread are the rows the loss report could not read (lossReport):
-	// Lost may lack excluded transactions whose only copies are in them.
-	// Nothing in the plan depends on it; pitr-download logs it.
+	// LostUnread are the rows the loss report (lossReport), or a
+	// split-brain refusal's loss evidence (splitBrain), could not read:
+	// Lost may lack transactions whose only copies are in them. No plan
+	// depends on it. A split-brain refusal's named set (Divergent) may,
+	// and its message says so; pitr-download logs the rows.
 	LostUnread []LostUnread
 
 	// BackupNewestCommit is maxOct(B) in µs; 0 means −∞ (no archived

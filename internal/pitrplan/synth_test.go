@@ -195,7 +195,13 @@ func (s *synth) run(mode Mode, stop float64, exclude string, partial bool) (*Pla
 	if mode == ModeTimestamp {
 		t = time.UnixMicro(sec(stop)).UTC()
 	}
-	fetch := FetchFunc(func(_ context.Context, r RowRef) (*FileIndex, error) {
+	return Run(context.Background(), Request{Mode: mode, Stop: t, AllowPartial: partial, Exclude: MustParseSet(exclude), Dump: s.dump, Budget: NewBudget(limit)}, a, s.fetcher())
+}
+
+// fetcher serves the synthetic rows, counting fetches and failing lost and
+// corrupt rows.
+func (s *synth) fetcher() Fetcher {
+	return FetchFunc(func(_ context.Context, r RowRef) (*FileIndex, error) {
 		s.fetches[r.Site+"/"+r.Name]++
 		if s.lost[r] {
 			return nil, errSynthLost
@@ -209,7 +215,6 @@ func (s *synth) run(mode Mode, stop float64, exclude string, partial bool) (*Pla
 		}
 		return idx, nil
 	})
-	return Run(context.Background(), Request{Mode: mode, Stop: t, AllowPartial: partial, Exclude: MustParseSet(exclude), Dump: s.dump, Budget: NewBudget(limit)}, a, fetch)
 }
 
 func wantToken(t *testing.T, err error, tok pitrarchive.Token, subs ...string) {

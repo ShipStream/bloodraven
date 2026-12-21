@@ -14,24 +14,33 @@ func TestProfilesSelectRegisteredScenarios(t *testing.T) {
 	}
 
 	smoke := runner.SelectForProfile(all, runner.ProfileSmoke)
-	if len(smoke) != 4 {
-		t.Fatalf("smoke profile selected %d scenarios, want 4", len(smoke))
+	if len(smoke) != 5 {
+		t.Fatalf("smoke profile selected %d scenarios, want 5", len(smoke))
+	}
+	if !containsScenarioID(smoke, "83-claim-on-read-only-node") {
+		t.Error("smoke profile must include 83-claim-on-read-only-node (#294): nothing else provisions a claim on a tainted node")
 	}
 	if !containsScenarioID(smoke, "42-reader-stall-no-group-degradation") {
 		t.Error("smoke profile must include 42-reader-stall-no-group-degradation (issue #115 R4)")
 	}
 
 	// The release subset lists 20 members, all of which are now selected:
-	// 31-pitr-verification-rustfs is no longer quarantined (#101 fixed — the
-	// verify mysqld runs gtid_mode=ON and server-side dedup handles the PITR
-	// replay), and the issue #115 reader scenarios (40-44) are release-graded.
-	// The four chaos-round 2026-10-15 regressions bring it to 24, and the
-	// #235 planned-failover claim restart scenario (63) to 25, and the three
-	// #206 cross-site PITR histories (37, 68, 70) to 28, and the paced
-	// rollout halt (73, #244) to 29.
+	// 31-pitr-verification-rustfs is no longer quarantined (#101 fixed —
+	// the verify mysqld runs gtid_mode=ON and server-side dedup handles the
+	// PITR replay), and the issue #115 reader scenarios (40-44) are
+	// release-graded. The four chaos-round 2026-10-15 regressions bring it
+	// to 24, and the #235 planned-failover claim restart scenario (63) to
+	// 25, and the three #206 cross-site PITR histories (37, 68, 70) to 28,
+	// and the paced rollout halt (73, #244) to 29, and the claim on a
+	// read-only site's node (83, #294), which is also in smoke, to 30, and
+	// the re-assert of a self-fenced lone primary after an operator outage
+	// (84, #391) to 32, and the forged /active-site reports (85) to 33.
 	release := runner.SelectForProfile(all, runner.ProfileRelease)
-	if len(release) != 29 {
-		t.Fatalf("release profile selected %d scenarios, want 29", len(release))
+	if len(release) != 33 {
+		t.Fatalf("release profile selected %d scenarios, want 33", len(release))
+	}
+	if !containsScenarioID(release, "84-operator-outage-self-fenced-primary-reasserted") {
+		t.Error("release profile must include 84-operator-outage-self-fenced-primary-reasserted (#391)")
 	}
 	if !containsScenarioID(release, "73-paced-rollout-bad-build-halt") {
 		t.Error("release profile must include 73-paced-rollout-bad-build-halt (#244)")

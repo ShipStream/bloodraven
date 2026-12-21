@@ -1,4 +1,4 @@
-# The ten steps of a promotion
+# The steps of a promotion
 
 `playground` is healthy. `iad` is writable, `pdx` and `reader` are read-only, and the counter application is
 reading and writing through `mysql-playground-primary` without complaint. You can already predict which
@@ -15,38 +15,42 @@ this unit is what the application experiences.
 
 ## Getting the injection right
 
-A widespread superstition says a pod delete does not trigger failover. It does. Scenario 09b
-force-deletes the primary with `--grace-period=0 --force`, hard-waits for `activeSite` to flip and
-`lastFailover` to stamp before it even reaches its real assertion, and passes. The sub-five-second
-Deployment respawn does not save the primary because the debounce never watches pod objects: it watches
-whether mysqld answers `CheckReadOnly`, and a cold container start plus InnoDB recovery comfortably
-exceeds the six-second detection window.
+The tempting injection is `kubectl delete pod --grace-period=0 --force`. It is a race, not a fault.
+The debounce never watches pod objects: it counts polls that mysqld fails to answer. The Deployment
+respawns the pod in about 8 s, and while the deleted pod's stale endpoint black-holes the operator's
+probes, the operator can collect fewer than `failureThreshold` failures before the new pod answers. Then
+no failover happens at all, and the returning primary, which boots `read_only=ON`, is simply
+re-asserted. If the respawn runs long enough the operator does fail over, and the old primary comes
+back read-only as a site to recover rather than a second writable one. You cannot tell in advance
+which you will get.
 
-Scenario 01 uses scale-to-0 for **determinism**, not because delete fails: a pod-delete races the
-respawn, and that race can restore the original topology through split-brain recovery instead of
-completing the failover. The genuine no-failover cases are different in kind:
+That is why scenarios 01 and 09b both hold the site down with scale-to-0: **determinism**. Scenario 09b
+force-deleted the primary until a chaos round found that the delete sometimes produced no failover at
+all; it scales to zero now. The no-failover cases are different in kind:
 
 | Injection | What survives | Does it fail over? |
 | --- | --- | --- |
 | `scale deployment --replicas=0` | nothing | Yes, and the site stays down |
-| `delete pod --grace-period=0 --force` | PVC, Service, node | Yes, but it races the ~5 s respawn |
+| `delete pod --grace-period=0 --force` | PVC, Service, node | Maybe — it races the ~8 s respawn, and a pod that answers before three failed polls is re-asserted, not failed over |
 | SQL `SHUTDOWN`, restart in place (scenario 16) | pod, PVC, IP | Maybe — 16 accepts either outcome, depending on the kubelet's restart speed against the ~6 s window |
-| Pod crash, PVC intact | data | No — RPO 0; the primary returns `read_only=ON` and the operator re-asserts it |
+| Pod crash, PVC intact | data | Maybe — the operator never looks at the PVC: a restart that answers before three failed polls is re-asserted, a slower one (a long InnoDB crash recovery) is failed over. Either way the site keeps only what its own durability settings kept |
 
 ## The sequence the code actually runs
 
-`FailoverController.Execute` in `internal/controller/failover.go` is the whole promotion, and it is
-short enough to read in one sitting. There are ten steps. What matters about each is not what it
-does — you can guess most of that — but whether an error aborts the failover or merely produces a log
-line.
+`FailoverController.ExecuteWithOptions` in `internal/controller/failover.go` runs steps 1 to 10, and
+it is short enough to read in one sitting; its caller in `topology.go` confirms writability
+synchronously (step 11) before it records the failover and flips DNS. There are eleven steps. What matters about each is not
+what it does — you can guess most of that — but whether an error aborts the failover or merely
+produces a log line.
 
 ```widget
 {
   "type": "order",
-  "title": "Order the ten steps of Execute()",
+  "title": "Order the steps of a promotion",
   "items": [
-    "Fence the old primary — SET GLOBAL super_read_only = ON — Warns only. The old primary is usually unreachable — that is the whole reason you are here.",
-    "Kill application connections on the old primary — Warns only. Undocumented. SELECT id FROM information_schema.processlist WHERE id != CONNECTION_ID() AND command NOT IN ('Binlog Dump', 'Binlog Dump GTID'), then KILL per row.",
+    "Fence the old primary — SET GLOBAL super_read_only = ON — Warns when the old primary does not answer, the usual case and the whole reason you are here. Refuses the failover only when a failed fence leaves an old primary that still answers writable.",
+    "Kill application connections on the old primary, only once it is fenced — Warns only. SELECT id FROM information_schema.processlist WHERE id != CONNECTION_ID() AND command NOT IN ('Binlog Dump', 'Binlog Dump GTID'), then KILL per row.",
+    "Wait for the candidate to catch up with a fenced old primary, 30 s budget — Runs only when the fence was answered. A candidate that does not execute the old primary's whole fenced GTID set refuses the failover before anything reaches the candidate, unless the old primary stops answering for 5 s during the wait: then the promotion goes on without what the candidate is missing.",
     "Relay-log drain on the candidate, 30 s budget — Non-fatal. On timeout the operator logs a warning and promotes anyway.",
     "STOP REPLICA — Fatal. Execute returns the error and no promotion happens.",
     "RESET REPLICA ALL — Fatal. Returns immediately on error.",
@@ -59,12 +63,43 @@ line.
 }
 ```
 
-Read the fatality column as a design statement. Fencing failure does **not** block promotion; neither
-does a failed connection kill, an exhausted drain, a GTID read that errors, or a binary log rotation
-that fails or times out. The only statements the
-operator refuses to proceed past are the four that change the candidate's own replication and
-read-only state. Note too what the kill query's `WHERE` clause protects: `Binlog Dump` threads are
-excluded, so killing application sessions does not tear down replication.
+Read the fatality column as a design statement. A fence that fails because the old primary does not
+answer does **not** block promotion; neither does a failed connection kill, an exhausted drain, a GTID
+read that errors, or a binary log rotation that fails or times out. The only statements the operator
+refuses to proceed past are the four that change the candidate's own replication and read-only state;
+the refusals in steps 1 and 3 are about the old primary, and they come next. Note too what the kill query's `WHERE` clause protects: `Binlog Dump` threads are excluded, so killing
+application sessions does not tear down replication.
+
+## When the old primary answers
+
+Declaring the primary `Unreachable` does not prove it is dead. It may be flapping or overloaded, the
+failed polls may have crossed a partition the replica is not behind, or it may have come back between
+the last poll and the fence. Two gates handle the primary that turns out to be alive, and both refuse
+the failover before anything is sent to the candidate. Both need the old primary to answer the
+operator at fence time. A partition that cuts only the operator's path to a live primary, while its
+clients and the replicas still reach it, passes neither gate: the probe and the fence fail, the
+promotion goes ahead, and the writes the old primary acknowledges after the promotion GTID are lost.
+Chaos scenario 60 records exactly that, and it is quarantined as a known gap.
+
+If the fence returns an error but the old primary answered the probe before it, the operator probes it
+once more. Read-only now counts as fenced. Writable now refuses the failover: the site is alive and
+serving, and promoting the candidate would leave two writable primaries. It is retried 10 s later.
+
+If the fence lands, the old primary is the only copy of whatever it committed that `pdx` has not
+fetched, and the relay-log drain only applies what `pdx` already received. So the operator reads the
+fenced primary's `GTID_EXECUTED` and polls `pdx` every 100 ms until `pdx` contains it, for at most
+30 s. Caught up, the failover goes on at an RPO of zero. If the old primary stops answering for 5 s
+during the wait, the failover goes on without it. If `pdx` does not catch up, the failover is
+**refused**. One that was already read-only before the fence stays fenced. For an old primary that was
+writable before it, the operator tries to lift its own fence; if the site restarted during the wait,
+no longer holds what it held at the fence, or cannot be unfenced, it stays read-only and nothing is
+writable until a later attempt or a person acts. A refusal is loud: a WARN `failover refused:
+candidate has not caught up with the old primary, which answered the fence` with an `oldPrimaryFence`
+field saying what happened to the fence, a `PromotionRefusedCandidateBehind` Warning Event, and a
+retry 10 s later, then 20, 40, 80 s and every 2 minutes while the same old primary keeps answering. If
+it says the fence was not released, read the site's live `read_only` before you do anything else. The price is a write pause of up to 30 s on a primary that
+answered, which is the cost of not throwing away transactions whose only holder is still talking to
+you. Your `scale --replicas=0` primary answers nothing, so on `playground` both gates stand aside.
 
 ## Promotion is two statements, not one
 
@@ -139,7 +174,11 @@ with whatever the candidate had applied, and `RESET REPLICA ALL`, two steps late
 A clean primary kill flips `activeSite` in **12.0 s**, reproducible across nine-plus independent runs
 (12.004 s to 12.02 s, one outlier at 13.008 s). The other end of the range is arithmetic: 6 s of
 detection plus a drain that spends its whole 30 s budget is **36 s**. The binary log rotation of step
-7 adds about 12 ms to either figure, and at most the 1 s it is bounded at.
+8 adds about 12 ms to either figure, and at most the 1 s it is bounded at. Both figures are for an old
+primary that refuses connections, as a scaled-down pod does: it skips the catch-up gate and fails step
+1 at once. One that drops packets silently (a powered-off node, a black-holed partition) can spend up to
+two 5 s probe timeouts in step 1 before the drain, and one that still answers the fence can add the
+gate's 30 s wait, or refuse the failover outright.
 
 The difference is entirely the drain. Both pay the same 6 s of detection — `pollInterval` 2 s ×
 `failureThreshold` 3. In the 12 s case the candidate is already caught up and the drain returns on its
@@ -193,8 +232,7 @@ real. The cooldown is not.
 
 ## Where this leaves you
 
-You have driven a real emergency failover on `playground`, you can recite the nine steps with fatality per
-step, and you can look at a 36 s run and say why the drain spent its whole budget. You have also seen something
+You have driven a real emergency failover on `playground`, you can say for a given failure whether the operator proceeds, waits or refuses, and why, and you can look at a 36 s run and say why the drain spent its whole budget. You have also seen something
 that should bother you. Before you fix it you need the other half of the story: not how long the
 failover took, but which transactions did not make it. That count is in the group's status right now,
 and the next topic reads it.

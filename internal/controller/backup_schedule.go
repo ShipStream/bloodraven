@@ -361,7 +361,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileOneSchedule(ctx context.Context,
 		// the pointer.
 		tzCopy := tz
 		cj.Spec.TimeZone = &tzCopy
-		cj.Spec.Suspend = boolPtr(sched.Suspend)
+		cj.Spec.Suspend = boolPtr(sched.Suspend || effectiveRestoreDamage(fg) != nil)
 		cj.Spec.ConcurrencyPolicy = concurrency
 		cj.Spec.StartingDeadlineSeconds = sched.StartingDeadlineSeconds
 		cj.Spec.SuccessfulJobsHistoryLimit = sched.SuccessfulJobsHistoryLimit
@@ -377,6 +377,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileOneSchedule(ctx context.Context,
 					Spec: corev1.PodSpec{
 						RestartPolicy:      corev1.RestartPolicyOnFailure,
 						ServiceAccountName: scheduleTriggerName(fg.Name),
+						ImagePullSecrets:   fg.Spec.Backup.ImagePullSecrets,
 						Tolerations:        groupReadOnlyTolerations(fg),
 						Containers: []corev1.Container{
 							{
@@ -598,7 +599,7 @@ func (r *MysqlFailoverGroupReconciler) maybeScheduleRetry(ctx context.Context, f
 	// A suspended schedule makes no new backups, retries included: the
 	// procedures that stop every producer before deleting a group rely on
 	// it. Unsuspending resumes the retry from the same failed attempt.
-	if sched.Suspend {
+	if sched.Suspend || effectiveRestoreDamage(fg) != nil {
 		return nil, 0, "", nil
 	}
 	retry := fg.Spec.Backup.Retry
@@ -668,6 +669,9 @@ func (r *MysqlFailoverGroupReconciler) maybeScheduleRetry(ctx context.Context, f
 		Spec: v1beta1.MysqlBackupSpec{
 			FailoverGroupRef: v1beta1.LocalFailoverGroupRef{Name: fg.Name},
 			ProfileName:      sched.ProfileName,
+			// A Keep set on the attempt it replaces carries over: the
+			// retry is the recovery point the Keep was meant for.
+			RetentionPolicy: failed.Spec.RetentionPolicy,
 		},
 	}
 	if err := r.Create(ctx, retryCR); err != nil {

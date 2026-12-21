@@ -23,13 +23,13 @@
 
 **Front:** `status.sites[].gtidExecuted`
 
-**Back:** The executed GTID set read from that follower's replication status: the transaction history it has actually applied.
+**Back:** The site's executed GTID set: a follower's from its replication status (the history it has actually applied), the primary's from its own `@@global.gtid_executed`.
 
 ---
 
-**Front:** A site entry that reads `replication: NotApplicable` and carries no `secondsBehindSource` and no `gtidExecuted` key at all
+**Front:** A site entry that reads `replication: NotApplicable` and carries no `secondsBehindSource` key at all
 
-**Back:** It is the writable primary. The operator only probes replication on `ReadOnly` sites, so it marks the primary `NotApplicable` and leaves the lag and GTID keys absent rather than zero.
+**Back:** It is the writable primary. The operator only probes replication on `ReadOnly` sites, so it marks the primary `NotApplicable` and leaves the lag key absent rather than zero. Its `gtidExecuted` is its own history, not a lag measure.
 
 ---
 

@@ -22,8 +22,7 @@ func TestOperatorIDAssignmentChart(t *testing.T) {
         runAsNonRoot: true
         runAsUser: 65532
         seccompProfile:
-          type: RuntimeDefault
-      terminationGracePeriodSeconds: 10`
+          type: RuntimeDefault`
 	for name, args := range map[string][]string{
 		"default":  nil,
 		"Operator": {"--set", "idAssignment=Operator"},

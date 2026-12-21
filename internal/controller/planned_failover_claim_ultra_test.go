@@ -102,7 +102,7 @@ func TestUltraK024_ReplacementKeepsPredecessorNamingWithoutView(t *testing.T) {
 func TestUltraK076_CarryRejectsRemovedSite(t *testing.T) {
 	f := newOpsFixture(t, "")
 	at := f.clk.Now().Add(-time.Minute)
-	if f.tm.carryFailoverRecord(FailoverRecord{LastFailover: at, LastFailoverTarget: "dc3", PromotionGtidExecuted: opsF}) {
+	if f.tm.carryFailoverRecord(RetiredFailoverRecord{FailoverRecord: FailoverRecord{LastFailover: at, LastFailoverTarget: "dc3", PromotionGtidExecuted: opsF}, Local: true}) {
 		t.Fatal("a record naming a site the manager does not have was carried")
 	}
 	f.tm.mu.RLock()
@@ -111,7 +111,7 @@ func TestUltraK076_CarryRejectsRemovedSite(t *testing.T) {
 	if target == "dc3" || auth == "dc3" {
 		t.Fatalf("carried a removed site: lastFailoverTarget %q, deploymentActiveSite %q", target, auth)
 	}
-	if !f.tm.carryFailoverRecord(FailoverRecord{LastFailover: at, LastFailoverTarget: "dc2", PromotionGtidExecuted: opsF}) {
+	if !f.tm.carryFailoverRecord(RetiredFailoverRecord{FailoverRecord: FailoverRecord{LastFailover: at, LastFailoverTarget: "dc2", PromotionGtidExecuted: opsF}, Local: true}) {
 		t.Fatal("a record naming a configured site was not carried")
 	}
 }

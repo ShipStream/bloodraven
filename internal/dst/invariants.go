@@ -58,18 +58,8 @@ func (r *trialRunner) lastKnownTarget() string {
 	if r.currentTarget != "" {
 		return r.currentTarget
 	}
-	statusRecord := controller.FailoverRecord{}
-	if r.persisted != nil {
-		statusRecord = controller.FailoverRecord{
-			LastFailover:       r.persisted.LastFailover,
-			LastFailoverTarget: r.persisted.LastFailoverTarget,
-		}
-	}
-	oobRecord := controller.FailoverRecord{}
-	if r.persistedFailover != nil {
-		oobRecord = *r.persistedFailover
-	}
-	return controller.NewerFailoverRecord(statusRecord, oobRecord).LastFailoverTarget
+	rec, _, _ := controller.EffectiveFailoverRecord(r.failoverRecordView(), r.clk.Now())
+	return rec.LastFailoverTarget
 }
 
 // splitBrainResolvable reports whether the operator has an automatic path out
@@ -113,6 +103,9 @@ func (r *trialRunner) splitBrainResolvable(truth []SiteTruth) bool {
 
 // checkPoll runs the per-poll invariants.
 func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Event) {
+	// The emergency promotion attempt invariants (emergency_attempt.go;
+	// ClearWithoutDurableMarker is checked as each clear is sent).
+	r.checkAttemptInvariants(p)
 	for _, e := range events {
 		// Fault-injection events are INPUT shape, not observed behavior:
 		// folding them into the signature multiplies the signature space by
@@ -178,13 +171,14 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 			r.promotionRuns = append(r.promotionRuns, pr.runID)
 		}
 		physical = tmEvents(events)
-		if target, _ := promotionTarget(physical, effectiveOutcome); target != "" {
+		// An unread clear is armed by armUnreadAttempts.
+		if target, _ := promotionTarget(physical, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) {
 			r.notePromotionPoll(p)
 			r.promotionActors = append(r.promotionActors, ActorTM)
 			r.promotionRuns = append(r.promotionRuns, "")
 			r.armPromotion(target, r.pollStartAt)
 		}
-	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" {
+	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) { // an unread clear: armUnreadAttempts
 		r.notePromotionPoll(p)
 		// The operator stamped the promotion during this poll, so at or
 		// after the poll's start (a slow binary log rotation may have
@@ -193,6 +187,8 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 		// the record.
 		r.armPromotion(target, r.pollStartAt)
 	}
+
+	r.armUnreadAttempts() // the promotions whose clear's answer went unread
 
 	// Promotion detection for physical writable/fencing invariants includes
 	// a grant that applied immediately before the operator died.
@@ -225,18 +221,32 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 			}
 		}
 
-		// I: fencing of other sites happens before the writable grant. A
-		// re-fence of a site whose fence was already sent before the grant
-		// (the split-brain path's "fencing returning old primary") is not
-		// out of order. As above, the earlier fence counts as an attempt
-		// with any outcome: the promotion fences best effort (an unreachable
-		// old primary fails it) and the same poll retries after the grant.
-		// Whether two sites then stay writable is DualWritableUnresolved's.
+		// I: fencing of other sites happens before the writable grant
+		// (FenceAfterPromote). A fence is owed before the grant only by a
+		// site that was possibly writable when the grant landed, judged on
+		// model truth captured at that instant (GrantRecord), not
+		// reconstructed from this poll's events: a site its own sidecar
+		// fenced in an earlier poll, and nobody unfenced since, owes
+		// nothing, and a later fence of it (old-primary recovery's
+		// defensive fence, a re-fence) is not out of order (seed 619).
+		// Without a record of the grant, every site counts as possibly
+		// writable.
+		//
+		// Two exemptions remain. A re-fence of a site whose fence was
+		// already sent before the grant (the split-brain path's "fencing
+		// returning old primary") is not out of order: the earlier fence
+		// counts as an attempt with any outcome, because the promotion
+		// fences best effort (an unreachable old primary fails it) and
+		// the same poll retries after the grant. Whether two sites were
+		// writable at the grant is TwoWritersAtGrant's, on truth; whether
+		// two stay writable is DualWritableUnresolved's.
+		grant, recorded := grantAt(r.cluster.PollGrants(), target, grantSeq)
+		owed := func(site string) bool { return !recorded || grant.possiblyWritableAtGrant(site) }
 		fencedBefore := map[string]bool{}
 		// A site an external writer made writable after the grant (a rogue
-		// read_only=0, a pod booting writable) was read-only when the
-		// promotion ran: fencing it afterwards is the operator reacting to
-		// a new writer, not a fence the promotion owed before its grant.
+		// read_only=0, a pod booting writable) is a new writer: fencing it
+		// afterwards is the operator reacting to it, not a fence the
+		// promotion owed before its grant.
 		madeWritableAfter := map[string]int{}
 		for _, e := range events {
 			if e.Kind == EvSetSuperRO && e.Detail == "on=true" && e.Seq < grantSeq {
@@ -253,11 +263,12 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 			if seq, ok := madeWritableAfter[e.Site]; ok && seq < e.Seq {
 				continue
 			}
-			if e.Site != target && e.Kind == EvSetSuperRO && e.Detail == "on=true" && e.Seq > grantSeq && !fencedBefore[e.Site] {
+			if e.Site != target && e.Kind == EvSetSuperRO && e.Detail == "on=true" && e.Seq > grantSeq &&
+				!fencedBefore[e.Site] && owed(e.Site) {
 				r.violations = append(r.violations, Violation{
 					Invariant: "FenceAfterPromote",
 					Poll:      p,
-					Detail:    fmt.Sprintf("fence of %s (seq %d) after writable grant on %s (seq %d)", e.Site, e.Seq, target, grantSeq),
+					Detail:    fmt.Sprintf("fence of %s (seq %d) after writable grant on %s (seq %d), possibly writable at the grant", e.Site, e.Seq, target, grantSeq),
 				})
 			}
 		}
@@ -443,6 +454,12 @@ func (r *trialRunner) checkConverged(p SiteTruth, byName map[string]SiteTruth, s
 	var out []Violation
 	endPoll := r.trial.Polls - 1
 
+	if g, ok := r.lastGrantPoll[p.Name]; ok && endPoll-g < claimSettlePolls {
+		// The primary got its writes in the trial's last polls (a gate
+		// that waited out its window): the status write and the DNS flip
+		// that follow it are the next poll's.
+		return r.checkConvergedPeers(p, byName, final, endPoll)
+	}
 	if st.ActiveSite != p.Name {
 		out = append(out, Violation{
 			Invariant: "StatusClaimMismatch",
@@ -458,6 +475,12 @@ func (r *trialRunner) checkConverged(p SiteTruth, byName map[string]SiteTruth, s
 		})
 	}
 
+	return append(out, r.checkConvergedPeers(p, byName, final, endPoll)...)
+}
+
+// checkConvergedPeers is checkConverged's part over the primary's peers.
+func (r *trialRunner) checkConvergedPeers(p SiteTruth, byName map[string]SiteTruth, final *controller.TopologySnapshot, endPoll int) []Violation {
+	var out []Violation
 	// Iterate in declared site order: violation ordering must be
 	// deterministic (map order is not).
 	for _, name := range r.trial.SiteNames {
@@ -474,6 +497,26 @@ func (r *trialRunner) checkConverged(p SiteTruth, byName map[string]SiteTruth, s
 		if r.reportedBlocked(name, t, p, final) {
 			continue
 		}
+		if r.tm != nil && r.tm.AttemptAwaitsRecloneForSim(name) && r.attemptDivergedInTruth(name, t) {
+			// The site is the candidate of an emergency promotion attempt
+			// that only its data leaves open (its set diverged from the
+			// watermark after a restart on older data): the operator holds
+			// it for an administrator's reclone and reports that hold. The
+			// operator's verdict alone excuses nothing: a resolution that
+			// called an intact candidate diverged would hold it forever
+			// (TestAttemptDivergedInTruth), so the harness's own truth must
+			// agree.
+			continue
+		}
+		if g, ok := r.lastGrantPoll[p.Name]; ok && endPoll-g < convergeSettlePolls {
+			// The final primary got its writes too late for the old
+			// primary's recovery (a reclone, the recovery's 30s
+			// stabilization window, the thresholds) to finish: a gate
+			// that waited for a restarted witness's attestations can hold
+			// a re-assert or a failover well into the settle window.
+			// Timing, not non-convergence.
+			continue
+		}
 		out = append(out, Violation{
 			Invariant: "NonConvergence",
 			Poll:      endPoll,
@@ -482,6 +525,44 @@ func (r *trialRunner) checkConverged(p SiteTruth, byName map[string]SiteTruth, s
 		})
 	}
 	return out
+}
+
+// attemptDivergedInTruth reports whether the harness's own truth agrees
+// that site's emergency promotion attempt is open only by its data: a
+// prepared marker names site under the server_uuid it runs now with a
+// known watermark, a restart on older data (OpRegressSite, which keeps the
+// server_uuid) hit the site in or after the poll that marker was first
+// sent, and the site's executed set does not contain the watermark.
+func (r *trialRunner) attemptDivergedInTruth(site string, t SiteTruth) bool {
+	if r.attempts == nil {
+		return false
+	}
+	have, err := mysql.ParseGTIDSet(t.Executed.String())
+	if err != nil {
+		return false
+	}
+	regressed, ok := r.regressPolls[site]
+	regressedSince := func(poll int) bool { return ok && regressed >= poll }
+	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
+		for _, a := range r.attempts.decode(kind) {
+			if a.Phase != controller.AttemptPhasePrepared || a.Candidate.Site != site ||
+				a.Candidate.ServerUUID != t.ServerUUID || !a.WatermarkKnown || a.WatermarkRef != "" {
+				continue
+			}
+			sent, ok := r.attempts.preparedPoll[a.ID]
+			if !ok || !regressedSince(sent) {
+				continue
+			}
+			want, err := mysql.ParseGTIDSet(a.Watermark)
+			if err != nil {
+				continue
+			}
+			if !have.Contains(want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reportedBlocked reports whether the operator's final persisted status
@@ -627,10 +708,49 @@ func (r *trialRunner) checkHeldNoLoss(truth []SiteTruth) []Violation {
 
 // checkWedge decides whether a zero-writable end state is a by-design manual
 // intervention point or a wedge the operator was equipped to heal.
+//
+// The re-assert's authority is the last failover target, and with no
+// failover history the last primary the operator observed or restored
+// (status.fenceGate.lastPrimary, issue #391): a self-fenced lone primary
+// with no history is a wedge too. Only a group whose operator knows no
+// primary at all needs a human. The re-assert lifts a pod only when it is
+// the last primary's own pod or no unheard pod of the site can still hold
+// a lease (GhostFree, plans §4.5); while a sidecar without the operator
+// lease may run (LegacyPossible) only the same pod, so a re-assert of a
+// replaced pod waits for that window to end, by design (D5).
 func (r *trialRunner) checkWedge(byName map[string]SiteTruth) []Violation {
 	target := r.lastKnownTarget()
+	lpSite, lpPod, bindSite, bindUUID := r.wedgeAuthority()
+	noHistory := false
 	if target == "" {
-		return nil // no failover history: all-read-only needs a human, by design
+		if lpSite == "" {
+			return nil // no failover history and no primary on record: needs a human, by design
+		}
+		target, noHistory = lpSite, true
+		// With no failover history the re-assert's authority is the
+		// source a planned run named for it, while that naming stands
+		// (ReassertBindingForSim). A source that answers as another
+		// server than the one the run's fence names (a replaced pod) is
+		// never lifted (F2, plans §4.5.3): the documented manual state
+		// ("A named source that came back as another server (a replaced
+		// pod) behind a fence", planned-failover docs; doctor playbook 37).
+		// The sweep's planned seed 5828 ended there.
+		if bindSite != "" && bindUUID != "" {
+			if t, ok := byName[bindSite]; ok && !strings.EqualFold(t.ServerUUID, bindUUID) {
+				return nil
+			}
+		}
+	}
+	if r.cfg.LegacyPossible && (lpSite != target || lpPod != r.podName(target)) {
+		// Not the last primary's own pod: GhostFree never holds while a
+		// legacy sidecar is possible.
+		return nil
+	}
+	if !r.reassertPodWindowOver(target) {
+		// Another pod of the target was heard too recently: the re-assert
+		// waits for it to leave the gate's window (or prove its fence), and
+		// the trial ended first. Timing, not a wedge.
+		return nil
 	}
 	t, ok := byName[target]
 	if !ok || !t.Reachable() || t.Writable() {
@@ -661,6 +781,10 @@ func (r *trialRunner) checkWedge(byName map[string]SiteTruth) []Violation {
 	}
 	detail := fmt.Sprintf("no writable site at end; target %s reachable, read-only, GTID-complete; re-assert should have restored it",
 		target)
+	if noHistory {
+		detail = fmt.Sprintf("no writable site at end; no failover history, and the last primary %s (pod %s) is reachable, read-only, GTID-complete; re-assert should have restored it %s",
+			target, lpPod, noHistoryWedgeMarker)
+	}
 	if r.replacedBeforeRecord {
 		// The manager never learned the promotion that made target the
 		// target (DST-1): it judges the wedge from an older record.
@@ -672,6 +796,63 @@ func (r *trialRunner) checkWedge(byName map[string]SiteTruth) []Violation {
 		Detail:    detail,
 	}}
 }
+
+// wedgeAuthority is what checkWedge weighs of the running manager: its
+// last primary (status.fenceGate.lastPrimary) and the planned binding of
+// its re-assert (ReassertBindingForSim); wedgeAuthorityForTest replaces it
+// in unit cases.
+func (r *trialRunner) wedgeAuthority() (lpSite, lpPod, bindSite, bindUUID string) {
+	if r.wedgeAuthorityForTest != nil {
+		return r.wedgeAuthorityForTest()
+	}
+	if r.tm == nil {
+		return "", "", "", ""
+	}
+	lpSite, lpPod = r.tm.LastPrimaryForSim()
+	bindSite, bindUUID = r.tm.ReassertBindingForSim()
+	return lpSite, lpPod, bindSite, bindUUID
+}
+
+// reassertPodWindowOver reports whether, by the end of the trial, the
+// re-assert's pod condition (plans §4.5) can have settled for target: the
+// last activity of a pod of target other than its current one
+// (podActivity), and the last operator restart (a cold gate), are at least
+// the gate's window W* plus a lease bound (request timeout, lease, fence
+// budget, slack) and five polls behind. An old pod last heard writable is
+// no proof of anything until it is out of the window; after that, and
+// after a restart, the unheard pods are bounded by GhostFree.
+func (r *trialRunner) reassertPodWindowOver(target string) bool {
+	last := -1
+	if p, ok := r.podActivity[target]; ok {
+		last = p
+	}
+	if n := len(r.restartPolls); n > 0 && r.restartPolls[n-1] > last {
+		last = r.restartPolls[n-1]
+	}
+	if last < 0 {
+		return true
+	}
+	t := r.cfg.SidecarFence
+	const slack = 3 * time.Second // the gate's fenceGateSlack
+	settle := t.LeaseTimeout + t.AttestationTTL() + slack + t.RequestTimeout() + t.LeaseTimeout + t.FenceBudget() + slack
+	polls := int(settle/simPollInterval) + 5
+	return r.trial.Polls-1-last >= polls
+}
+
+// claimSettlePolls is how long after its last write grant the final
+// primary's status claim and DNS record are given to follow it.
+const claimSettlePolls = 3
+
+// convergeSettlePolls is how long after its last write grant the final
+// primary's peers are given to converge before NonConvergence judges them:
+// the old primary's recovery, with a reclone, its 30s stabilization window
+// and the debounce thresholds.
+const convergeSettlePolls = 45
+
+// noHistoryWedgeMarker tags a WedgedNoPrimary whose authority is the last
+// primary of a group with no failover history (fingerprint
+// WedgedNoPrimary(noHistory): issue #391, fixed, so a regression).
+const noHistoryWedgeMarker = "(no failover history: lastPrimary)"
 
 // notePromotionPoll records a promotion detected in poll p with the poll's
 // fake-clock window.
@@ -686,7 +867,7 @@ func (r *trialRunner) notePromotionPoll(p int) {
 func (r *trialRunner) armPromotion(target string, at time.Time) {
 	r.promotionArms++
 	r.currentTarget = target
-	r.lastPromotionAt = at
+	r.lastPromotionAt, r.lastPromotionTarget = at, target
 	r.statusDroppedPromotion = false
 	r.replacedBeforeRecord = false
 	r.promotionRestarts = len(r.restartPolls)
@@ -695,9 +876,10 @@ func (r *trialRunner) armPromotion(target string, at time.Time) {
 // armRecordedPromotion arms a planned run's promotion when its Publishing
 // record commits, with the run's confirmation time. The record can commit
 // long after the promotion (a status outage), and after a later promotion
-// by another actor was armed. The operator's failover record is
-// timestamp-monotonic (the run's terminal write and the snapshot merge both
-// refuse to move it to an older failover), so the late record of an older
+// by another actor was armed. The operator's failover record never moves
+// to an older failover (the run's terminal write and the snapshot merge
+// both merge by mergeFailoverRecord; on the simulator's one clock the
+// number order is the time order), so the late record of an older
 // promotion changes neither the operator's target nor what a restart must
 // rehydrate, and it is not armed over the newer one.
 func (r *trialRunner) armRecordedPromotion(target string, confirmedAt time.Time) {
@@ -789,7 +971,8 @@ func (g *flushGrants) observe(p int, events []Event) []Violation {
 			}
 		case (e.Kind == EvSetRO || e.Kind == EvSetSuperRO) && e.Detail == "on=true" && observedOutcome(e.Outcome),
 			e.Kind == EvSidecarFence && observedOutcome(e.Outcome),
-			e.Kind == EvWedgeFence, e.Kind == EvCrash, e.Kind == EvRecoverSite, e.Kind == EvReplacePod, e.Kind == EvRestartSite:
+			e.Kind == EvWedgeFence, e.Kind == EvCrash, e.Kind == EvRecoverSite, e.Kind == EvReplacePod, e.Kind == EvRestartSite,
+			e.Kind == EvSidecarKillMySQLD:
 			g.revoke("", e.Site)
 		case e.Kind == EvFlushBinlog && e.Outcome != "late":
 			grant, ok := g.granted[key]

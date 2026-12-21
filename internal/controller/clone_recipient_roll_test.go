@@ -52,6 +52,10 @@ func (g reconcilerKeyringGate) ReportCloneRecipientHeld(ctx context.Context, _ t
 	g.r.ReportCloneRecipientHeld(ctx, g.nn, site, st, why)
 }
 
+func (g reconcilerKeyringGate) SealedSiteNeverInitialized(ctx context.Context, _ types.NamespacedName, site string) (bool, error) {
+	return g.r.SealedSiteNeverInitialized(ctx, g.nn, site)
+}
+
 // beginPoll stands in for the start of a Poll, which counts it.
 func (h *stallHarness) beginPoll() {
 	h.tm.mu.Lock()
@@ -1756,7 +1760,12 @@ func TestAutoCloneHold_KeptThroughItsRolloutAndReadinessWait(t *testing.T) {
 			f.h.tm.startBootstrapByName(ctx, "primary", "follower-a", "auto-clone")
 		}
 		f.h.observed()
-		if s := f.keyring("follower-a"); s.UnsealReason != v1beta1.UnsealReasonClone {
+		// Once the clone has run, its bootstrap releases the hold itself,
+		// possibly before this read.
+		follower.mu.Lock()
+		cloned := follower.cloneCalls > 0
+		follower.mu.Unlock()
+		if s := f.keyring("follower-a"); !cloned && s.UnsealReason != v1beta1.UnsealReasonClone {
 			t.Fatalf("poll %d: follower-a keyring %s/%s (%s): the auto-clone's hold was released", f.h.tm.pollSeq, s.Phase, s.UnsealReason, s.Message)
 		}
 	}
@@ -2119,6 +2128,12 @@ func TestCloneAdmission_StaleCacheOrARacingReleaseStartsNoClone(t *testing.T) {
 // writes the group's status (acquireCloneHold). An API server that does
 // not answer that write delays the poll by keyringGateTimeout at most: the
 // clone is deferred, the poll returns, and the next one probes the primary.
+// The blocked writes of one poll are bounded together when they all carry
+// one deadline, no later than keyringGateTimeout from the first call, and
+// end through it: writes that each got a fresh deadline could add up to
+// several gate budgets, and a poll that waited for the API server instead
+// would only return once the server gave up. None of it depends on how
+// fast the host runs the poll.
 func TestCloneAdmission_BlockedStatusWriteDoesNotStallThePoll(t *testing.T) {
 	ctx := context.Background()
 	f := newCloneRollFixture(t)
@@ -2128,16 +2143,27 @@ func TestCloneAdmission_BlockedStatusWriteDoesNotStallThePoll(t *testing.T) {
 
 	var blocked atomic.Bool
 	blocked.Store(true)
-	var writes atomic.Int32
+	var writes, unbounded, gaveUp atomic.Int32
+	gateTimeout := f.h.tm.keyringGateTimeout()
+	var deadlinesMu sync.Mutex
+	var deadlines []time.Time // of this poll's blocked writes
 	f.r.APIReader = f.c
 	f.r.Client = interceptor.NewClient(f.c.(client.WithWatch), interceptor.Funcs{
 		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 			if _, ok := obj.(*v1beta1.MysqlFailoverGroup); ok && blocked.Load() {
 				writes.Add(1)
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > gateTimeout {
+					unbounded.Add(1)
+				}
+				deadlinesMu.Lock()
+				deadlines = append(deadlines, deadline)
+				deadlinesMu.Unlock()
 				select { // the API server does not answer
 				case <-ctx.Done():
 					return ctx.Err()
-				case <-time.After(10 * time.Second):
+				case <-time.After(30 * time.Second):
+					gaveUp.Add(1)
 					return errors.New("the test's API server gave up")
 				}
 			}
@@ -2150,14 +2176,26 @@ func TestCloneAdmission_BlockedStatusWriteDoesNotStallThePoll(t *testing.T) {
 		defer primary.mu.Unlock()
 		return primary.checkReadOnlyCalls
 	}
-	bound := f.h.tm.keyringGateTimeout() + time.Second
 	for i := 0; i < 2; i++ {
 		before := probes()
-		start := time.Now()
+		deadlinesMu.Lock()
+		deadlines = nil
+		deadlinesMu.Unlock()
 		f.h.clk.Advance(2 * time.Second)
 		f.h.tm.Poll(ctx)
-		if took := time.Since(start); took > bound {
-			t.Fatalf("poll %d took %s with the status write blocked; want at most %s", i+1, took, bound)
+		if n := unbounded.Load(); n > 0 {
+			t.Fatalf("poll %d: %d blocked status writes carried no deadline within the gate's %s", i+1, n, gateTimeout)
+		}
+		deadlinesMu.Lock()
+		for _, d := range deadlines[min(1, len(deadlines)):] {
+			if !d.Equal(deadlines[0]) {
+				t.Errorf("poll %d: blocked status writes carried deadlines %v, want one deadline for the gate", i+1, deadlines)
+				break
+			}
+		}
+		deadlinesMu.Unlock()
+		if n := gaveUp.Load(); n > 0 {
+			t.Fatalf("poll %d waited for the blocked status write until the API server gave up", i+1)
 		}
 		if probes() == before {
 			t.Fatalf("poll %d did not probe the primary", i+1)

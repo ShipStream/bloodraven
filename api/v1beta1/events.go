@@ -56,10 +56,19 @@ const (
 	// the transactions (that site is recloned, or they are replayed onto
 	// the primary and replicate back). For a site whose replication from
 	// the primary runs, raised only once the deficit cannot be replication
-	// lag. Emitted on detection and when the set changes; once more
-	// after an operator restart when the installed CRD does not store
-	// `lostGtid`. See [A returning site that lost its own
-	// transactions](/docs/operations/failover#a-returning-site-that-lost-its-own-transactions).
+	// lag. Emitted on detection and when the set changes, also for a
+	// report that ended before any status write showed it (the
+	// operator's own reclone can finish within the poll that made the
+	// report); once more after an operator restart when the installed
+	// CRD does not store `lostGtid`. A report restored from status at an
+	// operator start is not announced again. The own-loss Events are
+	// submitted in order, at least once per change, by the operator
+	// process that made the change, after its next status write
+	// succeeds; like every Kubernetes Event they are best-effort (the
+	// API server expires them after about an hour, and a recorder under
+	// load can drop them), so they are no durable record: the operator
+	// log line `own transactions lost` carries the whole set. See [A
+	// returning site that lost its own transactions](/docs/operations/failover#a-returning-site-that-lost-its-own-transactions).
 	EventOwnTransactionsLost = ReasonOwnTransactionsLost
 	// A site's `OwnTransactionsLost` report ended. The message gives the
 	// cause: the site was recloned; a new comparison with the primary it
@@ -67,6 +76,15 @@ const (
 	// or every other site was compared and none holds transactions the
 	// site issued and lacks (the site that held them was recloned, or
 	// they were replayed onto the primary and the site received them).
+	// A report that ends is closed by this Event, or by
+	// `OwnTransactionsLostSitePromoted` when the site was made the
+	// primary without a reclone; also one that began and ended between
+	// two status writes, one restored from status after an operator
+	// restart, and one whose set the status did not store. A report
+	// whose end the process that saw it could not announce (it stopped
+	// first, or more than 64 changes waited for a status write that
+	// succeeds) has no closing Event; status (no `lostGtid`) and the
+	// `own transactions lost cleared: …` log line still show its end.
 	EventOwnTransactionsLostResolved = "OwnTransactionsLostResolved"
 	// The automatic reclone of a site that lacks transactions it issued
 	// itself has failed three or more times in a row. The operator keeps
@@ -88,20 +106,98 @@ const (
 	// 30s (or its applier or receiver stopped short of it). Nothing was
 	// sent to the candidate. An old primary that was writable before the
 	// fence was unfenced and keeps serving; one that was already read-only
-	// stays fenced for the primary re-assert. The message names both sites,
+	// stays fenced for the primary re-assert. With several old primaries
+	// writable before the fence only the first, in the catch-up's order,
+	// gets its writes back: the others stay fenced beside it (`left fenced:
+	// it was writable, and old primary <site> got its writes back`) and keep
+	// what they committed, so compare them with it before any reclone.
+	// When that first one's release refused or failed, nobody gets writes
+	// back (`left fenced: it was writable, and so was old primary <site>,
+	// whose release did not unfence it`): neither is to be recloned before
+	// their transactions are compared. The message names both sites,
 	// the missing transaction count, what was done with the old primary and
 	// when the failover is tried again: consecutive refusals of the same
 	// pair back off from 10s to 2 minutes, unless the old primary stops
 	// answering. See [Catch-up with a reachable old
 	// primary](/docs/operations/failover#catch-up-with-a-reachable-old-primary).
 	EventPromotionRefusedCandidateBehind = "PromotionRefusedCandidateBehind"
+	// Emergency failover held back: the fence of an old primary (a site
+	// that may still take writes) is not proven yet, whether or not the
+	// operator's own fence reached it. The operator has told every sidecar
+	// that the old primary is being demoted, and promotes once every pod of
+	// its site proves its fence, or once a peer sidecar vouches that its
+	// operator lease has run out (sidecar.leaseTimeout plus about 10s after
+	// the demotion; up to about 55s after an operator start). With no
+	// witness sidecar it waits. The message names both sites and what the
+	// failover waits for. See [Fencing an old primary the operator cannot
+	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
+	EventFailoverAwaitingOldPrimaryFence = "FailoverAwaitingOldPrimaryFence"
+	// Emergency failover promoted past an old primary without a lease
+	// proof: a pod of the group may still run a sidecar without the
+	// operator lease (v1.10.0 or older), so the gate could not prove the
+	// old primary fenced and promoted at the legacy deadline, or on its
+	// pods' evidence alone. One Event per promotion: the message names the
+	// candidate, every old primary promoted past this way and each one's
+	// path (`early` or `deadline`). Let the ordered update hand the primary off
+	// to a current sidecar; `bloodraven_fence_gate_legacy_primary` shows
+	// the exposure beforehand. See [Fencing an old primary the operator
+	// cannot reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
+	EventFailoverLegacyOldPrimaryUnproven = "FailoverLegacyOldPrimaryUnproven"
+	// A pod's sidecar has carried the aux token projection for longer than
+	// the grace without one /active-site report the operator accepted
+	// (Warning, per pod, at most once an hour while it lasts). The message
+	// names the pod, the latest reason its reports were refused (as its
+	// /status operatorReport.rejectReason shows) and since when. Its
+	// evidence does not count: an emergency failover past its site waits
+	// for other evidence or takes the labelled legacy path. See
+	// [Authenticated sidecar reports](/docs/configuration/security-model#authenticated-sidecar-reports).
+	EventSidecarReportsUnauthenticated = "SidecarReportsUnauthenticated"
+	// Nearly every accepted /active-site request of the group comes from
+	// an address that is not its pod's own IP (SNAT, a service mesh, a
+	// proxy in spec.sidecar.operatorEndpoint), so the operator cannot tell
+	// a current sidecar's unauthenticated report from a forged one
+	// (Warning, at most once an hour while it lasts). During a group-wide
+	// authentication fault the group's unverified pods then count as
+	// legacy: emergency failovers take the labelled ~30s path instead of
+	// waiting. There is no setting to change; this is a known, weaker
+	// posture.
+	EventSidecarPodIPSignalUnavailable = "SidecarPodIPSignalUnavailable"
+	// The operator cannot authenticate sidecar reports (its capability
+	// probe failed: no permission to create TokenReviews, or a review of
+	// its own aux token did not authenticate it, with the audience and pod
+	// identity). Warning, on every managed group, at most once an hour per
+	// group while it lasts. Cached tokens keep failovers working for up to
+	// an hour; past that, an emergency failover that needs sidecar evidence
+	// waits until authentication works.
+	EventAuxAuthenticationUnavailable = "AuxAuthenticationUnavailable"
+	// A sidecar template update is held: before it writes a Deployment
+	// whose sidecar lease, check interval or peer list changes, the
+	// operator records the longest fence timing a sidecar may still run
+	// (status.fenceGate.sidecarTiming), and that status write failed. The
+	// Deployment keeps its template until the write succeeds on a later
+	// reconcile; the message carries the error. See [Fencing an old primary
+	// the operator cannot
+	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
+	EventSidecarFenceTimingRecordFailed = "SidecarFenceTimingRecordFailed"
+	// Emergency failover blocked: the old primary's sidecar reports that it
+	// had to fence its MySQL and could neither set super_read_only nor kill
+	// mysqld. Promoting would leave two writable primaries, so the failover
+	// waits until the sidecar reports the fence, or mysqld stops (stop the
+	// old primary's pod, with approval). See [Fencing an old primary the
+	// operator cannot
+	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
+	EventFailoverBlockedOldPrimaryFenceFailed = "FailoverBlockedOldPrimaryFenceFailed"
 	// A site carrying an `OwnTransactionsLost` report became the primary
 	// without a reclone (an administrator made it writable) while every
 	// other site is read-only. Unless its
 	// `server_uuid` was changed first, it issues the lost GTIDs again:
 	// the same GTID then names two transactions, replicas that hold the
 	// first skip the second, and the PITR archive of the group cannot be
-	// trusted across them. The message names the site and the set.
+	// trusted across them. The message names the site and the set. It
+	// closes the report in place of `OwnTransactionsLostResolved`. A
+	// report that ended first because no other site holds its
+	// transactions, before the site was made the primary, is closed by
+	// `OwnTransactionsLostResolved`.
 	EventOwnTransactionsLostSitePromoted = "OwnTransactionsLostSitePromoted"
 	// The source a planned failover left fenced (`SourceLeftFenced`) was
 	// made writable again by the primary re-assert although it no longer
@@ -124,6 +220,10 @@ const (
 	// the operator itself has paused writes for a maintenance handoff or a
 	// planned failover (`PlannedWritePause`).
 	EventNoPrimaryDetected = "NoPrimaryDetected"
+
+	// After status loss, automatic promotion and lease admission wait for
+	// a unique writable primary candidate.
+	EventAwaitingPrimaryObservation = ReasonAwaitingPrimaryObservation
 	// Both sites are unreachable.
 	EventTotalLossDetected = "TotalLossDetected"
 	// Degraded condition cleared, topology is healthy. Not emitted when
@@ -200,6 +300,15 @@ const (
 	// runs the launcher ([Server identity after a
 	// clone](/docs/operations/operations#server-identity-after-a-clone)).
 	EventCloneServerUUIDNotRotated = "CloneServerUUIDNotRotated"
+	// The out-of-band failover record names its promotion watermark by
+	// reference (`bloodraven.shipstream.io/promotion-gtid-executed-ref`)
+	// and the ConfigMap that holds it is missing, does not match the
+	// reference, or is not the group's own immutable copy. The operator
+	// promotes no site automatically and does not re-assert a primary
+	// until the watermark can be read again or a planned failover records
+	// a new one. See [The promotion watermark
+	// ConfigMap](/docs/operations/failover#the-promotion-watermark-configmap).
+	EventPromotionWatermarkUnavailable = "PromotionWatermarkUnavailable"
 	// The group's sidecar image (a `spec.sidecar.image` pin, or the
 	// operator's default `BLOODRAVEN_SIDECAR_IMAGE` when it pins none) is
 	// tagged with a different release than the running operator. The two share a rendering contract and are
@@ -220,6 +329,15 @@ const (
 	// `k`, `m` or `g` suffix (likewise refused at admission): my.cnf gets
 	// the `100M` default instead.
 	EventMysqlConfIgnored = "MysqlConfIgnored"
+	// A container of `spec.extraContainers` or `spec.extraInitContainers`
+	// declares TCP port 9180, the sidecar's metrics port. The containers of
+	// a pod share its network, so the operator renders the group's sidecars
+	// without their metrics listener (no `METRICS_ADDR`, no
+	// `sidecar-metrics` port) rather than have the two contend for it; the
+	// sidecar's metrics are not served. The message names the container.
+	// Move that container's listener to another port to get them back. A
+	// listener on 9180 that no container declares cannot be detected.
+	EventSidecarMetricsDisabled = "SidecarMetricsDisabled"
 )
 
 // Events: Refused workloads and metadata. On: MysqlFailoverGroup, MysqlBackupVerification.
@@ -252,6 +370,66 @@ const (
 	EventMetadataVersionUnsupported = ReasonMetadataVersionUnsupported
 )
 
+// Events: Emergency promotion attempts. On: MysqlFailoverGroup.
+//
+// Before an emergency promotion clears the candidate's read-only flags it
+// writes an attempt marker (the `emergency-promotion-attempt` annotation,
+// or a ConfigMap when the annotation is refused). See [Failover](/docs/operations/failover).
+const (
+	// An emergency promotion attempt's outcome cannot be proven yet: the
+	// candidate is unreachable, a session of the attempt is still listed
+	// after a KILL, or a partial clear could not be fenced again. Until it
+	// resolves the candidate is treated as a possible writer: the re-assert
+	// of any other site is refused, and a failover to another site must
+	// fence it first. Rate-limited. Also given, once, when the session has
+	// stayed listed after the KILL past the sidecars' fence budget and the
+	// candidate is demoted so its sidecar ends it or restarts mysqld.
+	EventFailoverAttemptUnresolved = "FailoverAttemptUnresolved"
+	// An emergency promotion attempt was resolved; the message gives the
+	// outcome: `landed` (recorded as a failover), `notLanded` (the
+	// candidate is read-only with the recorded GTID set; the decision is
+	// retried), `notSent`, `superseded` (a clone replaced the candidate's
+	// data) or `stale`.
+	EventFailoverAttemptResolved = "FailoverAttemptResolved"
+	// The attempt marker could not be made durable in either store (the
+	// group's annotation or the attempt ConfigMap), or RBAC denies both
+	// writes in the namespace. Automatic emergency failover waits, with
+	// the candidate untouched or read-only with its replication reset,
+	// until a write succeeds. Restore the operator's `patch` on
+	// mysqlfailovergroups or its ConfigMap permissions. At most once per
+	// hour per group from the permission probe.
+	EventFailoverAttemptStoreUnavailable = "FailoverAttemptStoreUnavailable"
+	// The candidate of an unresolved attempt is read-only and holds a GTID
+	// set that neither equals nor contains the watermark the attempt
+	// recorded. The operator never resolves it automatically: compare the
+	// sets and decide which site holds the data.
+	EventFailoverAttemptDiverged = "FailoverAttemptDiverged"
+	// A poll adopted a single writable site that is neither the recorded
+	// failover target nor the candidate of an attempt: a promotion the
+	// operator did not make (by hand or by another tool). Nothing is
+	// recorded for it.
+	EventFailoverAdoptedUnrecorded = "FailoverAdoptedUnrecorded"
+	// An emergency promotion was held before anything changed the
+	// candidate: the candidate's server does not list the promotion's
+	// session as `program_name=bloodraven-operator-promotion`
+	// (`performance_schema` off, `performance_schema_session_connect_attrs_size`
+	// 0 or too small), so its sidecar could not end that session before it
+	// reports a fence; or the check could not read it (the message says
+	// which). The promotion is retried every poll and never forced; after
+	// the server's answer (not a failed read) the retry selects another
+	// candidate that holds every transaction this one holds, when there is
+	// one. Remove any `spec.mysqlConf` override of those two settings.
+	// Rate-limited.
+	EventFailoverPromotionSessionUndiscoverable = "FailoverPromotionSessionUndiscoverable"
+	// The poll found that an emergency promotion on this primary-candidate
+	// site would be held (`FailoverPromotionSessionUndiscoverable`): the
+	// server keeps no connection attributes, or too few bytes of them, for
+	// the promotion's session. Raised when the answer changes, before a
+	// failover needs the site. Remove any `spec.mysqlConf` override of
+	// `performance_schema` or `performance_schema_session_connect_attrs_size`.
+	EventPromotionSessionUndiscoverable = "PromotionSessionUndiscoverable"
+)
+
 // Events: Planned failover. On: MysqlFailoverGroup.
 //
 // See [Planned failover](/docs/operations/planned-failover) for the phases,
@@ -271,8 +449,13 @@ const (
 	// the reason, for example `TargetUnhealthy`, `CooldownActive` or
 	// `AdmissionTimeout`), another run is still running, an automation
 	// hold stands, or an earlier run's fenced source has not healed.
-	// Nothing was fenced; fix the cause and re-annotate. See [Planned
-	// failover
+	// Nothing was fenced for that request; fix the cause and re-annotate.
+	// The same Event with `planned-failover annotation removed, not
+	// admitted: ...` removes a request left over from a run that has ended
+	// (one made while it was live, or its own): no new run starts, and that
+	// run's terminal record in `status.plannedFailover`, not this Event,
+	// says what the run did, including any switchover or fenced source. See
+	// [Planned failover
 	// outcomes](/docs/operations/planned-failover#outcomes-and-reasons).
 	EventPlannedFailoverRejected = "PlannedFailoverRejected"
 	// Planned switchover waits for cooldown or a deployment hold.
@@ -584,6 +767,17 @@ const (
 	// the cause clears. No site's image moves meanwhile; the render rolls
 	// out the other settings, keeping each site's image.
 	EventDragonflyUpgradeDeferred = "DragonflyUpgradeDeferred"
+	// A snapshot-restore upgrade run in flight is held and changes nothing
+	// in Dragonfly: with no topology manager naming the active site, the
+	// failover record carries the very sequence the run started with
+	// (`status.dragonfly.upgrade.failoverSequence`) but is not the record
+	// it started with (`failoverBaseline`) and names another site than the
+	// one the run retained. Two operator processes numbered different
+	// failovers alike, so the number does not say which is the later. The
+	// run continues, or is abandoned as `ActiveSiteChanged`, once the
+	// topology manager names the active site or renumbers its record.
+	// Emitted when the cause changes; the run is retried every 2 seconds.
+	EventDragonflyUpgradeHeld = "DragonflyUpgradeHeld"
 )
 
 // Events: Encryption at rest. On: MysqlFailoverGroup.
@@ -607,7 +801,9 @@ const (
 	// keys. The site is escrowed and sealed again after the clone.
 	EventKeyringUnsealed = "KeyringUnsealed"
 	// A site's keyring was not escrowed within `keyring.escrowTimeout`
-	// (default `10m`) of being unsealed, and the site goes `Failed`. The
+	// (default `10m`) of being unsealed, and the site goes `Failed` (or
+	// stays `Unsealed`, with the timeout in its message, when it records an
+	// earlier escrow and has no unseal reason). The
 	// site stays unsealed and the operator keeps retrying; the message
 	// carries the last reason. See [Keyring not
 	// sealed](/docs/operations/runbooks#keyring-not-sealed).
@@ -637,6 +833,16 @@ const (
 	// and matches the recorded digest, and MySQL confirms it runs that
 	// keyring.
 	EventKeyringRecovered = "KeyringRecovered"
+	// A `Sealed` site's MySQL has no usable InnoDB master key, and its
+	// read-only keyring cannot store one: the first encrypted DDL there
+	// fails (`ERROR 3185` on a primary, a replica's applier stops with
+	// error 1533). Possible only with `coverage.redoLog` and
+	// `coverage.undoLog` both off, on a site sealed by an operator release
+	// that did not yet check for the key. The site stays `Sealed`; the
+	// message names the remedy.
+	// See [Sealed site without an InnoDB master
+	// key](/docs/configuration/encryption-at-rest#sealed-site-without-an-innodb-master-key).
+	EventKeyringMissingInnoDBMasterKey = "KeyringMissingInnoDBMasterKey"
 	// A `rotate-keyring` request was refused. For the active primary the
 	// annotation is removed: rotate the replicas, run a planned failover,
 	// then rotate the former primary. Any other refusal (an ordered
@@ -654,11 +860,16 @@ const (
 	// A clone into a site waits for its pod to roll onto the writable
 	// keyring, and the ordered update did not roll it: the site's MySQL
 	// does not answer, so it cannot be fenced, and an unreachable
-	// recipient is never rolled automatically (an isolated host can keep
+	// recipient is not rolled (an isolated host can keep
 	// serving). The message lists the site's pods with their UIDs, nodes
 	// and last reported mysql container state, as diagnostics only. The
 	// roll goes ahead once the site answers; the update retries every 30
-	// seconds. See [Clone
+	// seconds. A site whose every pod refused to initialize an empty data
+	// directory on its sealed keyring (a sealed site that lost its PVC) is
+	// not held: it is rolled without a fence, unless its MySQL answered in
+	// the same attempt. A hold of such a site that clears on the next
+	// attempt is expected: a crash-looping pod briefly reports its mysql
+	// container running. See [Clone
 	// recipients](/docs/operations/failover#clone-recipients).
 	EventCloneRecipientRollHeld = "CloneRecipientRollHeld"
 )
@@ -740,29 +951,40 @@ const (
 	EventRestoreInPlaceSucceeded = "RestoreInPlaceSucceeded"
 	// The run's restore Job failed; the run ends `Failed` with the Job's
 	// failure in the message. The confirm the Job ran with is used
-	// (`confirmTokenUsed`), so bump `confirm` to retry. The fence and
-	// topology freeze are released; for the peers of a full-instance
-	// restore see `RestoreReclonesHeld` or `RestoreReclonesDiscarded`.
+	// (`confirmTokenUsed`), so bump `confirm` to retry. A full-instance
+	// loader failure keeps the primary and peers fenced until repair or
+	// explicit dataset acceptance.
 	EventRestoreInPlaceFailed = "RestoreInPlaceFailed"
 	// The run ends `Failed` with nothing restored because the request was
 	// refused: the spec is invalid (for example more than one
-	// `loadOptions.includeSchemas` entry), the operator account lacks
+	// `loadOptions.includeSchemas` entry) or the operator account lacks
 	// privileges a full-instance restore needs (the message names them;
-	// re-checked about once a minute), or the scope changed before the Job
-	// was created. The confirm is not consumed, so a fixed spec runs with
-	// the same `confirm`.
+	// re-checked about once a minute). The confirm is not consumed, so a
+	// fixed spec runs with the same `confirm`. Also emitted when the scope
+	// was edited after the run was accepted and before its Job was
+	// created: that confirm authorised the accepted scope only and is
+	// used, so bump `confirm` to restore with the new scope.
 	EventRestoreInPlaceRejected = "RestoreInPlaceRejected"
-	// The restore credentials Secret or the restore Job spec could not be
-	// built (for example a `backupRef` whose profile is gone or moved to
-	// another backend), or the `backupRef` backup could not be held for
-	// the run (it is gone, not `Succeeded`, being deleted, or was replaced
-	// by another backup of the same name; checked in `Preflight`, before
-	// anything is fenced, and again before the Job is created). The run
-	// ends `Failed` with nothing restored; the confirm counts as used, so
-	// bump `confirm` to retry.
+	// The run could not be turned into a restore Job: the restore
+	// credentials Secret or the restore Job spec could not be built (for
+	// example a `backupRef` whose profile is gone or moved to another
+	// backend), or the `backupRef` backup could not be held for the run (it
+	// is gone, not `Succeeded`, being deleted, or was replaced by another
+	// backup of the same name; checked in `Preflight`, before anything is
+	// fenced, and again before the Job is created). The run ends `Failed`
+	// with nothing restored. The confirm counts as used, in `Preflight` too,
+	// so a backup that appears or finishes later under the name never
+	// starts the restore by itself: bump `confirm` to retry, once the
+	// source is usable (for a backup, `Succeeded` and not being deleted).
 	EventRestoreInPlaceBuildFailed = "RestoreInPlaceBuildFailed"
-	// `spec.restoreInPlace` was removed before the restore Job was
-	// created; the run ends `Failed` and nothing was restored.
+	// The run ends `Failed` before its restore Job was created, and
+	// nothing was restored, because `spec.restoreInPlace` was removed,
+	// `confirm` was changed to a value that does not advance past the
+	// run's own, or a site was added to `spec.sites` after the restore was
+	// accepted. A removal leaves the confirm unused, so applying the
+	// request again runs it; a site added makes the run start again with
+	// the current peers. A confirm moved back uses the run's confirm, so
+	// neither value starts anything: set a newer `confirm` to restore.
 	EventRestoreInPlaceCanceled = "RestoreInPlaceCanceled"
 	// `spec.restoreInPlace` was removed while its restore Job runs; the
 	// fence and guards hold until the Job finishes.
@@ -815,6 +1037,14 @@ const (
 	// The restore finished and `offline_mode` on the primary is back to
 	// its prior value.
 	EventRestoreOfflineFenceReleased = "RestoreOfflineFenceReleased"
+
+	// The loader write-ahead keeps the primary fenced until a full-instance
+	// repair or explicit dataset acceptance.
+	EventRestoreInPlaceDamagedPrimaryFenced = "RestoreInPlaceDamagedPrimaryFenced"
+
+	// An administrator accepted the fenced dataset and the operator verified
+	// that the loader and peer receivers stopped.
+	EventRestoreInPlaceDamagedPrimaryReleased = "RestoreInPlaceDamagedPrimaryReleased"
 	// The operator could not put `offline_mode` back after the restore; it
 	// retries. Applications without `CONNECTION_ADMIN` cannot connect
 	// until it succeeds.
@@ -861,14 +1091,10 @@ const (
 	// A restore that had replaced an earlier restore's reclone queue ended
 	// without changing the primary. The earlier queue drains again.
 	EventRestoreReclonesRestored = "RestoreReclonesRestored"
-	// A full-instance restore ran its Job on the primary, failed, and the
-	// primary changed (or could not be compared). Every peer, plus any
-	// site of a replaced earlier queue, is held: replication receiver
-	// stopped, pre-restore data kept, excluded from promotion and the
-	// reader Services, nothing cloned. An administrator restores the
-	// primary (for example from a backup of a held site), sets
-	// `status.restoreReclones.phase` to `Draining`, or removes the queue
-	// (which resumes their replication from the current primary).
+	// A full-instance loader may have changed the primary. Every peer,
+	// including the sites of a replaced queue, keeps its pre-restore
+	// dataset with its replication receiver stopped. Repair the primary
+	// or explicitly accept the inspected dataset before draining the queue.
 	EventRestoreReclonesHeld = "RestoreReclonesHeld"
 	// A queued site became the primary (a manual promotion; a planned
 	// failover refuses a queued target) before it was recloned. It keeps
@@ -900,12 +1126,14 @@ const (
 //     reattaches.
 //   - A new group's pods, or a bootstrapped site, take more than 5 minutes to
 //     start answering (`SidecarUnreachable`).
-//   - PITR is enabled with `updateStrategy.type: Recreate`, or a pod does not roll
-//     onto the PITR configuration through the ordered update (`ArchiverDisabled`).
-//     With the default ordered update, sites waiting for it report
-//     `Unknown`/`AwaitingRollout` with no Event, for up to 30 minutes; a rollout
-//     still pending after that is `ArchiverDisabled`, as is a PITR spec whose
-//     `profileName` renders no archiver.
+//   - A pod keeps running without the PITR configuration after its Deployment
+//     rolled, or a site has still not rolled onto it 30 minutes after its
+//     rollout was first seen pending (`ArchiverDisabled`). While PITR is being
+//     enabled, a site whose ordered update is pending, whose Deployment the
+//     operator has not written yet, or whose old pod is still being replaced
+//     (also under `Recreate`) reports `Unknown`/`AwaitingRollout` with no
+//     Event, the old primary too while it waits for its turn after the
+//     handoff.
 //   - MySQL takes more than about a minute to accept connections after a pod
 //     start, for example during a long InnoDB crash recovery (`ArchiverError`,
 //     `role check: ...`).
@@ -972,17 +1200,64 @@ const (
 	EventPITRMysqlConfRefused = "PITRMysqlConfRefused"
 )
 
-// Events: PITR archive encryption bindings. On: MysqlFailoverGroup.
+// Events: PITR archive encryption bindings. On: MysqlFailoverGroup, MysqlStandbyCluster.
 //
-// Events for the group's [archive encryption
+// Events for the [archive encryption
 // bindings](/docs/backup-and-restore/backup-encryption#archive-encryption-bindings)
-// (condition `PITRArchiveBindingReady`).
+// of a group and of a standby (condition `PITRArchiveBindingReady`). On a
+// `MysqlStandbyCluster` the key source is `spec.source.decryption` and a
+// binding is proven by the standby's own scan.
 const (
-	// A binding became `Bound` by sidecar proof or a check Job. Not
+	// A binding became `Bound` by sidecar proof or a check Job, or, on a
+	// standby, by a scan that verified the archive's descriptor. Not
 	// emitted when status-loss recovery rebuilds a binding; watch for the
-	// `pitr archive binding changed` log line with `cause=recovery`
-	// instead ([log schema](/docs/observability/log-schema)).
+	// `pitr archive binding changed` (or `standby pitr archive binding
+	// changed`) log line with `cause=recovery` instead ([log
+	// schema](/docs/observability/log-schema)).
 	EventPITRArchiveBound = "PITRArchiveBound"
+	// A binding was released. A group deletes its key snapshots; a
+	// standby keeps them, labelled
+	// `bloodraven.shipstream.io/pitr-binding-released=true`, and names
+	// them (or says that nothing matched).
+	EventPITRArchiveBindingReleased = "PITRArchiveBindingReleased"
+	// A profile in archive use, or a standby's `spec.source.decryption`,
+	// has encryption that differs from its `Bound` binding. Pods, and what
+	// a standby reads, are unchanged. Edge-triggered.
+	EventPITRArchiveEncryptionChangeRefused = "PITRArchiveEncryptionChangeRefused"
+	// A profile in archive use, or a standby's `spec.source.decryption`,
+	// has passphrase bytes that differ from its `Bound` binding's key
+	// snapshot (rotation, alias, rename while PITR was off, an edited DR
+	// Secret). Pods, and what a standby reads, are unchanged.
+	// Edge-triggered.
+	EventPITRArchiveKeyChangeRefused = "PITRArchiveKeyChangeRefused"
+	// The profile's (or the standby's decryption) Secret or key is gone;
+	// the snapshot still serves. On a standby the binding condition turns
+	// `False/KeySourceRemoved`, because a restore reading that Secret would
+	// have no key.
+	EventPITRArchiveKeySourceRemoved = "PITRArchiveKeySourceRemoved"
+	// A `Bound` binding's key snapshot is missing and cannot be reproduced
+	// ("Secret `<s>` held the accepted key of archive `<id>`: restore it
+	// from a backup of it, ..."), or is present but no longer passes the
+	// check of the accepted key ("... do not delete it, it may hold the
+	// only copy of that key; ..."). MySQL keeps running; the archiver
+	// fails closed. A standby reads with `spec.source.decryption` meanwhile
+	// and publishes no archive window unless that verifies; it never
+	// re-creates the snapshot.
+	EventPITRArchiveKeyMaterialLost = "PITRArchiveKeyMaterialLost"
+	// A key snapshot's acceptance annotation is malformed; it is never
+	// used for recovery and never deleted.
+	EventPITRArchiveKeySnapshotReadFailed = "PITRArchiveKeySnapshotReadFailed"
+	// A release annotation is malformed or its `confirm` is not the
+	// object's name; the annotation is removed.
+	EventPITRArchiveBindingReleaseRejected = "PITRArchiveBindingReleaseRejected"
+	// A destination in use gets no binding because 16 entries that stay
+	// (`Bound`, or used by a target) exist, or status-loss recovery found
+	// more accepted snapshots than free slots.
+	EventPITRArchiveBindingLimitReached = "PITRArchiveBindingLimitReached"
+)
+
+// Events: PITR archive encryption bindings of a group. On: MysqlFailoverGroup.
+const (
 	// The group has encryption at rest and archives binary logs through a
 	// backup profile without `spec.backup.profiles[].encryption`. The
 	// archive holds the plaintext of the binary logs, so it is protected
@@ -990,15 +1265,6 @@ const (
 	// appears; the `EncryptionAtRestReady` condition's message carries it
 	// afterwards.
 	EventPITRArchiveNotEncrypted = "PITRArchiveNotEncrypted"
-	// A binding was released and its key snapshots deleted.
-	EventPITRArchiveBindingReleased = "PITRArchiveBindingReleased"
-	// A profile in archive use has encryption that differs from its
-	// `Bound` binding. Pods are unchanged. Edge-triggered.
-	EventPITRArchiveEncryptionChangeRefused = "PITRArchiveEncryptionChangeRefused"
-	// A profile in archive use has passphrase bytes that differ from its
-	// `Bound` binding's key snapshot (rotation, alias, rename while PITR
-	// was off). Pods are unchanged. Edge-triggered.
-	EventPITRArchiveKeyChangeRefused = "PITRArchiveKeyChangeRefused"
 	// A binding was refused (check Job or correlated sidecar refusal), a
 	// write target is not eligible (`ArchiveForeign`/`ArchiveCopy`), or
 	// site Deployments without a decodable render annotation are deferred
@@ -1007,32 +1273,14 @@ const (
 	// Check refusals name the role: "... reported by the writer check of
 	// ..." or "... reported by the reader check of ...".
 	EventPITRArchiveBindingRefused = "PITRArchiveBindingRefused"
-	// The profile's Secret or key is gone; the snapshot still serves.
-	EventPITRArchiveKeySourceRemoved = "PITRArchiveKeySourceRemoved"
-	// A deleted key snapshot was re-created under the same name from
-	// matching live bytes; no roll. Not emitted when another object of
-	// that name appeared first.
-	EventPITRArchiveKeySnapshotRecreated = "PITRArchiveKeySnapshotRecreated"
-	// A `Bound` binding's key snapshot is missing and cannot be reproduced
-	// ("Secret `<s>` held the accepted key of archive `<id>`: restore it
-	// from a backup of it, ..."), or is present but no longer passes the
-	// check of the accepted key ("... do not delete it, it may hold the
-	// only copy of that key; ..."). MySQL keeps running; the archiver
-	// fails closed.
-	EventPITRArchiveKeyMaterialLost = "PITRArchiveKeyMaterialLost"
-	// A key snapshot's acceptance annotation is malformed; it is never
-	// used for recovery and never deleted.
-	EventPITRArchiveKeySnapshotReadFailed = "PITRArchiveKeySnapshotReadFailed"
 	// A release annotation names a binding still in use; retried every
 	// minute.
 	EventPITRArchiveBindingReleaseRefused = "PITRArchiveBindingReleaseRefused"
-	// A release annotation is malformed or its `confirm` is not the group
-	// name; the annotation is removed.
-	EventPITRArchiveBindingReleaseRejected = "PITRArchiveBindingReleaseRejected"
-	// A destination in use gets no binding because 16 entries that stay
-	// (`Bound`, or used by a target) exist, or status-loss recovery found
-	// more accepted snapshots than free slots.
-	EventPITRArchiveBindingLimitReached = "PITRArchiveBindingLimitReached"
+	// A deleted key snapshot was re-created under the same name from
+	// matching live bytes; no roll. Not emitted when another object of
+	// that name appeared first. A standby never re-creates one: it reports
+	// `KeyMaterialLost`.
+	EventPITRArchiveKeySnapshotRecreated = "PITRArchiveKeySnapshotRecreated"
 )
 
 // Events: Backup and verification scheduling. On: MysqlFailoverGroup.
@@ -1066,7 +1314,8 @@ const (
 	// `spec.backup.pitr.enabled` is `true` but
 	// `spec.backup.pitr.profileName` is empty or names no entry in
 	// `spec.backup.profiles`. Binlog archiving stays disabled and
-	// `PITRArchiveReady` reports `ArchiverDisabled`; set `profileName` to
+	// `PITRArchiveReady` reports `ArchiverDisabled` with a detail naming
+	// `profileName` and why; set `profileName` to
 	// an existing profile. Admission refuses both, so only an object
 	// stored before that rule reaches it.
 	EventBackupPITRInvalid = "BackupPITRInvalid"
@@ -1098,6 +1347,28 @@ const (
 	// `initFromBackup.source.s3` Secret is checked only until the
 	// bootstrap restore succeeds; after that it can be deleted.
 	EventS3CredentialsIncomplete = "S3CredentialsIncomplete"
+	// A Secret named in `spec.imagePullSecrets` or
+	// `spec.backup.imagePullSecrets` is missing from the group's namespace,
+	// or its type is neither `kubernetes.io/dockerconfigjson` nor
+	// `kubernetes.io/dockercfg`, so the kubelet cannot pull with it. The
+	// message names the field, each Secret and its problem. Advisory only:
+	// the operator renders the pods anyway, and a pod that has to pull an
+	// image from a registry only that Secret grants waits in
+	// `ImagePullBackOff`. Create or fix the Secret under that name.
+	EventImagePullSecretInvalid = "ImagePullSecretInvalid"
+	// The one-time credential encoding check found an operator-managed
+	// account (operator, app, readonly, monitor, backup or the replication
+	// account) whose Secret password contains a backslash, and whose
+	// stored password it could not prove to be either the Secret's or the
+	// form an older operator stored under `NO_BACKSLASH_ESCAPES` (every
+	// backslash doubled): the password was changed by hand, the account is
+	// missing or uses another authentication plugin, or its hash has more
+	// rounds than the operator computes. The message names the account
+	// and the reason, never a value. The operator writes nothing to the
+	// account and does not retry until the Secret or the active site
+	// changes; set the password by hand (see the credentials page). Once
+	// per account per check.
+	EventCredentialEncodingNotRepaired = "CredentialEncodingNotRepaired"
 )
 
 // Events: Operator lifecycle and license. On: MysqlFailoverGroup.
@@ -1154,6 +1425,12 @@ const (
 	// is reading it. The message names the verifications and the restoring
 	// groups.
 	EventRetentionDeferred = "RetentionDeferred"
+	// Retention would delete this backup, and keeps it because its
+	// `spec.retentionPolicy` is `Keep` (`KeptPastRetention=True`). Emitted
+	// once, when the condition turns True; the message gives the profile's
+	// rules and says that setting `retentionPolicy: Profile` deletes the
+	// backup.
+	EventKeptPastRetention = "KeptPastRetention"
 	// A Job named `mysqlbackup-<backup>` exists but is not owned by this
 	// `MysqlBackup` (a Job orphaned by an earlier backup of the same name,
 	// or an older operator's cleanup Job for a backup named `<backup>`
@@ -1162,6 +1439,10 @@ const (
 	// with `PendingTimedOut` after 30 minutes if it is still there.
 	// Emitted once on entering the wait.
 	EventBackupJobConflict = ReasonBackupJobConflict
+
+	// A new backup waits while its source might hold partial restore data.
+	EventRestoreDamagedPrimary = ReasonRestoreDamagedPrimary
+
 	// No site qualifies as the backup's source (unreachable, not
 	// replicating, or lagging beyond `maxLagSecondsForSource`). The backup
 	// waits in `Pending` with `Ready=False/WaitingForHealthySource` and
@@ -1470,6 +1751,14 @@ const (
 	// step failed. Normal tenant reconciliation continues; see the
 	// privilege restriction recovery playbook.
 	EventTenantPrivilegeRestriction = "TenantPrivilegeRestriction"
+	// After a failover the tenant's state on the new primary did not
+	// match its declared state, and the operator re-applied it. The
+	// message names the failed post-conditions (schema, account, password,
+	// password age, limits, restriction, privileges) and the accounts,
+	// never a value. Once per repaired tenant per primary, also when the
+	// repair needed a retry; a lossy failover is the usual cause, see the
+	// lossy failover playbook.
+	EventTenantRepairedAfterFailover = "TenantRepairedAfterFailover"
 	// The spec failed validation at reconcile time (for example an
 	// identifier or a username from a Secret that does not match the
 	// allowed pattern, or a MySQL system schema as `databaseName`). The CR
@@ -1489,10 +1778,17 @@ const (
 	// this CR created it, so adoption is refused. The CR is `Failed` with
 	// `Ready=False/DatabasePreExists`; re-checked every minute.
 	EventDatabasePreExists = ReasonDatabasePreExists
-	// An older `MysqlDatabase` on the same group shares this CR's owner
-	// Secret or owner MySQL user. This CR is `Failed` with
-	// `Ready=False/OwnerConflict` before any SQL runs; give each
-	// `MysqlDatabase` a distinct owner.
+	// Another `MysqlDatabase` on the same group claims this CR's owner
+	// username. A name another CR has recorded in its status (as its owner,
+	// pending owner or `users[]` ledger entry) wins whatever the two CRs'
+	// ages while this CR has not recorded it; when both have, the older CR
+	// wins. While neither has, the older CR wins when the two share an owner
+	// Secret or their Secrets name the same username; another CR's Secret
+	// never outranks a name this CR has recorded. This CR is `Failed` with
+	// `Ready=False/OwnerConflict` and runs no SQL for the contested name in
+	// that reconcile (it may still drop its own abandoned rotation target);
+	// point its owner Secret at a tenant-unique username rather than
+	// deleting either CR.
 	EventOwnerConflict = ReasonOwnerConflict
 	// The owner Secret names a group-level principal (`root`,
 	// `replicator`, a MySQL system account or a `spec.credentials` user).
@@ -1511,7 +1807,8 @@ const (
 	EventPreExistingUser = ReasonPreExistingUser
 	// A `spec.users[]` username is already claimed by another
 	// `MysqlDatabase` on the group (as its owner, in its `spec.grants[]`,
-	// or in its `users[]` ledger). The CR is `Failed` with
+	// or in its `users[]` ledger) and this CR has not recorded it, or both
+	// have recorded it and the other CR is older. The CR is `Failed` with
 	// `Ready=False/UserClaimedBySibling` before any SQL runs; share a
 	// group-level principal through `spec.grants[]` instead.
 	EventUserClaimedBySibling = ReasonUserClaimedBySibling
@@ -1534,9 +1831,9 @@ const (
 // Events: MysqlStandbyCluster. On: MysqlStandbyCluster.
 const (
 	// A discovery scan changed `status.discovered` (the newest dump, the
-	// archive identity or its binlog window). The message gives the dump
-	// and the manifest and binlog counts. Rescans that find nothing new
-	// emit nothing.
+	// archive identity or its binlog window). The message gives the dump,
+	// its location (which names its namespace directory) and the manifest
+	// and binlog counts. Rescans that find nothing new emit nothing.
 	EventBucketScanned = "BucketScanned"
 	// A binlog manifest under the source prefix could not be read or
 	// parsed. The source archive is refused: `SourceConfigKnown=False`
@@ -1544,7 +1841,8 @@ const (
 	// `ArchiveVersionUnsupported` or `ArchiveUnreadable`), and
 	// `latestDump` is published without `binlogArchive`.
 	EventManifestParseFailed = "ManifestParseFailed"
-	// The newest dump's `@.json` metadata is unreadable or malformed.
+	// The newest dump's `@.json` or `@.done.json` metadata is unreadable
+	// or malformed; the message names the dump and its location.
 	// `SourceConfigKnown` is `False` with reason `MetadataUnreadable`; the
 	// bucket itself stays readable.
 	EventMetadataParseFailed = "MetadataParseFailed"
@@ -1561,8 +1859,11 @@ const (
 	// The standby's storage backend could not be resolved: an invalid
 	// `spec.source.s3` bucket, prefix or endpoint (a prefix must name more
 	// than the bucket root), an unreadable `credentialsSecretName` Secret,
-	// or a `spec.source.decryption.passphraseSecretKeyRef` Secret or key
-	// that is missing or empty. `BucketReadable` and `SourceConfigKnown`
+	// or no key to read the archive with: a
+	// `spec.source.decryption.passphraseSecretKeyRef` Secret or key that is
+	// missing or empty while the current destination is unbound (or its
+	// key snapshot is unusable too). With a usable key snapshot a missing
+	// Secret is `PITRArchiveKeySourceRemoved` instead. `BucketReadable` and `SourceConfigKnown`
 	// are `False` with reason `ConfigError`; retried every discovery
 	// interval.
 	EventConfigError = ReasonConfigError

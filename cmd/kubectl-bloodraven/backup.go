@@ -25,6 +25,8 @@ Flags:
   --profile string       profile name from spec.backup.profiles (required)
   --source-site string   force a specific site as the dump source
   --triggered-by string  free-form value of the CR's triggered-by annotation (default: "manual")
+  --keep                 create it with spec.retentionPolicy Keep: the profile's
+                         retention never deletes it (see keep-backup)
   --wait                 block until the backup reaches Succeeded or Failed
   --timeout DURATION     timeout for --wait (default: 2h)
   --kubeconfig string    path to kubeconfig
@@ -41,6 +43,7 @@ func runBackup(args []string, stdout, stderr *os.File) error {
 		sourceSite  string
 		triggeredBy string
 		wait        bool
+		keep        bool
 		timeout     time.Duration
 	)
 	registerCommonFlags(fs, &cf)
@@ -48,6 +51,7 @@ func runBackup(args []string, stdout, stderr *os.File) error {
 	fs.StringVar(&sourceSite, "source-site", "", "force a specific site as the dump source")
 	fs.StringVar(&triggeredBy, "triggered-by", "manual", "free-form value of the CR's triggered-by annotation")
 	fs.BoolVar(&wait, "wait", false, "block until the backup reaches Succeeded or Failed")
+	fs.BoolVar(&keep, "keep", false, "create the backup with spec.retentionPolicy Keep")
 	fs.DurationVar(&timeout, "timeout", 2*time.Hour, "timeout for --wait")
 	fs.Usage = func() { fmt.Fprint(stderr, backupUsage) }
 	positional, err := parseFlagsAndArgs(fs, args)
@@ -92,12 +96,27 @@ func runBackup(args []string, stdout, stderr *os.File) error {
 	}
 
 	backup := buildBackupCR(ns, group, profile, sourceSite, triggeredBy)
-	if err := cl.Create(ctx, backup); err != nil {
+	if keep {
+		backup.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+	}
+	var createOpts []client.CreateOption
+	if keep {
+		// Strict, so a CRD that predates spec.retentionPolicy refuses
+		// the backup instead of creating it without the Keep.
+		createOpts = append(createOpts, client.FieldValidation(metav1.FieldValidationStrict))
+	}
+	if err := cl.Create(ctx, backup, createOpts...); err != nil {
+		if keep && unknownFieldError(err) {
+			return fmt.Errorf("the API server refused spec.retentionPolicy: its MysqlBackup CRD predates the field; upgrade the CRDs, or create the backup without --keep (%w)", err)
+		}
 		return fmt.Errorf("create MysqlBackup: %w", err)
 	}
 	fmt.Fprintf(stdout, "Created MysqlBackup %s/%s (profile=%s, triggeredBy=%s)\n", backup.Namespace, backup.Name, profile, triggeredBy)
 	if sourceSite != "" {
 		fmt.Fprintf(stdout, "  Source site override: %s\n", sourceSite)
+	}
+	if keep {
+		fmt.Fprintln(stdout, "  Retention: Keep (the profile's retention never deletes it)")
 	}
 
 	if !wait {
@@ -225,6 +244,7 @@ func waitForBackup(stdout, stderr io.Writer, cl client.Client, ns, name string, 
 				location = b.Status.ArtifactStorage.Location
 			}
 			fmt.Fprintf(stdout, "Backup succeeded: %s (size: %s)\n", emptyDash(location), emptyDash(b.Status.Size))
+			fmt.Fprintf(stdout, "Schemas: %s\n", describeDumpContent(b.Status.Dump))
 			return nil
 		case v1beta1.BackupPhaseFailed:
 			fmt.Fprintf(stderr, "Backup failed: %s\n", b.Status.Message)
@@ -236,4 +256,52 @@ func waitForBackup(stdout, stderr io.Writer, cl client.Client, ns, name string, 
 		case <-tick.C:
 		}
 	}
+}
+
+// describeDumpContent summarizes status.dump (issue #373): how many
+// schemas the dump holds, whether the inventory lists all of them, and the
+// filters it ran with. The list itself is in status.dump.schemas.
+func describeDumpContent(d *v1beta1.BackupDumpStatus) string {
+	if d == nil {
+		return "unknown (not recorded)"
+	}
+	var out string
+	switch d.Inventory {
+	case v1beta1.BackupSchemaInventoryComplete:
+		out = fmt.Sprintf("%d (complete inventory in status.dump.schemas)", schemaCount(d))
+	case v1beta1.BackupSchemaInventoryTruncated:
+		out = fmt.Sprintf("%d (inventory truncated: %d listed in status.dump.schemas)", schemaCount(d), len(d.Schemas))
+	default:
+		out = "unknown"
+		if d.InventoryMessage != "" {
+			out += " (" + d.InventoryMessage + ")"
+		}
+	}
+	switch {
+	case d.Filters == nil:
+		out += "; filters unknown"
+	case len(d.Filters.IncludeSchemas) == 0 && len(d.Filters.ExcludeSchemas) == 0:
+		out += "; no schema filters"
+	default:
+		if len(d.Filters.IncludeSchemas) > 0 {
+			out += "; includeSchemas " + strings.Join(d.Filters.IncludeSchemas, ",")
+		}
+		if len(d.Filters.ExcludeSchemas) > 0 {
+			out += "; excludeSchemas " + strings.Join(d.Filters.ExcludeSchemas, ",")
+		}
+	}
+	if d.Consistent != nil && !*d.Consistent {
+		out += "; dumped with consistent: false"
+	}
+	if d.GtidExecutedInconsistent != nil && *d.GtidExecutedInconsistent {
+		out += "; mysqlsh marked gtidExecuted inconsistent"
+	}
+	return out
+}
+
+func schemaCount(d *v1beta1.BackupDumpStatus) int {
+	if d.SchemaCount != nil {
+		return int(*d.SchemaCount)
+	}
+	return len(d.Schemas)
 }

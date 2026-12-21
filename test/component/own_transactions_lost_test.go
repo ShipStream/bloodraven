@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
@@ -50,26 +51,23 @@ type ownLossFixture struct {
 }
 
 func newOwnLossFixture(t *testing.T) *ownLossFixture {
+	return newOwnLossFixtureWith(t, nil)
+}
+
+// newOwnLossFixtureWith is newOwnLossFixture with statusUpdate called on
+// every /status write before it is applied: an error it returns is the
+// write's.
+func newOwnLossFixtureWith(t *testing.T, statusUpdate func(*v1beta1.MysqlFailoverGroup) error) *ownLossFixture {
 	t.Helper()
 	f := &ownLossFixture{t: t, logs: &syncBuffer{}}
 	logger := slog.New(slog.NewTextHandler(f.logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	dc1Host := "mysql-lion-dc1-internal.default.svc.cluster.local"
-	dc2Host := "mysql-lion-dc2-internal.default.svc.cluster.local"
 	lag := int64(0)
 	f.dc1 = &mockMySQL{readOnly: false, gtidExecuted: ownLossBefore, clearChannelOnReset: true}
 	f.dc2 = &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: ownLossBefore, clearChannelOnReset: true,
 		replicaStatus: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: dc1Host, SecondsBehindSource: &lag}}
-	sites := []controller.SiteTopologyConfig{
-		{Name: "dc1", Zone: "lion-dc1", LoadBalancerIP: "10.0.0.1", Role: state.SiteRolePrimaryCandidate, Host: dc1Host},
-		{Name: "dc2", Zone: "lion-dc2", LoadBalancerIP: "10.0.0.2", Role: state.SiteRolePrimaryCandidate, Host: dc2Host},
-	}
 	f.clk = clock.NewFakeClock(time.Date(2026, 11, 11, 8, 0, 0, 0, time.UTC))
-	f.tm = controller.NewTopologyManagerWithClock(
-		controller.TopologyConfig{Name: "lion", Namespace: "default", Sites: sites, FailureThreshold: 3, RecoveryThreshold: 2},
-		[]mysql.Checker{withServerUUID(f.dc1, ownLossUUIDdc1), withServerUUID(f.dc2, ownLossUUIDdc2)},
-		controller.NewFailoverController(logger), nil, controller.NewBootstrapController(logger),
-		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "secret", CloneTimeout: 10 * time.Second},
-		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, f.clk)
+	f.tm = f.newManager(logger, withServerUUID(f.dc1, ownLossUUIDdc1), withServerUUID(f.dc2, ownLossUUIDdc2))
 
 	fg := &v1beta1.MysqlFailoverGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "lion", Namespace: "default"},
@@ -82,15 +80,51 @@ func newOwnLossFixture(t *testing.T) *ownLossFixture {
 	if err := v1beta1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	f.c = fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(fg).WithObjects(fg).Build()
-	f.events = record.NewFakeRecorder(200)
-	runner := controller.NewTopologyManagerRunner(f.c, nil, nil, f.events, logger)
-	f.nn = client.ObjectKeyFromObject(fg)
-	runner.SetManagerForTest(f.nn, f.tm)
-	f.tm.StatusCallback = func(snap controller.TopologySnapshot) {
-		f.tm.MarkStatusWriteResult(runner.WriteStatusForTest(context.Background(), f.nn, snap))
+	b := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(fg).WithObjects(fg)
+	if statusUpdate != nil {
+		b = b.WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if got, ok := obj.(*v1beta1.MysqlFailoverGroup); ok && sub == "status" {
+					if err := statusUpdate(got); err != nil {
+						return err
+					}
+				}
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		})
 	}
+	f.c = b.Build()
+	f.nn = client.ObjectKeyFromObject(fg)
+	f.wire(logger, f.tm)
 	return f
+}
+
+// newManager builds the group's TopologyManager on the fixture's clock.
+func (f *ownLossFixture) newManager(logger *slog.Logger, dc1, dc2 mysql.Checker) *controller.TopologyManager {
+	sites := []controller.SiteTopologyConfig{
+		{Name: "dc1", Zone: "lion-dc1", LoadBalancerIP: "10.0.0.1", Role: state.SiteRolePrimaryCandidate, Host: "mysql-lion-dc1-internal.default.svc.cluster.local"},
+		{Name: "dc2", Zone: "lion-dc2", LoadBalancerIP: "10.0.0.2", Role: state.SiteRolePrimaryCandidate, Host: "mysql-lion-dc2-internal.default.svc.cluster.local"},
+	}
+	return controller.NewTopologyManagerWithClock(
+		controller.TopologyConfig{Name: "lion", Namespace: "default", Sites: sites, FailureThreshold: 3, RecoveryThreshold: 2},
+		[]mysql.Checker{dc1, dc2},
+		controller.NewFailoverController(logger), nil, controller.NewBootstrapController(logger),
+		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "secret", CloneTimeout: 10 * time.Second},
+		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, f.clk)
+}
+
+// wire gives tm a runner of its own that writes the group's status and
+// records Events in f.events, as an operator process does.
+func (f *ownLossFixture) wire(logger *slog.Logger, tm *controller.TopologyManager) {
+	if f.events == nil {
+		f.events = record.NewFakeRecorder(200)
+	}
+	runner := controller.NewTopologyManagerRunner(f.c, nil, nil, f.events, logger)
+	runner.SetManagerForTest(f.nn, tm)
+	tm.StatusCallback = func(snap controller.TopologySnapshot) {
+		tm.MarkStatusWriteResult(runner.WriteStatusForTest(context.Background(), f.nn, snap))
+	}
+	f.tm = tm
 }
 
 func (f *ownLossFixture) poll(n int) {

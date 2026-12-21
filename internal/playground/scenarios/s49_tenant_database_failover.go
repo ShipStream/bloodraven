@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -48,39 +50,144 @@ const (
 )
 
 // scenario49TenantDatabaseFailover creates a MysqlDatabase, waits for Ready,
-// then performs a planned switchover and asserts the CR re-reconciles against
-// the new primary with its grants intact.
+// then performs a planned switchover and asserts the CR is verified on the
+// new primary without ever leaving Ready, with its grants intact.
 //
-// The assertion that matters is the last one: grants replicate, so the
-// database and the GRANT rows will be present on the new primary either way.
-// What this scenario proves is that the operator noticed the flip and
-// re-applied — status.activeSite follows the group — because a CR reporting
-// Ready against a primary it has not spoken to since a failover is reporting
-// something it does not know.
+// Grants replicate, so the database and the GRANT rows are present on the
+// new primary either way. What this scenario proves is that the operator
+// noticed the flip and checked the tenant there: status.verifiedEpoch, the
+// receipt naming the primary the state was last applied or verified on,
+// moves to the new primary and status.activeSite follows the group, because
+// a CR reporting Ready against a primary nobody has checked since a
+// failover is reporting something it does not know. And that it did so
+// without the tenant leaving Ready: a lossless planned switchover is not a
+// reason to turn every tenant red.
 func scenario49TenantDatabaseFailover() runner.Scenario {
+	state := &s49RunState{}
 	return runner.Scenario{
 		ID:    "49-tenant-database-failover",
 		Title: "MysqlDatabase survives a planned switchover",
 		Hypothesis: "A MysqlDatabase reaches Ready on the active primary, and after a planned switchover " +
-			"the operator re-applies it against the new primary (status.activeSite follows the group) with " +
-			"the database, the owner grant, the grants[] entry and the SELECT-only spec.users[] principal " +
-			"(schema-scoped, resource-limited, no global privilege) present there.",
-		Risk:     "low",
-		DocLink:  "site/content/docs/4.configuration/7.tenant-databases.md",
-		Timeout:  8 * time.Minute,
-		Precheck: s49Precheck,
+			"it is verified on the new primary (status.verifiedEpoch changes, status.activeSite follows the " +
+			"group) without leaving Ready at any point, with the database, the owner grant, the grants[] entry " +
+			"and the SELECT-only spec.users[] principal (schema-scoped, resource-limited, no global privilege) " +
+			"present there.",
+		Risk:    "low",
+		DocLink: "site/content/docs/4.configuration/7.tenant-databases.md",
+		Timeout: 8 * time.Minute,
+		Precheck: func(ctx context.Context, env *runner.Env) error {
+			state.reset()
+			return s49Precheck(ctx, env)
+		},
 		Steps: []runner.Step{
 			s49CreateTenantDatabase(),
-			s49ObserveReady(),
+			s49ObserveReady(state),
 			s49VerifyOnPrimary("initial apply"),
 			s49VerifySupportDenied("initial apply"),
+			s49StartReadyWatch(state),
 			injectPlannedFailoverAnnotation(),
 			observePlannedFailoverSucceeded(),
-			s49ObserveReappliedOnNewPrimary(),
+			s49ObserveVerifiedOnNewPrimary(state),
 			s49VerifyOnPrimary("after switchover"),
 			s49VerifySupportDenied("after switchover"),
 		},
-		Cleanup: s49DeleteLeftovers,
+		Cleanup: func(ctx context.Context, env *runner.Env) error {
+			state.reset()
+			return s49DeleteLeftovers(ctx, env)
+		},
+	}
+}
+
+// s49RunState carries the receipt seen at the first Ready and the Ready
+// watch across the scenario's steps.
+type s49RunState struct {
+	mu sync.Mutex
+	// epochBefore is status.verifiedEpoch at the first Ready.
+	epochBefore string
+	// readySince is the Ready condition's lastTransitionTime at the first
+	// Ready. A flip to False and back moves it, unless both land within
+	// the same second; the watch covers that case.
+	readySince metav1.Time
+	watch      *s49ReadyWatch
+}
+
+func (s *s49RunState) reset() {
+	s.mu.Lock()
+	w := s.watch
+	s.epochBefore, s.readySince, s.watch = "", metav1.Time{}, nil
+	s.mu.Unlock()
+	if w != nil {
+		w.stop()
+	}
+}
+
+// s49ReadyWatch polls the CR through the switchover and keeps the first
+// observation that is not phase Ready with Ready=True.
+type s49ReadyWatch struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu         sync.Mutex
+	samples    int
+	firstBreak string
+}
+
+func (w *s49ReadyWatch) stop() (samples int, firstBreak string) {
+	w.cancel()
+	<-w.done
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.samples, w.firstBreak
+}
+
+func s49ReadyBreak(mdb *v1beta1.MysqlDatabase) string {
+	c := meta.FindStatusCondition(mdb.Status.Conditions, v1beta1.ConditionReady)
+	if mdb.Status.Phase == v1beta1.MysqlDatabasePhaseReady && c != nil && c.Status == metav1.ConditionTrue {
+		return ""
+	}
+	reason, status := "", metav1.ConditionUnknown
+	if c != nil {
+		reason, status = c.Reason, c.Status
+	}
+	return fmt.Sprintf("phase=%s Ready=%s reason=%s message=%q", mdb.Status.Phase, status, reason, mdb.Status.Message)
+}
+
+// s49StartReadyWatch starts polling the CR every 250ms, before the planned
+// failover is requested; s49ObserveVerifiedOnNewPrimary stops it.
+func s49StartReadyWatch(state *s49RunState) runner.Step {
+	return runner.Step{
+		Phase: runner.PhaseObserve,
+		Name:  "watch that the MysqlDatabase stays Ready through the switchover",
+		Do: func(ctx context.Context, env *runner.Env) error {
+			watchCtx, cancel := context.WithCancel(ctx)
+			w := &s49ReadyWatch{cancel: cancel, done: make(chan struct{})}
+			go func() {
+				defer close(w.done)
+				key := client.ObjectKey{Namespace: env.Namespace, Name: s49CRName}
+				tick := time.NewTicker(250 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					var mdb v1beta1.MysqlDatabase
+					if err := env.Kube.Controller.Get(watchCtx, key, &mdb); err == nil {
+						w.mu.Lock()
+						w.samples++
+						if b := s49ReadyBreak(&mdb); b != "" && w.firstBreak == "" {
+							w.firstBreak = time.Now().UTC().Format(time.RFC3339Nano) + " " + b
+						}
+						w.mu.Unlock()
+					}
+					select {
+					case <-watchCtx.Done():
+						return
+					case <-tick.C:
+					}
+				}
+			}()
+			state.mu.Lock()
+			state.watch = w
+			state.mu.Unlock()
+			return nil
+		},
 	}
 }
 
@@ -171,24 +278,45 @@ func s49CreateTenantDatabase() runner.Step {
 	}
 }
 
-func s49ObserveReady() runner.Step {
+// s49ObserveReady waits for Ready with a receipt: the first apply can
+// stamp Ready before the group's primary is settled, and the receipt
+// follows on the next reconcile.
+func s49ObserveReady(state *s49RunState) runner.Step {
 	return runner.Step{
 		Phase: runner.PhaseObserve,
-		Name:  "MysqlDatabase reaches Ready",
+		Name:  "MysqlDatabase reaches Ready with a verification receipt",
 		Do: func(ctx context.Context, env *runner.Env) error {
-			mdb, err := s49WaitForReady(ctx, env, 3*time.Minute, "")
+			mdb, err := s49WaitForReady(ctx, env, 3*time.Minute, "", func(mdb *v1beta1.MysqlDatabase) string {
+				if mdb.Status.VerifiedEpoch == "" {
+					return "status.verifiedEpoch is empty"
+				}
+				return ""
+			})
 			if err != nil {
 				return err
 			}
+			c := meta.FindStatusCondition(mdb.Status.Conditions, v1beta1.ConditionReady)
+			if c == nil {
+				return fmt.Errorf("MysqlDatabase is Ready with no Ready condition")
+			}
+			state.mu.Lock()
+			state.epochBefore = mdb.Status.VerifiedEpoch
+			state.readySince = c.LastTransitionTime
+			state.mu.Unlock()
+			env.Capture.Note(fmt.Sprintf("first Ready on %s: verifiedEpoch=%s ready since %s",
+				mdb.Status.ActiveSite, mdb.Status.VerifiedEpoch, c.LastTransitionTime.UTC().Format(time.RFC3339)))
 			return ctxStash(ctx, env, "s49SiteAtFirstApply", mdb.Status.ActiveSite)
 		},
 	}
 }
 
-func s49ObserveReappliedOnNewPrimary() runner.Step {
+// s49ObserveVerifiedOnNewPrimary waits for the receipt to name the promoted
+// primary, then stops the Ready watch and fails on any observation that was
+// not Ready, or a moved Ready transition time.
+func s49ObserveVerifiedOnNewPrimary(state *s49RunState) runner.Step {
 	return runner.Step{
 		Phase: runner.PhaseObserve,
-		Name:  "MysqlDatabase re-applies against the promoted primary",
+		Name:  "MysqlDatabase is verified on the promoted primary without leaving Ready",
 		Do: func(ctx context.Context, env *runner.Env) error {
 			target := ctxFetch(env, "switchoverTarget")
 			if target == "" {
@@ -198,9 +326,45 @@ func s49ObserveReappliedOnNewPrimary() runner.Step {
 			if before == target {
 				return fmt.Errorf("switchover target %q equals the site of the first apply; nothing moved", target)
 			}
-			if _, err := s49WaitForReady(ctx, env, 3*time.Minute, target); err != nil {
+			state.mu.Lock()
+			epochBefore, readySince, w := state.epochBefore, state.readySince, state.watch
+			state.watch = nil
+			state.mu.Unlock()
+			if w == nil {
+				return fmt.Errorf("the Ready watch was not started")
+			}
+			mdb, err := s49WaitForReady(ctx, env, 3*time.Minute, target, func(mdb *v1beta1.MysqlDatabase) string {
+				switch mdb.Status.VerifiedEpoch {
+				case "":
+					return "status.verifiedEpoch is empty"
+				case epochBefore:
+					return "status.verifiedEpoch still names the primary of the first apply"
+				}
+				return ""
+			})
+			samples, firstBreak := w.stop()
+			if err != nil {
 				return err
 			}
+			if firstBreak != "" {
+				return fmt.Errorf("MysqlDatabase left Ready during the switchover (%d samples): %s", samples, firstBreak)
+			}
+			if samples == 0 {
+				return fmt.Errorf("the Ready watch read the MysqlDatabase no time during the switchover")
+			}
+			c := meta.FindStatusCondition(mdb.Status.Conditions, v1beta1.ConditionReady)
+			if c == nil {
+				return fmt.Errorf("MysqlDatabase is Ready with no Ready condition")
+			}
+			if !c.LastTransitionTime.Equal(&readySince) {
+				return fmt.Errorf("the Ready condition transitioned during the switchover: lastTransitionTime %s, was %s",
+					c.LastTransitionTime.UTC().Format(time.RFC3339), readySince.UTC().Format(time.RFC3339))
+			}
+			// A healthy switchover is verified without SQL ("verified on
+			// site"); an inconclusive check re-applies and keeps Ready ("ready
+			// on site"). Both are correct, so this is recorded, not asserted.
+			env.Capture.Note(fmt.Sprintf("verified on %s: verifiedEpoch %s -> %s, %d Ready samples, message %q",
+				target, epochBefore, mdb.Status.VerifiedEpoch, samples, mdb.Status.Message))
 			return nil
 		},
 	}
@@ -479,8 +643,9 @@ func s49ExpectDenied(ctx context.Context, c *pgmysql.SiteClient, stmt string) er
 
 // s49WaitForReady polls the CR until it is Ready with observedGeneration
 // caught up. When wantSite is non-empty it additionally requires
-// status.activeSite to have moved there.
-func s49WaitForReady(ctx context.Context, env *runner.Env, timeout time.Duration, wantSite string) (*v1beta1.MysqlDatabase, error) {
+// status.activeSite to have moved there, and each extra check must return
+// "" (otherwise it says what is still missing).
+func s49WaitForReady(ctx context.Context, env *runner.Env, timeout time.Duration, wantSite string, extra ...func(*v1beta1.MysqlDatabase) string) (*v1beta1.MysqlDatabase, error) {
 	deadline := time.Now().Add(timeout)
 	var last string
 	for time.Now().Before(deadline) {
@@ -501,7 +666,16 @@ func s49WaitForReady(ctx context.Context, env *runner.Env, timeout time.Duration
 			case wantSite != "" && mdb.Status.ActiveSite != wantSite:
 				last = fmt.Sprintf("status.activeSite=%q want %q", mdb.Status.ActiveSite, wantSite)
 			default:
-				return &mdb, nil
+				missing := ""
+				for _, check := range extra {
+					if missing = check(&mdb); missing != "" {
+						break
+					}
+				}
+				if missing == "" {
+					return &mdb, nil
+				}
+				last = missing
 			}
 		}
 		select {

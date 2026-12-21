@@ -78,8 +78,9 @@ verdict — sometimes stale by design. Do not read your answer out of it.</p>
 <ul>
 <li><code>evaluate_cross_site()</code> stays pure. No clock, no history, no cooldown — the real <code>EvalCrossSite</code>
 never consults any of them, and a test asserts yours does not either.</li>
-<li>Use only the five reason strings the operator actually emits: <code>Healthy</code>, <code>SiteUnhealthy</code>, <code>SplitBrain</code>,
-<code>NoPrimary</code>, <code>TotalLoss</code>. The docs name a sixth, <code>Failover</code>. It does not exist.</li>
+<li>Use only the five steady-state topology reason strings this subset of <code>EvalCrossSite</code> emits: <code>Healthy</code>,
+<code>SiteUnhealthy</code>, <code>SplitBrain</code>, <code>NoPrimary</code>, <code>TotalLoss</code> (the full operator also emits <code>Initializing</code>
+on startup and <code>Degraded</code> overlay reasons, never <code>Failover</code>). The docs name <code>Failover</code>; it does not exist.</li>
 <li>Alert strings are verbatim, including the comma-space joins.</li>
 <li>Standard library only. Do not edit <code>tests/</code>.</li>
 </ul>
@@ -137,12 +138,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 # --- Grounded constants -----------------------------------------------------
-# Site roles: api/v1alpha1/types.go — enum PrimaryCandidate;DisasterRecovery;ReadOnly.
+# Site roles: api/v1beta1/types.go — enum PrimaryCandidate;DisasterRecovery;ReadOnly.
 ROLE_PRIMARY_CANDIDATE = &quot;PrimaryCandidate&quot;
 ROLE_DISASTER_RECOVERY = &quot;DisasterRecovery&quot;
 ROLE_READ_ONLY = &quot;ReadOnly&quot;
 
-# The four per-site states as status.sites[].state reports them: api/v1alpha1/types.go.
+# The four per-site states as status.sites[].state reports them: api/v1beta1/types.go.
 STATE_UNKNOWN = &quot;Unknown&quot;
 STATE_WRITABLE = &quot;Writable&quot;
 STATE_READ_ONLY = &quot;ReadOnly&quot;
@@ -436,6 +437,8 @@ def decide(group: dict, now: datetime) -&gt; dict:
         &quot;sites&quot;: [{&quot;name&quot;: o.name, &quot;role&quot;: o.role, &quot;state&quot;: o.state} for o in observations],
     }
     report.update(action)
+    # bloodraven:allow-legacy-tokens:start
+    # brdecide&#39;s flat CLI report schema (distinct from CR status.lastFailover.target).
     report.update(
         {
             &quot;lastFailover&quot;: format_rfc3339(last_failover),
@@ -444,6 +447,7 @@ def decide(group: dict, now: datetime) -&gt; dict:
             &quot;cooldown&quot;: cooldown,
         }
     )
+    # bloodraven:allow-legacy-tokens:end
     report.update(gate)
     return report
 
@@ -532,7 +536,7 @@ if __name__ == &quot;__main__&quot;:
                   </pre>  </details> </section><p class="card">
 Projects are not auto-graded here. The rubric and the test cases above are the grading
           contract — run them yourself on your own machine.
-</p>   </main> <footer class="site-footer"> <div class="wrap">  <p class="pager"> <a href="../unit-2/test.html">← Predicting the operator</a> <a href="../unit-3/topic-1.html">The ten steps of a promotion →</a> </p>  <p> <a href="../index.html">Syllabus</a> ·
+</p>   </main> <footer class="site-footer"> <div class="wrap">  <p class="pager"> <a href="../unit-2/test.html">← Predicting the operator</a> <a href="../unit-3/topic-1.html">The steps of a promotion →</a> </p>  <p> <a href="../index.html">Syllabus</a> ·
 <a href="../certificate.html">Completion record</a> ·
 <a href="../sources.html">Sources</a> ·
 <button class="btn btn--quiet" type="button" data-reset>Reset progress</button> </p> <p class="site-license" data-license-id="all-rights-reserved"> <span>© 2026 ShipStream, LLC. </span> All rights reserved. </p> </div> </footer> <div aria-live="polite" class="skip" data-live></div> <dialog id="reset-dialog"> <h2>Erase saved progress?</h2> <p>

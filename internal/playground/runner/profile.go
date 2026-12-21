@@ -23,8 +23,10 @@ import (
 //     fencing, and the source-convergence invariant), and the regressions
 //     from the 2026-10-15 chaos round (cooldown retry, hung primary, hung
 //     reader, killed clone), and the durable planned-failover claim
-//     surviving an operator restart (#235), and the paced rollout of a
-//     release-driven pod change halting at a bad build (#244).
+//     surviving an operator restart (#235), the paced rollout of a
+//     release-driven pod change halting at a bad build (#244), and the
+//     re-assert of a primary that fenced itself during an operator outage
+//     while its only peer's sidecar was down (#391).
 //   - full:   every registered scenario (existing run-all behaviour).
 type Profile string
 
@@ -37,15 +39,17 @@ const (
 // DefaultProfile is used when --profile is not supplied.
 const DefaultProfile Profile = ProfileFull
 
-// smokeScenarios is the hard-coded smoke subset. These four scenarios
+// smokeScenarios is the hard-coded smoke subset. These five scenarios
 // exercise the critical path — emergency failover, planned switchover,
-// operator restart, reader-stall isolation — and complete in roughly
-// 5-8 minutes on a warm playground cluster.
+// operator restart, reader-stall isolation — plus the playground's own
+// storage on a read-only site's node, and complete in roughly 6-9 minutes
+// on a warm playground cluster.
 var smokeScenarios = map[string]bool{
 	"01-clean-primary-kill":                true, // emergency failover, under write load with the RTO measured (#229)
 	"02-planned-switchover":                true, // planned switchover (includes reader repoint assertions)
 	"02-operator-kill-restart":             true, // operator restart durability
 	"42-reader-stall-no-group-degradation": true, // reader stall isolation (issue #115 R4; fast, no clone wait)
+	"83-claim-on-read-only-node":           true, // local-path helper pod tolerates the db-readonly taint (#294; about a minute)
 }
 
 // releaseScenarios is the hard-coded release/nightly subset. In addition
@@ -61,26 +65,28 @@ var releaseScenarios = map[string]bool{
 	"02-planned-switchover":                true,
 	"02-operator-kill-restart":             true,
 	"42-reader-stall-no-group-degradation": true,
+	"83-claim-on-read-only-node":           true,
 	// additional release scenarios
-	"04-data-integrity-on-failover":           true, // data plane correctness
-	"05-operator-kill-during-failover":        true, // operator resilience mid-failover
-	"06-self-fence-isolated-primary":          true, // taint/DNS self-fencing
-	"09-network-partition-self-fence":         true, // NetworkPolicy/partition
-	"10-full-bootstrap-after-data-wipe":       true, // PVC loss → re-bootstrap
-	"12-old-primary-recovery-no-divergence":   true, // old-primary recovery
-	"23-failover-state-durability":            true, // state survives operator restart
-	"30-backup-verification-rustfs":           true, // RustFS backup restore verification
-	"30-encrypted-backup-verification-rustfs": true, // encrypt-upload / decrypt-download operator-image containers
-	"31-pitr-verification-rustfs":             true, // RustFS PITR replay verification
-	"37-pitr-planned-failback-no-reclone":     true, // #206: anchored replica-copy era across a planned failback
-	"68-pitr-failback-with-reclone":           true, // #206, #264: failback with reclone; an era nobody flushed is archived as the outgoing primary's tail
-	"70-pitr-lossy-failover":                  true, // #206, #264: lost set, excludeGtids, the returning old primary's unarchived tail, reissue risk, history reset
-	"40-reader-data-loss-reclone":             true, // reader PVC loss, endpoint shedding, and direct-source auto-clone
-	"41-reader-availability-during-failover":  true, // reader keeps serving through unplanned failover, then repoints
-	"43-writable-reader-fence":                true, // writable reader fenced, rejected as target, blocked on divergence
-	"44-reader-source-convergence-invariant":  true, // wrong-source reader heals as a poll-loop invariant
-	"53-deployment-hold-expiry":               true, // planned hold deferral and TTL recovery
-	"55-deployment-emergency-revocation":      true, // emergency bypass and live lease revocation
+	"04-data-integrity-on-failover":                true, // data plane correctness
+	"05-operator-kill-during-failover":             true, // operator resilience mid-failover
+	"06-self-fence-isolated-primary":               true, // taint/DNS self-fencing
+	"09-network-partition-self-fence":              true, // NetworkPolicy/partition
+	"10-full-bootstrap-after-data-wipe":            true, // PVC loss → re-bootstrap
+	"12-old-primary-recovery-no-divergence":        true, // old-primary recovery
+	"23-failover-state-durability":                 true, // state survives operator restart
+	"30-backup-verification-rustfs":                true, // RustFS backup restore verification
+	"30-encrypted-backup-verification-rustfs":      true, // encrypt-upload / decrypt-download operator-image containers
+	"31-pitr-verification-rustfs":                  true, // RustFS PITR replay verification
+	"37-pitr-planned-failback-no-reclone":          true, // #206: anchored replica-copy era across a planned failback
+	"68-pitr-failback-with-reclone":                true, // #206, #264: failback with reclone; an era nobody flushed is archived as the outgoing primary's tail
+	"70-pitr-lossy-failover":                       true, // #206, #264: lost set, excludeGtids, the returning old primary's unarchived tail, reissue risk, history reset
+	"40-reader-data-loss-reclone":                  true, // reader PVC loss, endpoint shedding, and direct-source auto-clone
+	"41-reader-availability-during-failover":       true, // reader keeps serving through unplanned failover, then repoints
+	"43-writable-reader-fence":                     true, // writable reader fenced, rejected as target, blocked on divergence
+	"44-reader-source-convergence-invariant":       true, // wrong-source reader heals as a poll-loop invariant
+	"53-deployment-hold-expiry":                    true, // planned hold deferral and TTL recovery
+	"55-deployment-emergency-revocation":           true, // emergency bypass and live lease revocation
+	"62-full-restore-fails-after-drop-keeps-peers": true, // damaged primary stays fenced until repair
 	// durable planned-failover claim (#235)
 	"63-planned-failover-operator-restart-mid-lag": true, // claim rehydrates across an operator restart mid WaitingForLag
 	// chaos round 2026-10-15 regressions
@@ -90,6 +96,10 @@ var releaseScenarios = map[string]bool{
 	"59-killed-clone-never-promoted":        true, // failed clone reported as failed; empty site never promoted
 	// paced rollouts (#244)
 	"73-paced-rollout-bad-build-halt": true, // a bad release halts at the first group; a good one rolls one group at a time
+	// operator outage with the only peer's sidecar down (#391)
+	"84-operator-outage-self-fenced-primary-reasserted": true, // a self-fenced lone primary is re-asserted when the operator returns
+	// authenticated /active-site reports
+	"85-forged-aux-reports-rejected": true, // forged and mis-bound reports rejected; no failover from them, fast-path RTO under a sustained flood
 }
 
 // Profiles returns the list of valid profile names for CLI help and

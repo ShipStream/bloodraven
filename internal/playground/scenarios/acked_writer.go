@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"sort"
 	"strings"
@@ -38,10 +39,16 @@ type ackedWriter struct {
 	stopOnce sync.Once
 }
 
-// startAckedWriter creates db.table on site and starts writing a row
-// every interval until stop is called.
+// startAckedWriter creates db.table on site of the playground group and
+// starts writing a row every interval until stop is called.
 func startAckedWriter(ctx context.Context, env *runner.Env, site, db, table string, interval time.Duration) (*ackedWriter, error) {
-	client, err := pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, site, env.Creds)
+	return startAckedWriterOn(ctx, env, env.FG, site, db, table, interval)
+}
+
+// startAckedWriterOn is startAckedWriter on site of group, which need not
+// be the playground group (an auxiliary group of a scenario).
+func startAckedWriterOn(ctx context.Context, env *runner.Env, group, site, db, table string, interval time.Duration) (*ackedWriter, error) {
+	client, err := pgmysql.Open(ctx, env.Kube, env.Namespace, group, site, env.Creds)
 	if err != nil {
 		return nil, fmt.Errorf("open writer connection to %s: %w", site, err)
 	}
@@ -141,9 +148,18 @@ func missingAckedIDs(ctx context.Context, env *runner.Env, site, table string, a
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", site, err)
 	}
+	return missingAckedIDsIn(ctx, client.DB, site, table, acked)
+}
+
+// missingAckedIDsIn returns the acknowledged ids absent from table, read
+// through db (site names it in errors).
+func missingAckedIDsIn(ctx context.Context, db *sql.DB, site, table string, acked []int64) ([]int64, error) {
+	if len(acked) == 0 {
+		return nil, nil
+	}
 	queryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	rows, err := client.DB.QueryContext(queryCtx, "SELECT id FROM "+table)
+	rows, err := db.QueryContext(queryCtx, "SELECT id FROM "+table)
 	if err != nil {
 		return nil, fmt.Errorf("read %s on %s: %w", table, site, err)
 	}

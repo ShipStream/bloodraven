@@ -10,11 +10,19 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// The example ClusterRole grants what the command checks for, and nothing
-// else: a permission the command gains must be added to the example, and
-// the example must not hand out more than the command uses.
+// The example ClusterRoles grant what the command checks for, and nothing
+// else: a permission the command gains must be added to an example, and an
+// example must not hand out more than the command uses. The storage role
+// grants nothing step 6 alone needs, so binding it does not hand out access
+// to Secrets or workloads.
 func TestExampleClusterRoleMatchesRequiredPermissions(t *testing.T) {
-	raw, err := os.ReadFile("../../examples/storage-migrator-clusterrole.yaml")
+	checkExampleRole(t, "../../examples/storage-migrator-clusterrole.yaml", "bloodraven-storage-migrator", RequiredPermissions())
+	checkExampleRole(t, "../../examples/owner-reference-migrator-clusterrole.yaml", "bloodraven-owner-reference-migrator", OwnerReferencePermissions(nil))
+}
+
+func checkExampleRole(t *testing.T, path, name string, perms []Permission) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +30,7 @@ func TestExampleClusterRoleMatchesRequiredPermissions(t *testing.T) {
 	if err := yaml.UnmarshalStrict(raw, &role); err != nil {
 		t.Fatal(err)
 	}
-	if role.Name != "bloodraven-storage-migrator" {
+	if role.Name != name {
 		t.Fatalf("the example role is named %q", role.Name)
 	}
 	granted := map[string]bool{}
@@ -46,7 +54,7 @@ func TestExampleClusterRoleMatchesRequiredPermissions(t *testing.T) {
 		}
 	}
 	required := map[string]bool{}
-	for _, p := range RequiredPermissions() {
+	for _, p := range perms {
 		required[p.String()] = true
 	}
 	var missing, extra []string
@@ -63,6 +71,6 @@ func TestExampleClusterRoleMatchesRequiredPermissions(t *testing.T) {
 	sort.Strings(missing)
 	sort.Strings(extra)
 	if len(missing)+len(extra) > 0 {
-		t.Fatalf("examples/storage-migrator-clusterrole.yaml does not match RequiredPermissions:\n  missing: %v\n  not needed: %v", missing, extra)
+		t.Fatalf("%s does not match the command's permissions:\n  missing: %v\n  not needed: %v", path, missing, extra)
 	}
 }

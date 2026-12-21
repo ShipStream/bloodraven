@@ -43,6 +43,21 @@ mid-rollout; see "Paced rollouts"), in parallel, with
 Campaign knobs (env): `DST_BATCH` (default 1000), `DST_DRY_BATCHES` (default
 3), `DST_MAX_TRIALS` (500000), `DST_WALL_SECONDS` (1800), `DST_REPORT`.
 
+**Stalled trials.** Every trial runs on a goroutine of its own under a stall
+guard (`stall_guard.go`): a trial that makes no progress for
+`DST_STALL_SECONDS` (default 300) fails as **`TrialStalled`**, with the poll
+it stalled in, its schedule and every goroutine's stack, instead of hanging
+the sweep until the test binary's `-timeout`. Progress is a poll started;
+the rollout and restore-guard trials report none, so for them the bound runs
+from the trial's start. A trial takes milliseconds (a rollout trial about a
+second), so the bound is reached only by a trial that will never finish: a
+deadlock between the harness's goroutines, a production goroutine waiting
+for something the model never produces, or a loop that never returns.
+`TrialStalled` is never allowed, and the campaign does not shrink it (each
+attempt would wait out the bound). The stalled trial's goroutines are
+abandoned where they are blocked; one that comes back to life stops at its
+next poll.
+
 The campaign stops at **coverage saturation**: a batch is "dry" when it
 produces no new failure fingerprint and fewer than 1% of its trials yield a
 new behavior signature; after `DST_DRY_BATCHES` consecutive dry batches, more
@@ -84,22 +99,86 @@ dimension rather than one per statement.
    `TestGenerateTrial_OwnLossFaultsOnlyAdd`), and the evidence faults
    (`failedClone`, and `silentWitness` with its `silentWitnessHeal`) from
    a fourth (`ownLossEvidenceFaults`,
-   `TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd`). Execution consumes
-   no randomness after generation.
+   `TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd`), and the pod faults
+   (`terminatePod` with its `bootReplacementPod`, and `ghostPod`) from a
+   fifth (`podFaults`, `TestGenerateTrial_PodFaultsOnlyAdd`; see
+   [Pod faults](#pod-faults-389)). Execution consumes no randomness after
+   generation. Four faults cut a site off from the operator: an ordinary
+   partition (`partitionOperatorSite`/`healOperatorSite`), a silent witness,
+   a long master key rotation with `K=1`
+   (`sidecarRotation`/`sidecarRotationHeal`) and a held clear's whole-site
+   cut (`holdClear` with `isolate`). Each is a cause of its own:
+   the link is down while any cause holds, and a heal releases only its
+   own, so overlapping faults never end each other's cut
+   (`TestSidecarRotation_HealReleasesOnlyItsOwnPartition`). The directed
+   site-to-site links work the same way: the ordinary pair and one-way
+   partitions are one cause, the held clear's cut another, and the
+   sidecar's own cut from the operator (a ghost's, a held clear's) is kept
+   per fault too (`TestIsolation_HoldsLinkCausesOfItsOwn`).
 2. The harness builds a production `TopologyManager` via
    `NewTopologyManagerWithClock` with a `FakeClock`, the simulated
    `mysql.Checker`s, DNS updater/reader, tainter, and out-of-band anti-flap
    store. `StatusCallback` snapshots act as the simulated CR status
    subresource and `simFailoverStore` as the annotation store; an
-   operator-restart fault rebuilds the manager and rehydrates from whichever
-   durable copy is newer, exactly the way `runner.go` does.
+   operator-restart fault rebuilds the manager and rehydrates it with the
+   production restore (`RestoreFailoverStateForSim`, `runner.go`'s
+   `restoreFailoverRecordFrom`): the failover record from whichever durable
+   copy is newer, the promotion watermark, and the observed authority
+   (`status.activeSite`). The trials without actors keep their simulated
+   status as the production merge (`MergeTopologySnapshotStatus`) writes it,
+   round-tripped through JSON as the API server stores it, so a restart
+   sees what a real one would: a NO PRIMARY status write blanks
+   `status.activeSite`, for example. (Before, these trials restored only
+   the failover record and never the observed authority.) The actor
+   harness restores from its simulated object the same way.
 3. Every site also runs a **real `sidecar.FencingMonitor`** (`sidecar.go`)
    on the same fake clock — the real `Check` → `evaluate` → `doFence` path,
    the real `TopologyCache` including peer relay, and the operator's
    `/healthz` + `/active-site` and the peers' `/peer/ping` +
    `/peer/active-site` served in-process by an `http.RoundTripper`. It is
    driven synchronously once per poll rather than by `Run`, so ordering
-   stays exact.
+   stays exact. Each sidecar reports its pod's name (`WithPod`,
+   `mysql-<site>-<n>`: a crash and recovery keeps the name, a replaced pod
+   gets the next one, and a new sidecar container with it), so the
+   operator's per-pod fence gate runs on real reports. The site's MySQL
+   reports the same name as `@@hostname` (`session_identity.go`): the
+   pooled checker is a `mysql.IdentityProber`, so the topology poll runs
+   the operator's SQL census and names the writable pod the
+   `/active-site` answers address (`ActivePod`), and a pinned session reads
+   the identity of the incarnation it pinned (the pinned fence read-back,
+   the pinned promotion and the re-assert's pod condition). The peers'
+   `/peer/active-site` relays a view that names an active site or a
+   demotion set, with its age, as `relayView` does. The fence gate runs in
+   every trial, as in production: a trial whose sidecars hold no operator
+   lease (`topologyAware=false`, rule 4 only) stands for sidecars of
+   v1.10.0 and older, so the operator runs it with `LegacyPossible` and
+   promotes past such an old primary only on its labelled legacy path
+   (decision D5 of the #394 work). The trial's first operator process
+   stands for one that ran long before the trial, as its first sidecars
+   do, so its gate's coverage starts an hour before (a warm gate); a
+   restarted process is cold, its coverage starting at the restart, and a
+   manager replacement takes over its predecessor's gate
+   (`InheritFenceGateForSim`), as the runner's `startManager` does.
+   Each sidecar has a mysqld killer (`simKiller`), as `RunDaemon` wires the
+   `/proc` one: when a required fence write does not land the sidecar
+   kills mysqld, the site is down while its pod and sidecar run, and its
+   container starts mysqld again three polls later, `read_only=ON`
+   (`sidecarKillMySQLD`). Without it every failed or ambiguous sidecar
+   fence write ended in a fence failure report, which production sends
+   only when the kill fails too, and which blocks every promotion past the
+   site until a human clears it. A topology-aware sidecar runs the safety
+   net (`WithSafetyNet`), and a restarted container arms it
+   (`ArmSafetyNet`, what `RunDaemon` hands over when its startup check
+   could not settle): its first tick where MySQL answers fences the site
+   unless the operator names this pod of this site active, so its lease
+   grace keeps no unconfirmed pod writable, which the gate's lease
+   reasoning rests on. The safety net's clear is refused
+   (`sidecarSafetyNetClear` events, outcome `notModelled`): every grant of
+   a trial is the operator's, made through its checks.
+   Right after the sidecars' requests the harness serves the
+   operator's fence-gate wake (`ServeFenceWakeForSim`), as `Run`'s select
+   would, so a proof that arrives between polls decides the failover at
+   once (`TrialResult.FenceWakes` counts the wakes that did).
 4. Each poll: apply due fault ops → restart the operator if a mid-`Execute`
    death's down window has expired → advance the data plane one tick (app
    writes land on every writable site; replication fetch/apply moves GTID
@@ -174,16 +253,35 @@ production planned-failover path end to end:
   object. While no manager is registered the operator's `/active-site`
   answers 503. A restart builds a new registry (the slot and the stash are
   dropped).
-- **Ordered updates.** `update_actor.go` is a step model of
-  `ExecuteTargets`' handoff over the real claim API (`BeginOrderedUpdateForSim`,
-  `ClaimOrderedUpdateForSim`, `RecordHandoffForSim`, `FinishOrderedUpdateForSim`):
-  fence the active, wait for the standby, then STOP, RESET and
-  read_only=OFF on one pinned session, recording the handoff in the same
-  step as the callback does. A read_only=OFF that returns an error is
-  recorded too when a pooled probe then finds the standby writable, as
-  `ExecuteTargets` does (N2); without that evidence nothing is recorded.
-  It keeps stepping on a retired manager; when it ends, the successor's
-  predecessor guard is cleared.
+- **Ordered updates.** `update_actor.go` runs the real production
+  `UpdateController.ExecuteTargets` and `FailoverController.ExecuteHandoff`
+  over a lockstep coroutine goroutine and a fake-timer quiescence detector
+  (`quiesceClock`), driving the production `claimOrderedUpdate` and
+  `recordHandoffPromotion` paths. Yields inside `ExecuteHandoff`, slow
+  statements, `ApplyUpdate`, fake timers, and `followerMutationGate` waits
+  hand control back to the main DST goroutine so every actor interleaves
+  deterministically without data races. It keeps stepping on a retired
+  manager; when it ends, the successor's predecessor guard is cleared. An
+  operator restart (and the trial's end) stops it: its context is
+  cancelled and its goroutine released to unwind on its own (the
+  handoff's abort releasing the source's fence, a recovery statement in
+  flight), as a process's cleanup runs on `SIGTERM`, while the harness
+  waits for it. The yield scheduler is suspended meanwhile
+  (`yieldScheduler.suspend`): a yield of that goroutine steps no actor and
+  runs no observer, and a stopping update actor is never stepped again.
+  Before, such a yield ran the scheduler on that goroutine, which could step
+  the update actor being stopped, and its `stepOnce` blocked sending on the
+  channel only that same goroutine receives (the planned seeds 552 and 677
+  of origin/main, below).
+- **Follower-mutation actor and TM-internal yields.** `TopologyManager` and
+  `FailoverController` carry nil-in-production yield hooks inside emergency
+  promotions, primary re-asserts, and admitted follower-mutation sections
+  (`tm.promotionClaimed`, `tm.promotionMid`, `tm.followerMutation`), and
+  `followerMutationActor` holds a section through the production
+  `followerMutationGate` (`BeginFollowerMutationForSim`) so the planned-failover
+  engine's non-blocking `tryAdmit` gate and the updater's blocking `admit`
+  gate are both exercised. Together with mid-mutation manager replacement
+  yields, DST reaches #235 interleavings 1–3 and 9 with the production updater.
 - **Status-write loss.** `pfWriteLost`, `pfWriteAmbiguous`, `pfWriteLate`,
   `pfReadOutage` and `pfStatusDenied` (with restarts inside the outage)
   script the store; the fault stream's status and out-of-band outages apply
@@ -219,15 +317,17 @@ production planned-failover path end to end:
   three deep, never re-entering an actor on the stack, and panics if a
   tracked mutex (`Cluster.mu`, the store's and registry's, and every
   manager's `tm.mu`, `failoverStateWriteMu`, `restoreProtectionMu`,
-  `restoreFenceMu`) is held. The scheduler tracks the running actor, so a
-  claim release is attributed to the actor that made it. The production
-  yield points are aliases of the controller's `Yield*ForSim` constants. A
-  manager polls once per tick: on a scheduler
+  `restoreFenceMu`) is held. The scheduler tracks the running actor and
+  cross-checks it against the caller identity recorded on each
+  `ClaimReleaseNote` (K177), so a claim release is directly attributed to
+  its caller. The production yield points are aliases of the controller's
+  `Yield*ForSim` constants. A manager polls once per tick: on a scheduler
   draw the engine pass runs first and a yield inside it may pull the tick's
   Poll forward, but never adds a second one (that would advance debounce
   with no time passing). Only the planned and update actors' statements can
-  be slow: the topology manager probes from per-site goroutines, so there
-  are no TM-internal yields (F2).
+  be slow; `TopologyManager` yields only on its main poll goroutine
+  (promotions and follower-mutation sections), never from its per-site probe
+  goroutines.
 - **Ops.** `plannedFailover`, `orderedUpdate`, `replaceManager`,
   `managerAbsent` (and its long form), the store faults above,
   `oobLateWrite` (an older record replayed through the production recorder,
@@ -339,9 +439,15 @@ production planned-failover path end to end:
   - `UnconfirmedBlocksEmergency` is judged over a window in which, at every
     poll, no site was writable, the target stayed unreachable, an operator
     with a manager ran, and the source was reachable and complete; the
-    operator owes the source's promotion within the grace of such a window.
-    The window opens when the run ends `PromotedUnconfirmed`, whether or
-    not its target answers at that moment.
+    operator owes the source's promotion within the grace of such a window:
+    the debounce and 10s, plus the fence gate's bound for proving the fence
+    of an old primary it cannot hear, which the unconfirmed target cut off
+    from the operator is (`fenceGateGracePolls`: the request timeout, the
+    lease or a witness's coverage of the target's attestations, the fence
+    budget or the witness's next report, the slack and a poll; the labelled
+    legacy deadline is no longer). The window opens when the run ends
+    `PromotedUnconfirmed`, whether or not its target answers at that
+    moment.
     The source becoming writable, or the manager counting any site as the
     primary, ends the judgment. Everything else only starts the window
     again, at that poll: a target that answers (for one poll or for good),
@@ -625,7 +731,11 @@ clone of the site has superseded, whether the site may be made writable
     a `server_uuid` a site is seen under after a marker is recorded
     again, and the cross-check filters on every recorded `server_uuid`
     (`TestTrial_FailedCloneDoesNotHideAWitnessReport`, which fails with
-    `PromotedWithoutOwnTransactions` on the earlier code);
+    `PromotedWithoutOwnTransactions` on the earlier code; it runs with
+    scheduler seed 6, because with seed 1 the scheduler replaces the
+    manager twice in the middle of beta's promotion, the retired manager's
+    promotion is refused by the promotion's last gate check, and alpha is
+    re-asserted on its return, so beta never issues what the trial needs);
   - a rollback unfenced its source, the record of that end did not
     commit, and the operator restarted while the source did not answer:
     past the rollback deadline the new process ended the run
@@ -806,28 +916,27 @@ the pods, a started admission withdrawn after the grace, a retarget that
 forgets the stall or drops the admission) fail the quick range, each with
 the invariant written for it.
 
-**Inherent: a group left for a human** (`RolloutResult.NeedsHuman`, not a
-violation). A `Recreate` roll replaces the primary's pod, mysqld boots
-`read_only=ON`, and the group's status names no active site until the
-operator that rolled it has made the primary writable again from memory
-(`lastActiveSite`). An operator that restarts in between has only the
-status to go by, and a group that never failed over has no failover
-record: it finds read-only sites and no authority on record and elects
-nobody, as the failover trials' `checkWedge` documents (no history, no
-writable, no priorities). The roll has started and cannot complete, so
-the group holds the slot and the rest of the fleet waits behind it; that
-is excused too. First seen as seed 77 (`DST_ROLLOUT_SKIP=1,2,3`); the
-minimal schedule is two releases one step apart on a `Recreate` group
-(`TestRollout_OperatorRestartDuringRecreateRollNeedsAHuman`, hand-built,
-with its control: one release converges). The model needs the second
-release to restart the primary under the new process, because its pods
-are away for no time at all; in a cluster they are away for a minute and
-any operator restart in that minute does it. About three trials in a
-hundred end this way. Pinned as
-`TestKnownLimitationOperatorRestartDuringRecreateRollLeavesNoPrimary` in
-`test/component/paced_rollout_test.go`, next to
-`TestPacedRollout_BadBuildHaltsTheFleetAcrossAnOperatorRestart`, which is
-the fleet test through the controller package's exported API.
+**Fixed: a group left for a human after a restart mid-roll** (#391). A
+`Recreate` roll replaces the primary's pod, mysqld boots `read_only=ON`,
+and the group's status names no active site until the operator that
+rolled it has made the primary writable again from memory
+(`lastActiveSite`). An operator that restarted in between used to have
+only the status to go by and, in a group that never failed over, no
+failover record: it found read-only sites and no authority on record,
+elected nobody, and the fleet waited behind the group. First seen as seed
+77 (`DST_ROLLOUT_SKIP=1,2,3`). The status now keeps the last unique
+primary (`status.fenceGate.lastPrimary`), which NoPrimary never clears,
+and the new process re-asserts it. The minimal schedule is two releases
+one step apart on a `Recreate` group
+(`TestRollout_OperatorRestartDuringRecreateRollReassertsThePrimary`,
+hand-built, with its control: one release); both complete. The model
+needs the second release to restart the primary under the new process,
+because its pods are away for no time at all; in a cluster they are away
+for a minute and any operator restart in that minute does it. Pinned as
+`TestOperatorRestartDuringRecreateRollReassertsThePrimary` in
+`test/component/paced_rollout_test.go`. `RolloutResult.NeedsHuman` still
+excuses a group whose status never recorded a primary (`rolloutSim.needsHuman`),
+which these trials no longer produce.
 
 **Not modelled.** An update attempt runs to its end inside one step, so
 `status.updatePhase` is never stored mid-update and a restart lands
@@ -881,10 +990,97 @@ reconciler, which is why the quick range is 64 seeds.
 Per poll:
 - **PromoteWhileObservedWritable** — never grant writability while another
   site is observed writable, unless it was fenced in the same cycle.
-- **FenceAfterPromote** — fencing of other sites precedes the writable grant.
-  A fence sent before the grant counts whatever its outcome (the same poll
-  retries a failed one after the grant), and a site an external writer made
-  writable after the grant is not a fence the promotion owed.
+- **FenceAfterPromote** — fencing of other sites precedes the writable
+  grant, for the sites that owed a fence: those possibly writable when the
+  grant landed, judged on model truth the model captured at that instant
+  (`GrantRecord`, `grants.go`), not reconstructed from the poll's events. A
+  site is possibly writable when it was up with `read_only=0`, or an old
+  pod of it still ran writable (`ghostPod`). A site with `read_only=1`
+  takes no application write: application users hold neither `SUPER` nor
+  `CONNECTION_ADMIN` (the gate's documented residual R1: mysqld boots
+  `read_only=ON`, not `super_read_only=ON`), the rule TwoWritersAtGrant
+  judges writers by too. So a site its own sidecar fenced in an earlier
+  poll, and nobody unfenced since, owed nothing, and a later fence of it
+  (old-primary recovery's defensive fence) is in order: that is what
+  `GenerateTrial(619)` reported, a checker artefact; and so does a site
+  that booted `read_only=1` (a replacement pod, a restarted or killed
+  mysqld), whose `super_read_only` recovery adds after the grant (the
+  saturation's seed 34506 of the #394 work, judged out of order until
+  then). A fence sent before
+  the grant counts whatever its outcome (the same poll retries a failed one
+  after the grant), and a site an external writer made writable after the
+  grant is not a fence the promotion owed. A grant the model has no record
+  of owes every fence, as before.
+- **TwoWritersAtGrant** — at every write grant that lands (a promotion, a
+  re-assert, a fence clear: a `read_only=0` or `Promote` on a site that
+  was not writable, by any actor), no other site is writable on model
+  truth, and no old pod of any site (`ghostPod`, the granted site's own
+  included) may still be writable (before its lease, as its relay renewals
+  extended it, and the fence budget ran out). It judges truth, not what
+  the operator observed: a site cut off from the operator that still takes
+  writes counts. **The only exemption is the operator's labelled legacy
+  path** (decision D5 of the #394 work): an emergency promotion past an old
+  primary whose sidecar may predate the operator lease. The label is the
+  operator's own documented WARN line, `emergency failover: promoting past
+  an old primary whose sidecar may predate the operator lease` (with
+  `oldPrimary`, `candidate`, `path`), which the trial's logger keeps
+  (`legacyGrantTap`) and which labels the operator's grant on that
+  candidate in the same poll (`labelLegacyGrants`). It exempts only the old
+  primaries it names (and their old pods): another writer at the same
+  grant is still two writers, and a line with no grant of the candidate in
+  its poll is a violation of its own (**LegacyLabelWithoutGrant**). A
+  process that dies between its grant and that line (`crashOperatorMid`)
+  never logs it: while a legacy sidecar is possible every member the gate
+  proves is proven on the legacy path, so the grant of a process that died
+  in that poll is labelled from its `initiating failover` line, past its
+  `oldPrimaries` (a live process must log the line itself). A writer of a
+  role the operator never promotes (a reader, a disaster-recovery site) is
+  not judged: the operator never grants it writes, so only an external
+  write (`rogueWritable`, a writable boot) makes it writable, and such a
+  site is never a suspect of the gate, by design (plans §4.1, scenario 58);
+  the operator fences it as soon as it reads it writable, which
+  PromoteWhileObservedWritable and DualWritableUnresolved judge. Nor is a
+  site that an external `read_only=0` (`rogueWritable`, a human's `SUPER`
+  write) lifted after the operator published its demotion, with no grant
+  of the operator's on it since (`overriddenDemotion`). Both are read from
+  the grant's own record and ordered by event sequence: the lift must have
+  begun the writer's writable period before the grant, and the last
+  demotion published before the grant must precede the lift, so a write
+  later in the grant's own poll, or one on a site that was writable
+  already, excuses nothing. A human lift of a
+  demoted old primary overrides the operator, its sidecar takes the
+  `SUPER` write for a lift and re-arms its lease (by design), and nothing
+  bounds it; the gate's tolerance for a pod still writable inside its
+  fence budget and slack can meet it (the final saturation's seeds 165876
+  and 294556 of the #394 work). This is the boundary of the gate's residual
+  R1 (application users hold no `SUPER`). An external write before the
+  demotion is still judged: the site is a suspect, and its writable
+  observation reopens its proof. Nor, exactly, is a writer that an
+  external write opened (`rogueWritable`, or a pod that booted writable)
+  and that the granting operator process never heard answer writable
+  before it issued the grant, and never demoted at or after that write's
+  poll (`unseenExternalWriter`): the same residual, met before the grant.
+  It covers a site opened after the operator's last look at it, at a
+  yield inside the grant's own sequence or while it was cut off from the
+  operator and from every peer that could relay it; no check the operator
+  can make before its grant sees such a writer. The model keeps what the
+  operator process heard for this (`Cluster.writableEvidence`): an
+  operator actor's SQL read of a site that answered `read_only=0`, and
+  every sidecar report the operator recorded that names a site, or a
+  peer, writable. The grant record carries what it had heard when the
+  statement was issued (a slow statement yields between its issue and its
+  apply) and what began each writer's writable period
+  (`GrantRecord.Evidence`, `External`); a restart forgets the evidence
+  once the old process's cleanup has run (`ForgetOperatorEvidence`). With
+  evidence after the external write the grant is judged: the operator
+  granted beside a writer it knew of (the wider planned sweep's finding,
+  under Open findings). Old pods (`ghostPod`) are never exempt. The
+  simulated sidecar never clears a fence, so the safety net's clear is not
+  modelled. A violation names the shape it was found in
+  (`(shape legacyPossible)`: a trial run with `LegacyPossible`, whose
+  unlabelled grants are judged like any other; `(shape restartNoHistory)`:
+  a manager started by a restart or a replacement with no history, the
+  fixed #394 item 1), which the sweep's fingerprint keeps apart.
 - **DualWritableUnresolved** — a dual-writable state that is fully
   operator-observable, with a resolution policy available (failover history
   or split-brain priorities), must be fenced within a grace window.
@@ -894,13 +1090,62 @@ Per poll:
   makes a site writable while a site the operator can read holds
   transactions the site issued itself and lost; a stream a clone into the
   site superseded is not judged (see above).
+- **GhostPodPromoted** — while a `ghostPod`'s old pod may still be
+  writable (before its operator lease, renewed last when the ghost started
+  or, in the RelayRenewed variant, by the latest peer view that named its
+  site active without demoting it, plus the sidecar's request timeout and
+  fence budget, have run out), no other site is granted writes. A fence
+  gate that took the replacement pod's fence for the site's would grant at
+  once. Every grant is judged: the exemption of an operator process that
+  restarted with no failover history is gone, because such a process now
+  gates the lost primary too (issue #394 item 1, the suspect set and
+  `status.fenceGate.lastPrimary`).
 
 At end of trial (post-heal, post-settle):
 - **EndSplitBrain / WedgedNoPrimary / NonConvergence** — the cluster
   converges to exactly one writable primary with healthy, caught-up replicas,
   unless the end state is an explicitly reported blocked condition
   (`RecoveryBlocked` divergence, source-convergence `Blocked`) or a
-  documented needs-human state (no history, no writable, no priorities).
+  documented needs-human state. `checkWedge` judges a no-writable end
+  against the re-assert's authority: the last failover target, or with no
+  failover history the last primary the running manager observed or
+  restored (`status.fenceGate.lastPrimary`, `LastPrimaryForSim`), except
+  that a source a planned run named for the re-assert, which answers as
+  another server than the one the run's fence names (its pod was
+  replaced), is the documented manual state: the re-assert never lifts it
+  (F2; `ReassertBindingForSim`). Otherwise a
+  self-fenced lone primary with no history is a wedge now (issue #391,
+  fixed; class `WedgedNoPrimary(noHistory)`). Only a group whose operator
+  knows no primary at all needs a human. The re-assert lifts a pod only
+  when it is the last primary's own pod (`samePod`) or no unheard pod of
+  the site can still hold a lease (`ghostFree`); while a legacy sidecar is
+  possible only `samePod`, so a trial run with `LegacyPossible` whose
+  target's pod was replaced since is the documented legacy-window state
+  (D5), not a wedge. A pod of the target other than its current one keeps
+  the re-assert waiting until it is out of the gate's window (or proves its
+  fence), and a restarted operator until its gate's coverage bounds the
+  unheard pods: a trial that ends within that window plus a lease bound of
+  the last such pod's activity (`podActivity`: a replacement, a ghost's
+  relays, a terminating pod's reports, an accepted answer that named the
+  site without its pod) or of the last restart is not judged
+  (`reassertPodWindowOver`). Such an answer counts only while a promotion
+  the operator recorded names the site and no poll has read its pod, at
+  most `pendingPromotionTTL` after the record; any other is
+  **UnaddressedAnswer** (zero tolerance) and excuses nothing. A candidate
+  the operator holds for an administrator's reclone
+  (`AttemptAwaitsRecloneForSim`) is excused from **NonConvergence** only
+  when the harness's truth agrees (`attemptDivergedInTruth`): a prepared
+  marker names it under its current `server_uuid` with a known
+  watermark, an `OpRegressSite` rolled its data back after that marker
+  was sent, and its executed set does not contain the watermark.
+  **StatusClaimMismatch** and
+  **DNSStale** give a primary granted in the trial's last
+  `claimSettlePolls` (3) polls the next poll's status write and DNS flip.
+  **NonConvergence** gives the peers of a
+  primary granted late `convergeSettlePolls` (45) after the grant: a gate
+  that waits for a restarted witness's attestations can hold a re-assert
+  or a failover well into the settle window, and the old primary's
+  recovery (a reclone, its 30s stabilization window) follows it.
 - **SilentDataLoss** — every application-acked transaction is on the final
   primary, or covered by a reported divergence, or held only by sites that
   never came back (inherent async-DR RPO). Anything else is data loss the
@@ -921,9 +1166,252 @@ At every operator restart:
   the record is the operator dropping it, not the path failing. Only a
   snapshot taken after the record was made counts: a status write already
   in flight when an ordered update records its handoff commits without it.
+  The record is judged at its own precision, whole seconds (RFC 3339 in
+  status and in the annotation): one that names the promotion's second is
+  the promotion's, although the trial clock stood at a fraction of it (a
+  fence release's retry sleeps 200ms on it).
   A planned run's Publishing record that commits after a later promotion
   does not move the harness's target back, as it does not move the
   operator's.
+
+## Pod faults (#389)
+
+Fence protocol 3 binds the evidence the emergency failover's fence gate
+trusts to a pod: each sidecar names its pod, echoes the demotion's token
+with a fence it confirmed after learning it, and reports its pod's
+termination once mysqld is gone. The gate proves the old primary's fence
+only when every pod of the site heard of in the lease window proves its
+own with evidence observed after the demotion (a termination counts only
+when reported, and acknowledged, while the demotion stands). The pod
+faults (`pod_faults.go`) drive that evidence against the real gate:
+
+- **`terminatePod site bootFenced`** deletes the site's pod. Its sidecar,
+  while it reaches the operator, reports mysqld absent, terminating, under
+  its pod's name: every poll until the operator acknowledges it (only once
+  a demotion of the site is published) or the 30-poll linger cap passes if
+  the site was writable, once otherwise. The site is down until
+  **`bootReplacementPod`** boots the replacement under the next pod name.
+  The real sidecar sends these requests from its termination linger, which
+  needs a mysqld process check the model does not have, so the harness
+  sends them in its place. In one trial in five, on the first site three
+  times in four, with the replacement 1–15 polls later.
+- **`ghostPod site n bootFenced`** replaces the site's pod while the old one
+  keeps running, writable, on a node cut off from the operator for `n`
+  polls: the operator hears of it only through the peers' relays (the
+  harness adds a report of the old pod to every other site's
+  `/active-site` request: writable until its lease and fence budget ran
+  out, fenced after, when its own sidecar fenced it), and the
+  replacement's sidecar (also sent by the harness) learns the demotion's
+  token and reports the fence with it. The site's MySQL does not answer
+  the operator meanwhile and boots as the replacement's when the ghost
+  ends. Only on a writable primary, and not in the actor harnesses. In one
+  trial in ten, on the first site, for 5–30 polls. Judged by
+  **GhostPodPromoted** and **TwoWritersAtGrant** (above).
+- **`ghostPod site n bootFenced k`** (`k > 0`, half of the ghosts) is the
+  **RelayRenewed** variant (issue #394 item 6). First an asymmetric phase
+  of `k` polls: the site's sidecar cannot reach the operator while the
+  operator still reads the site's MySQL writable, so the real sidecar
+  keeps its lease through a peer's relayed view naming its site active,
+  addressed to its pod (`ActivePod`). Then the pod is replaced and the old
+  pod runs on as the ghost for `n` polls. The peers' pings of the site now
+  reach the replacement and relay it, never the old pod: the operator
+  heard the old pod only over SQL and through relays before the
+  replacement. The old pod's lease keeps extending to the observation time
+  of every peer view it can fetch that names its site active, addressed to
+  its pod or to no pod, without demoting it (the sidecar's relay renewal,
+  `ghostRelayRenewalLocked`), taken at the most it can extend to: the
+  ghost is assumed not to learn the demotion. A phase that ends with the
+  site no longer writable ends the fault (`sidecarOperatorCut` and
+  `sidecarOperatorHeal` events).
+
+`TestGhostPod_ReplacementFenceDoesNotPromote` fails at once when the gate
+proves the site from the replacement's fence (checked by disabling the pod
+proof), `TestGhostPod_RelayRenewedOldPodWaitsForItsLease` and
+`TestGhostPod_RestartWithoutHistoryWaitsForTheOldPod` pin the variant and
+the restarted process with no history, and
+`TestPodFaults_SweepReachesTheGate` pins that the generated pod faults run
+clean and reach the gate's wake.
+
+## Session and lift faults (#394 fix round 1)
+
+Two faults drive the evidence paths the review of the fence gate found
+broken, against the real operator and the real sidecar:
+
+- **`breakPinnedSession site n`** (`session_faults.go`) breaks the
+  connection of a pinned session to the site: the `n`th statement sent on
+  any pinned session to it, counted from the op, finds its connection broken
+  (`invalid connection`), and that session is dead afterwards. The server
+  is untouched, and a new pin reaches it. In production a read cancelled at
+  its timeout closes the connection, and a sidecar's fence eviction used to
+  kill the operator's sessions (V2). The emergency catch-up must re-pin the
+  fenced old primary and prove it is the same server, still fenced with the
+  fenced set, rather than count it lost after `OldPrimaryLossWindow` and
+  promote without its transactions; every other pinned path (the fence's
+  read-back, the planned failover, the handoff, the re-assert, the release)
+  ends its step on it as on any transport failure (K079). Generated from a
+  stream of its own (`sessionFaults`): in one trial in four, on the first
+  site three times in four, breaking its 1st to 10th pinned statement
+  (`TestGenerateTrial_SessionFaultsOnlyAdd` pins that it only adds ops).
+  `TestSessionBreak_EmergencyCatchUpRepinsTheFencedOldPrimary` is a hand
+  trial (`GenerateTrial(8)`'s schedule, written out) whose break lands on
+  the catch-up's first read: it asserts the re-pin, the catch-up and no
+  `stopped answering during catch-up`.
+- **`staleAnswerAtLift site`** (`lift_recheck.go`, hand trials only) models
+  a sidecar request the operator answers just before it withdraws the
+  site's demotion and lifts its fence, and whose answer the sidecar reads
+  after the lift: at the operator's next promotion-claimed yield for the
+  site (a re-assert or a promotion of it, before the withdrawal) the harness
+  has the operator answer the site's sidecar as of its last request, and
+  hands that answer to its next request. The plain harness installs the
+  manager's yield hook only in trials that schedule it, so no other trial
+  changes. `TestLiftRecheck_OperatorLiftAfterWithdrawalNotRefenced` pins
+  the sidecar's recheck after a lift (V6: the sidecar asks again and does
+  not fence; before the fix it fenced on the stale membership and the
+  re-assert waited its cooldown), and
+  `TestLiftRecheck_HumanLiftWhileDemotedStillFences` the control (a human
+  lift while the operator still demotes the site is fenced at once, after
+  the recheck asked). Both assert the recheck's second request through
+  `TrialResult.ActiveSiteRequests`.
+
+The first saturation campaign with `breakPinnedSession` found one operator
+defect, under two fingerprints (`GenerateTrial` seeds 17561, 47322 and
+61110: `AntiFlapStateLost`; 38152: `WedgedNoPrimary`): the break hit the
+emergency promotion's confirmation read after the candidate had
+acknowledged both clears. The operator logged
+`promotion succeeded but writable confirmation failed; DNS not flipped` and
+recorded nothing, so the candidate served while the failover record still
+named the old primary: a restart rehydrated the old record, and once the
+new primary was lost too the re-assert chose the stale target and refused.
+**Fixed in the operator**: a promotion whose clears the server acknowledged
+is recorded although its confirmation read failed
+(`PromotionUnconfirmedError.ClearsAcknowledged`, `recorded=true` on the
+log line); a read that answers read-only or another pod still records
+nothing and retries. Pinned by
+`TestDSTRegression_UnconfirmedPromotionWhoseClearsLandedIsRecorded` in
+`test/component`. A regression now.
+
+The same campaign, after that fix, found one trial in 379,000
+(`GenerateTrial(355565)`, `TwoWritersAtGrant`) whose minimal repro does
+not need the new fault and fails on the commit before this round too: the
+group sat in `NoPrimary` (a human fenced the primary), its DR site went
+unreachable, and in the poll that decided the failover to alpha a human
+made beta writable. The poll read beta writable once, the debounce kept it
+`ReadOnly`, so it was no old primary, and alpha was granted writes beside
+it. **Fixed in the operator**: an emergency promotion waits while another
+site that was classified read-only has answered writable, until the
+debounce classifies it (`unconfirmedWritableSite`), as at an operator
+start. Making that site an old primary was tried first and rejected: the
+next campaign found `GenerateTrial(82483)` (`TwoWritersAtGrant`, four
+trials), where the failover fenced it, the catch-up refused because the
+candidate lacked its write, and the refusal gave it its writes back next to
+an old primary cut off from the operator and still writable. Pinned by
+`TestDSTRegression_PromotionWaitsForASiteThatAnsweredWritable` in
+`test/component`. A regression now.
+
+The sim's operator endpoint answers through `AnswerActiveSite`: a manager
+that was stopped, retired or replaced answers `503` and records nothing,
+as the runner's handler does (V11), and a lingering pod's termination
+report or a ghost's report sent to it counts for nothing.
+
+## Emergency promotion attempt marker
+
+`emergency_attempt.go` gives every manager the harness builds a
+`simAttemptStore` (`SetAttemptStore` with a holder of
+`sim-operator/<start>`, then `RestoreAttempts`). The store lives on the
+trial runner, so markers survive a restart or a leader change. It keeps
+the annotation and ConfigMap copies apart, so either can be denied alone.
+It fails every call while the operator is dead and writes inline
+(`SynchronousAttemptWrites`). Each pinned session has a connection ID.
+The candidate's boot time follows its incarnation, so the resolution's
+identify, list and kill steps run against the model.
+
+Three faults come from a stream of their own (`attemptFaults`;
+`TestGenerateTrial_AttemptFaultsOnlyAdd` pins that the stream only adds
+ops, and `scheduleGolden` moved with it):
+
+- **`denyAttemptStore K N`** rejects writes to the annotation (K=0), the
+  ConfigMap (1) or both (2) for N polls, never past `HealAt`. Reads still
+  work.
+- **`loseClearAnswer site K N`** arms the next emergency promotion's
+  clears. K=0 applies `super_read_only=0` and loses its answer. K=1
+  applies `read_only=0` and loses its answer. K=2 lets both land and
+  breaks the confirmation read. With K<2 and N>0 the operator process dies
+  right after the lost answer, and a new process starts N-1 polls later.
+- **`holdClear site K N`** holds the clear on the server: the operator
+  gets a broken connection, and the statement applies at the start of
+  poll f+1+N unless the connection was killed or the server restarted
+  first. Until then `ConnectionListed` lists it, and `KillConnection`
+  drops it. An evaluated hold (`evaluated=true`) is a clear the server
+  computed before its deadline: it still installs when released, and only
+  ending its session first (or a restart) stops it. One evaluated hold in
+  three stalls for 30 to 79 polls, past every lease bound, and its site
+  loses something for `isolate` polls from the next one, until heal-all at
+  the latest (`fault.siteIsolated`, `fault.siteIsolationEnded`): in a third
+  of them the site is cut off whole, from the operator and every peer; in
+  a third (`cut=sidecarOperator`) only its sidecar's path to the operator
+  is cut; in a third (`cut=sidecarStopped`) its sidecar container is down
+  while mysqld runs on, answers the operator and its resolution's `KILL`
+  (which an evaluated clear outlives), and a new container starts when the
+  cut ends. In half of each the cut is shorter than the stall, so the
+  candidate or its sidecar is back while the clear is still pending
+  The last two are the shape of a long stall
+  on a candidate the operator reads whose sidecar cannot act. Such a trial
+  runs its settle after the latest release (heal-all plus N), so its end
+  state is judged with the clear released.
+
+Three invariants, checked every poll:
+
+- **`ClearWithoutDurableMarker`** (zero tolerance) fails when an emergency
+  promotion's clear reaches the server while the store holds no prepared
+  marker that names its candidate and connection.
+- **`PromotionUnrecorded`** fails when a promotion clear made a site the
+  only writable one, and for more than 3 polls neither a failover record
+  (in memory, status or out-of-band) names it nor a prepared marker
+  covers it.
+- **`PromotionRecordedTwice`** fails when more than one distinct record
+  event for the same landed grant names the site.
+
+A fourth fault, **`wipeAttemptStore`** (hand trials only), removes every
+marker from both stores. It models a human deleting the annotation and the
+ConfigMap, or a restore from before the attempt.
+
+The prepared marker is a third durable carrier of an emergency
+promotion's cooldown, alongside status and the out-of-band record. The
+next process resolves it as landed and records the promotion as of the
+attempt. `checkRehydratedAntiFlap` therefore does not raise
+`AntiFlapStateLost` while a durable prepared marker covers the current
+target. `TestAttemptMarker_CarriesTheCooldownWhenBothRecordPathsAreDenied`
+pins this behaviour, and `TestAntiFlapLostWhenEveryDurablePathIsDenied`
+now wipes the marker so that it still reaches the inherent residue.
+
+A grant whose clear's answer the operator never read (a lost answer, a
+death after the clear, a held clear's release) is an "unread" grant
+(`answerUnread`). The resolution decides its fate in a later poll, so the
+harness treats it as follows:
+
+- It counts for the anti-flap bookkeeping (`CooldownViolated`,
+  `AntiFlapStateLost`) from the poll it lands in, as of its attempt,
+  because production stamps the cooldown from an unresolved attempt's
+  `attemptAt` (`armUnreadAttempts`). When the resolution logs `notLanded`,
+  `notSent`, `superseded` or `stale` for the attempt (the trial's log tap
+  keeps those lines once a trial has an unread grant), the grant is
+  disarmed: the target it replaced is restored, and its poll leaves the
+  promotions unless a later promotion came while it was unresolved, which
+  is then judged against it. A landed attempt stays counted once.
+- While a legacy sidecar is possible, `labelLegacyGrants` labels it from
+  the poll's `initiating failover` line, as it labels the grant of a
+  process that died (`pathAnswerUnread`).
+- The resolution's legacy line comes in a later poll.
+  `settleLateLegacyNotes` takes it for any candidate an emergency
+  promotion sent clears to earlier. It labels the earlier grant when one
+  of the attempt's clears made one. A candidate that became writable
+  otherwise (it restarted writable: the resolution records it as landed) has
+  no grant to label.
+
+The hand trials in `emergency_attempt_test.go` pin each path: a lost
+answer, a death after the clear, a partial clear (not landed, retried), a
+held clear killed before it applies, both stores denied (the promotion is
+held), and one store denied (the promotion goes ahead).
 
 ## Model fidelity notes
 
@@ -964,18 +1452,15 @@ out as a witness and no reclone is held by a restore), Dragonfly (the engine ski
 Dragonfly rows of the #235 table are controller unit tests), deployment
 leases, and wall-clock `context.WithTimeout` expiry (timeouts are modeled as
 injected call errors instead; the engine's pass bounds are wall time and
-never fire in a trial). Planned failovers, ordered updates, manager
-replacement and status-write loss are modeled in trials with the actors on.
-The update actor is a step model of `ExecuteTargets`' handoff over the real
-claim API: it exercises the claim protocol and predecessor tracking, not
-`ExecuteHandoff`'s internals, which the component tests cover with the
-production updater. There are no yields inside the topology manager, so
-interleavings inside one `Poll` are component-test territory (rows 1–3 and
-9 of the #235 interleaving table). An update actor keeps stepping on a
-manager retired by a `managerAbsent` window, as the runner's retired
-manager's update worker does. The topology manager's planned deferrals are
-observed through their log line (`deferralTap`): a deferral through another
-path without that line would go unseen.
+never fire in a trial). Planned failovers, real ordered updates (`UpdateController.ExecuteTargets`
+and `FailoverController.ExecuteHandoff`), TM-internal promotion and
+follower-mutation yields, manager replacement and status-write loss are
+modeled in trials with the actors on, reaching rows 1–3 and 9 of the #235
+interleaving table. An update actor keeps stepping on a manager retired by
+a `managerAbsent` window, as the runner's retired manager's update worker
+does. The topology manager's cross-site retry decisions (including planned
+deferrals) are observed directly through `SetCrossSiteRetryObserverForSim`,
+and claim releases record their caller identity on `ClaimReleaseNote` (K177).
 
 The simulator only contains failure modes we teach it. When the playground or
 production surfaces a new MySQL behavior, encode it here too — and keep the
@@ -1214,15 +1699,32 @@ firing, under its fingerprint, on the history it was written for.
 
 ### Open findings
 
-None on the tree that introduced this section: the sweeps below produced
-no fingerprint outside the inherent one. When a sweep finds one that needs
-a decision rather than a fix, it goes here, with the seed it was found
-under, its history and the verdict, under a fingerprint of its own, and it
-stays out of `plannedAllowedClasses`.
+None open. When a sweep finds one that needs a decision rather than a
+fix, it goes here, with the seed it was found under, its history and the
+verdict, under a fingerprint of its own, and it stays out of
+`plannedAllowedClasses`. The findings of the #394/#391 work, and those a
+campaign on origin/main reported during it, were opened here and are
+closed now (seeds as of their finding and on the tree they were found on;
+they move with the generators):
 
 | Fingerprint | Found | History | Verdict |
 |---|---|---|---|
-| (none) | | | |
+| `FenceAfterPromote` | `GenerateTrial(619)` (issue #389 work, 2026-12-14; outside the quick sweep) | alpha cut off from the operator at p13, a `silentWitness` on beta with an operator restart at p34, heal at p39: the restarted process promotes gamma and fences alpha in the same poll after the grant. Reproduces on the base commit 5fb36bb7 with the pod faults removed, so it predates them. | **Fixed (checker artefact, issue #394 item 5).** alpha's sidecar had fenced it at p16 and nobody unfenced it, so it was `super_read_only` when gamma was granted and owed no fence before the grant; the fences after it are old-primary recovery's. `FenceAfterPromote` now judges truth at the grant. Pinned by `TestSeed619_SecondFailoverOverSelfFencedSite` (the trial without the restart) and `TestCheckPoll_FenceAfterPromote` here, and by `TestDSTRegression_Seed619SecondFailoverOverSelfFencedRecoveringSite` in `test/component`. A regression now. The 2026-12-15 campaign on origin/main 7092af85 found it again there (main has neither fix; its `GenerateTrial(619)` adds a `ghostPod` of alpha at p21): that trial, op for op, is clean on this branch. |
+| `TwoWritersAtGrant(restartNoHistory)` | the new check (issue #394 item 1, 2026-12-14); `TestDST_Quick` seeds 25 and 211, `TestDST_PlannedQuick` seeds 11, 25, 38 and 117 | A manager started by an operator restart or a manager replacement with no failover history to restore knew no old primary, so it skipped the fence gate and promoted while the old primary, cut off from it, was still writable (seed 211: the old pod of a `ghostPod`, which `GhostPodPromoted` exempted then). | **Fixed in the operator** (the suspect set, `possibleOldPrimaries`, with `status.fenceGate.lastPrimary` restored on start). `TestRestartWithNoHistory_NoGrantBeforeTheOldPrimaryIsFenced` runs unconditionally, `TestGhostPod_RestartWithoutHistoryWaitsForTheOldPod` covers both ghost variants, and the `GhostPodPromoted` restart exemption is gone. Pinned by `TestFenceGate_RestartWithNoHistoryGatesTheLostPrimary` (controller) and `TestFenceGate_OperatorRestartMidGateKeepsTheOldPrimary` (`test/component`). A regression now. |
+| `TwoWritersAtGrant` (no shape) | the new check, 2026-12-14; `TestDST_Quick` seeds 120 and 176, `TestDST_PlannedQuick` seed 255 | A promotable site writable on truth that the operator did not observe writable (cut off from it, seed 120; made writable by an external write while cut off, seed 255; or booted writable in the poll of the grant, seed 176) was not an old primary to the gate, so nothing waited for its fence. | **Fixed in the operator**: every promotable `Unreachable` or `Unknown` site is a suspect, demoted and proven with the others (`TestPossibleOldPrimaries_StaleTargetAndUnrecordedWriter`). A regression now. |
+| `TwoWritersAtGrant(noGate)` | the new check, 2026-12-14; `TestDST_Quick` 9 of 400 (first seed 23), `TestDST_PlannedQuick` 5 of 300 | Trials whose sidecars run lease-only (`topologyAware=false`) configured no `SidecarFence`, so the operator ran without the fence gate, which production never does. | **Closed (model).** Such trials run the gate with `LegacyPossible` (their rule-4 sidecars are the ones without the operator lease, v1.10.0 and older), and the operator's legacy promotion line labels its grants (`labelLegacyGrants`): only the old primaries it names are exempt. Their unlabelled grants are judged as `(shape legacyPossible)`; none has been found. |
+| `TwoWritersAtGrant` (candidate's own site) | the RelayRenewed ghost, 2026-12-14; `GenerateTrial(6648)` | A failover to beta waits for alpha's fence; alpha comes back on a replacement pod, fenced, with every transaction, and the picker prefers it. alpha is no suspect of its own failover, so the operator promoted the replacement at once while the old pod, last heard writable and keeping its lease through a peer's relayed view, could still take writes: two writers in one site. | **Fixed in the operator** (`candidatePodsWait`, before the decision and in the gate before and after the relay-log drain): no other pod of the candidate's site heard in the window may have a latest observation that is writable or an unresolved fence failure, and when the candidate is the last primary's site its pod must have been heard not writable, or `GhostFree` must hold (not applied while a legacy sidecar is possible). Pinned by `TestDSTRegression_CandidateSiteOtherPodWritableBlocksTheGrant` in `test/component` (it promoted at the first tick before the fix). A regression now. |
+| `TwoWritersAtGrant` (a refused failover's release) | the #394 work's saturation, 2026-12-14; `GenerateTrial(70115)`, also 56119 and 88855 | An emergency failover fences two members that were both writable (the primary back from a partition, and a site whose pod booted writable and took a write) and is refused: the candidate never receives that write. The refusal gave every member writable before its writes back: both, the split brain the fences had ended. | **Fixed in the operator** (`refuseEmergencyFailover`, and the refusal of a member that answers writable and cannot be fenced): the writes go back to the first member in the catch-up precedence that was writable before, at most one; the others stay fenced, logged `emergency failover aborted; old primary left fenced: another old primary keeps its writes`. Pinned by `TestDSTRegression_RefusedFailoverRestoresOneWriter` in `test/component` (it restored both before the fix). A regression now. |
+| `GhostPodPromoted` | a `make dst` campaign on origin/main 7092af85, 2026-12-15: `GenerateTrial(5195)` there | The operator restarts at p26 with no failover history; at p27 alpha's pod is replaced while the old pod keeps running writable, cut off from the operator (`ghostPod`, 26 polls), and the restarted manager never hears alpha answer. On main it knew no old primary (`previousPrimary` returned "") and promoted beta at p29 without the fence gate, inside the old pod's lease (to p49). | **Closed (model gap on main).** main's plain trials restarted without the production status restore (`restoreFailoverRecordFrom`), which sets the last active site from `status.activeSite`: alpha here. Replayed on main with that restore, the trial gates alpha (`oldPrimary=alpha`, waiting on pod `mysql-alpha-0`) and re-asserts it, with no violation. This branch's plain restart runs the production restore (`restoreView`), and the restarted manager also knows alpha from `status.fenceGate.lastPrimary` and as a promotable unreachable site: no other site is granted while the old pod may be writable, and alpha's fenced replacement is re-asserted at p51. Pinned by `TestMainCampaign_Seed5195RestartBeforeGhostPodGatesTheOldPod` (main's trial, op for op; it fails on main) and `TestPlainRestart_RestoresTheStatusAuthority` here, and by `TestDSTRegression_RestartBeforeThePrimaryIsLostGatesIt` in `test/component` (the production side: it promotes about 6s after the restart without those inputs). |
+| `TrialStalled` (the harness hung) | the same campaign: `GeneratePlannedTrial(552)` and `(677)` on main, which hung the test binary | An operator restart stops the old process's ordered update; its goroutine unwinds on its own (552: a slow `CHANGE REPLICATION SOURCE` of old-primary recovery; 677: the handoff's abort releasing the source's fence) while the harness goroutine waits for it in `updateActor.shutdown`. A yield of that goroutine ran the yield scheduler on it, which stepped the update actor being stopped (552 from inside a planned-engine step it also ran), and `stepOnce` blocked sending on `resume`, which only that goroutine receives. | **Fixed in the harness** (`yieldScheduler.suspend` while a stopped goroutine is joined; a stopping update actor is never ready). A harness bug, not the operator's: both trials complete clean on main with the fix. Main's 552 still hung on this branch before it; 677's interleaving no longer reaches the stop here. The stall guard turns any future hang into a `TrialStalled` failure (552 without the fix: `TrialStalled @p042` after the 30s bound of its test). Pinned by `TestMainCampaign_PlannedRestartJoinsTheStoppedUpdate` (both trials, op for op, under a 30s bound), `TestYieldScheduler_SuspendedYieldStepsNothing` and `TestUpdateActor_StoppingIsNeverReady`. |
+| `WedgedNoPrimary` with no history | excused until 2026-12-14 (`checkWedge`: "no failover history: all-read-only needs a human") | A lone primary that fenced itself (no peer attested for it during an operator outage) with no failover history was never re-asserted: the restarted operator found no authority on record (issue #391). | **Fixed in the operator** (`status.fenceGate.lastPrimary`, never cleared by NoPrimary, as the re-assert's last authority). `checkWedge` judges it now (`WedgedNoPrimary(noHistory)`); `TestSelfFencedLonePrimary_NoHistoryReasserted` here, `TestPrimaryReassert_LastPrimarySurvivesNoPrimaryStatus` in `test/component`. A regression now. |
+| `TwoWritersAtGrant` (a release or lift beside a site the operator heard writable) | the wider planned sweep (`TestDST_PlannedQuick`, seeds 301–6300, on the tree after the harness hang fix, 2026-12-15): 38 of its 55 `TwoWritersAtGrant` trials (first seed 326). 36 were the ordered update's abort (`by upd`), one the planned rollback's unfence (1262), one the re-assert (5497) | Every writer was opened by an external `read_only=0` (`rogueWritable`), never by the operator. The grant released or lifted a fence the operator had set, beside it: the handoff's abort gave its source its writes back after the candidate turned writable, read writable by the abort itself (it read nothing) or relayed writable by the source's sidecar (326, where the manager that started the handoff had been replaced and the relay reached its successor); the planned rollback unfenced its source after its peer probe, with the peer's writable report heard at the unfence's own yield; the re-assert cleared `read_only` after its peer reads while a predecessor manager, still finishing a poll after a replacement, read the peer writable, an observation that landed on the predecessor's emptied gate. Main has the same release, rollback and lift with no such check and no `TwoWritersAtGrant` to see it, so the shape predates this work. | **Fixed in the operator** (`write_grant_evidence.go`): right before such a grant, no other site's latest observation within the gate's window may be writable (its tracker, its latest probe answer, a pod's report, relay or SQL read; a tie counts as writable), read on the manager that holds the gate now (`fenceHolder`). The handoff's abort also reads the candidate itself; held, the source stays fenced and held (`maintenance handoff: source left fenced: another site answers writable`), the emergency abort likewise (`emergency failover: old primary left fenced: another site answers writable`), the planned rollback ends `SourceLeftFenced` (`planned failover: rollback leaves the source fenced: another site answers writable`), and the re-assert defers, putting `super_read_only` back after a mid-lift deferral (`primary re-assert deferred: another site answers writable`). A replaced manager's SQL reads reach its heir's gate (`observeSQL`). Pinned by `TestDSTRegression_HandoffAbortLeavesSourceFencedBesideAWritableCandidate`, `…OnARelayedWritableCandidate` and `TestDSTRegression_ReassertDeferredWhenAPeerAnswersWritableMidLift` in `test/component`, by `TestObserveSQL_RetiredManagerReachesTheHeir` and `TestPF_RollbackLeavesTheSourceFencedBesideAReportedWriter` in `internal/controller`, and by `TestWideSweepTrials` (326, 5497). A regression now. |
+| `TwoWritersAtGrant` (an external writer the operator never heard) | the same sweep: the other 17 (first seed 339; 8 by the planned run, 8 by the topology manager, one by the update) | A rogue `read_only=0` at a yield inside the grant's own sequence (between a re-assert's two clears, between a planned run's gate probe and its clear), or on a site cut off from the operator and from every peer that could relay it, with nothing the operator heard of the site in between. | **Closed (checker, the residual R1)**: `unseenExternalWriter` exempts exactly a writer an external write opened that the granting process never heard answer writable before it issued the grant and never demoted since (see TwoWritersAtGrant above). `TestCheckGrant_UnseenExternalWriter`, `TestGrantRecord_ExternalStartAndEvidence`, `TestWideSweepTrials` (1182). |
+| `RepointDivergent` | the same sweep: 14 trials (first seed 627) | A handoff resets its candidate's channel; its source then restarts on an older data directory (`regressSite`) or its pod is replaced onto one (`replacePod`), so the re-proof of its fence before the grant fails (9 trials) or the promotion fails, and the abort re-created the candidate's channel toward the source's address, which now lacked transactions the candidate held. Main restores the channel the same way, without the re-proof that makes the abort reachable here. (The violation's text also counted the wrong direction: "lacks 0 of its transactions".) | **Fixed in the operator**: the abort re-creates the channel only toward a source that holds every transaction the candidate holds, read right before (`sourceHoldsCandidate`); otherwise the candidate is left without one, for recovery (the existing WARN `maintenance handoff: failed to restore candidate replication channel after abort`). Pinned by `TestDSTRegression_HandoffAbortDoesNotRepointTheCandidateAtARegressedSource` in `test/component` and `TestWideSweepTrials` (627); the count by `TestRepointDivergent_CountsWhatTheSourceLacks`. A regression now. |
+| `WedgedNoPrimary(noHistory)` (a stale planned naming) | the same sweep: 3 trials (929, 3714, 4394) | A planned run ends `SourceLeftFenced{ForeignWritable}` after an external write opened a third site, which the topology manager took as the group's primary and repointed the source to. The run named its source for the re-assert all the same, at its end and at every manager start from its terminal record, and took the re-assert's authority back from the observed primary: once that primary was lost and came back fenced, the re-assert targeted the source, which lacked its writes (refused, "peer has transactions the target lacks"), or, with a legacy sidecar, whose pod was not the last primary's. Main names the source the same way; its `checkWedge` excused every no-history wedge. | **Fixed in the operator** (`plannedNamingSupersededLocked`): a run does not name its source over a primary the operator observed after the run started that is neither the run's source nor its target (`lastPrimaryAt`, restored from `status.fenceGate.lastPrimary.observedAt`; INFO `planned failover: fenced source not named for re-assert: the operator observed another primary since the run started`). Pinned by `TestPF_SourceLeftFencedNotNamedOverALaterObservedPrimary` and `TestPF_NameFencedSourceRefusedOverALaterObservedPrimary` in `internal/controller`, and `TestWideSweepTrials` (3714). A regression now. |
+| `WedgedNoPrimary(noHistory)` (a replaced named source) | the same sweep: seed 5828 | A planned run leaves its source fenced through a long manager absence, during which the source's pod is replaced (a new `server_uuid`). The re-assert refuses a named source that answers as another server (F2, plans §4.5.3), and the group ends with no writable site. | **Closed (checker)**: the documented manual state ("A named source that came back as another server (a replaced pod) behind a fence", the planned-failover docs; doctor playbook 37); `checkWedge` excuses exactly it (`ReassertBindingForSim`). `TestCheckWedge_PlannedBindingToAReplacedServer`, `TestWideSweepTrials` (5828). |
+| `UnconfirmedBlocksEmergency` | the same sweep: 3 trials (1533, 2200, 6262) | The unconfirmed target, cut off from the operator, cannot report its fence itself, so the gate proves it by its lease or a witness's coverage (a 30s lease in 6262; the labelled legacy deadline after a 30s lease in 2200; in 1533 the source, the only witness, was cut off from the operator two polls before the window, which moves the witness's bound). The invariant's fixed 15-poll grace predates that gate. | **Closed (checker)**: the grace adds the gate's bound for an old primary it cannot hear (`fenceGateGracePolls`). `TestPlannedInvariant_UnconfirmedBlocksEmergency_GateBound`. |
+| `AntiFlapStateLost` | the same sweep: seed 482 | The restart rehydrated a record at 00:00:36 for a promotion the harness stamped at 00:00:36.4: the record keeps whole seconds, and the trial clock stood at a fraction (a fence release's 200ms retry sleeps on it, new in this work). | **Closed (checker)**: the record is judged at its own precision. `TestAntiFlapStateLost_RecordPrecision`. |
 
 ### Sweeps
 
@@ -1284,6 +1786,16 @@ saturates within its cap: the planned trials still find about 360 new
 behavior signatures per batch of 1,000 after 300,000 trials, the plain ones
 about 35, against the dry threshold of 10.
 
+Measured on 2026-12-15 for the #394/#391 work's wider planned sweep (the
+findings under Open findings), one range in eight parallel processes:
+
+| Sweep | Seeds | Trials | Failing | By fingerprint |
+|---|---|---|---|---|
+| `TestDST_PlannedQuick`, before the fixes | 301–6,300 | 6,000 | 77 | `TwoWritersAtGrant` 29, `TwoWritersAtGrant(restartNoHistory)` 16, `TwoWritersAtGrant(legacyPossible)` 10, `RepointDivergent` 14, `WedgedNoPrimary(noHistory)` 4, `UnconfirmedBlocksEmergency` 3, `AntiFlapStateLost` 1 |
+| `TestDST_PlannedQuick`, after them | 301–6,300 | 6,000 | 0 | |
+| `make dst`, after them | 1–311,000 | 311,000 | 0 | About 30 minutes, ended at the campaign's wall-clock cap (stopped from outside before it wrote its report), not saturated: 12,835 behavior signatures, still about 25 new per batch |
+| `TestDST_PlannedQuick` on origin/main 7092af85 | 1,801–4,800 | 3,000 | 0 | (main has neither `TwoWritersAtGrant` nor `WedgedNoPrimary(noHistory)`, and its generators make other trials of these seeds; its other ranges hang the harness, which main has no stall guard for: the planned seeds 552 and 677 above) |
+
 What the planned path leaves to others, by design:
 
 | State | Who owns it |
@@ -1331,3 +1843,39 @@ What the planned path leaves to others, by design:
   site with `UnsealReason=Rotation`" is pinned by component tests in
   `test/component/keyring_promotion_gate_test.go`. `PromotionBlocked`
   defaults false, so existing DST seeds are unaffected.
+- **The fence gate's timing ceiling and its lowering are not modelled.**
+  A trial's `LegacyPossible` is fixed for the whole trial: lease-only
+  sidecars never upgrade, and sidecars with the operator lease are taken
+  to have reported protocol 3 long before it (the reconciler's
+  `status.fenceGate.sidecarTiming`, its raise before a template write and
+  its lowering are envtest- and controller-tested). So a legacy trial's
+  re-assert of a replaced pod never comes (it waits for the legacy window
+  to end, which a trial never reaches; `checkWedge` excuses it), and the
+  legacy path's pinned SQL read-back exit is reached only when the old
+  primary answers the operator.
+- **The paced-rollout fleet runs without the fence gate** (its groups have
+  no sidecars and no `SidecarFence`): its invariants are the pacing's, and
+  its promotions are the ordered update's handoffs, not emergency
+  failovers. The fence gate is judged by the failover trials.
+- **A stopped process's cleanup always runs, before its replacement
+  starts.** An operator restart stops the old process's ordered update by
+  cancelling its context, and its goroutine unwinds against the model
+  before the new manager is built: the handoff's abort releases the
+  source's fence (`releaseFence`, under `context.WithoutCancel`), as
+  production's cleanup does on `SIGTERM` when it finishes before the
+  process exits. A cleanup cut short by the exit is not modelled. Nor is
+  the crash case exactly: a process that died mid-execute is revived before
+  its update goroutine is joined, so that goroutine's cleanup could land
+  although the process is gone; a census of planned seeds 1–3,000
+  (2026-12-15) found cleanup statements landing only after instant
+  restarts (24 trials, the fence releases above), never after a death.
+- **A sidecar-only cut between peers is not modelled.** A `ghostPod`'s
+  old pod is relayed by its peers (relayed variant) or not at all
+  (RelayRenewed, after the replacement); during the RelayRenewed
+  asymmetric phase the peers still ping the old pod, which is the only
+  pod, so the operator always hears it by relay or SQL before the
+  replacement. A peer that cannot ping a pod that still fetches its view
+  would need a sidecar-only directed cut; the gate's census then rests on
+  the SQL read and on `ActivePod` (an answer naming the site without a pod
+  moves `GhostFree`'s base), which component tests cover
+  (`TestFenceGatePods_GhostSeenOnlyOverSQLMustProve`).

@@ -148,7 +148,15 @@ func (r *MysqlFailoverGroupReconciler) reconcileDragonflySnapshotUpgrade(ctx con
 			return dragonflyUpgradeStep{}, nil
 		}
 	}
-	why, mysqlActive := r.dragonflyUpgradeSupersededByMySQL(fg, cur)
+	why, mysqlActive, ambiguous := r.dragonflyUpgradeSupersededByMySQL(fg, cur)
+	if ambiguous != "" {
+		// Nothing is changed in Dragonfly, the run's own failure paths
+		// included (they move the traffic label), until the topology
+		// manager settles which failover is the group's latest.
+		r.noteDragonflyUpgradeAmbiguity(ctx, fg, ambiguous)
+		return dragonflyUpgradeStep{wait: dragonflyUpgradePollInterval}, nil
+	}
+	r.clearDragonflyUpgradeAmbiguity(nn)
 	if why == "" {
 		why = dragonflyUpgradeSuperseded(fg, cur)
 	}
@@ -719,6 +727,16 @@ func copyDragonflyUpgradeStatus(in *v1beta1.DragonflyUpgradeStatus) *v1beta1.Dra
 		t := *in.CompletionTime
 		out.CompletionTime = &t
 	}
+	if in.PromotionBaseline != nil {
+		out.PromotionBaseline = in.PromotionBaseline.DeepCopy()
+	}
+	if in.FailoverBaseline != nil {
+		out.FailoverBaseline = in.FailoverBaseline.DeepCopy()
+	}
+	if in.FailoverSequence != nil {
+		seq := *in.FailoverSequence
+		out.FailoverSequence = &seq
+	}
 	return &out
 }
 
@@ -731,15 +749,29 @@ func copyDragonflyUpgradeStatus(in *v1beta1.DragonflyUpgradeStatus) *v1beta1.Dra
 // target.
 func (r *MysqlFailoverGroupReconciler) startDragonflySnapshotUpgrade(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, d dragonflyUpgradeDecision) (dragonflyUpgradeStep, error) {
 	now := metav1.Now()
+	// Every promotion recorded after this read numbers above it, whatever
+	// the clock of the process that records it.
+	seq := FailoverSequenceFloor(fg)
+	// The record itself, beside its number: a record another operator
+	// process numbered the same without having seen this one is told apart
+	// by its time and target (dragonflyUpgradeSupersededByMySQL).
+	rec, _, _ := EffectiveFailoverRecord(fg, now.Time)
+	failoverBaseline := FailoverRecordRef{LastFailover: rec.LastFailover, LastFailoverTarget: rec.LastFailoverTarget, Sequence: rec.Sequence}.toAPI()
+	// Likewise every Dragonfly promotion recorded after this read differs
+	// from the record it saw.
+	promotion := dragonflyPromotionRef(fg.Status.Dragonfly)
 	st := &v1beta1.DragonflyUpgradeStatus{
-		Phase:       v1beta1.DragonflyUpgradePhasePending,
-		SourceImage: d.source,
-		TargetImage: d.target,
-		SpecDigest:  d.digest,
-		ActiveSite:  fg.Status.ActiveSite,
-		SnapshotDir: fg.Spec.Dragonfly.Snapshot.Dir,
-		StartTime:   &now,
-		Message:     fmt.Sprintf("started snapshot-restore upgrade to %q", d.target),
+		Phase:             v1beta1.DragonflyUpgradePhasePending,
+		SourceImage:       d.source,
+		TargetImage:       d.target,
+		SpecDigest:        d.digest,
+		ActiveSite:        fg.Status.ActiveSite,
+		SnapshotDir:       fg.Spec.Dragonfly.Snapshot.Dir,
+		StartTime:         &now,
+		FailoverSequence:  &seq,
+		FailoverBaseline:  failoverBaseline,
+		PromotionBaseline: &promotion,
+		Message:           fmt.Sprintf("started snapshot-restore upgrade to %q", d.target),
 	}
 	if d.activeMoved {
 		st.Phase = v1beta1.DragonflyUpgradePhaseWaitingForActiveRestore
@@ -885,16 +917,23 @@ func (r *MysqlFailoverGroupReconciler) dragonflyUpgradeReattachReplicas(ctx cont
 // dragonflyUpgradeSuperseded returns why an in-flight upgrade no longer
 // matches the group's Dragonfly authority, or "". The upgrade restarts and
 // restores its retained active site and re-attaches every other site to
-// it; once a promotion stamped at or after the upgrade started has moved
-// the Dragonfly master elsewhere (an emergency promotion that was already
+// it; once a promotion recorded after the upgrade started has moved the
+// Dragonfly master elsewhere (an emergency promotion that was already
 // running when the upgrade started), continuing would demote the new
-// master.
+// master. "After the upgrade started" is: the promotion record is not the
+// one the run saw at its start (promotionBaseline), which needs no clock;
+// a run an older operator started compares lastPromotionTime with
+// startTime instead.
 func dragonflyUpgradeSuperseded(fg *v1beta1.MysqlFailoverGroup, cur *v1beta1.DragonflyUpgradeStatus) string {
 	df := fg.Status.Dragonfly
 	if df == nil || df.ActiveSite == "" || df.ActiveSite == cur.ActiveSite || df.LastPromotionTime == nil {
 		return ""
 	}
-	if cur.StartTime != nil && df.LastPromotionTime.Time.Before(cur.StartTime.Time) {
+	var started time.Time
+	if cur.StartTime != nil {
+		started = cur.StartTime.Time
+	}
+	if !dragonflyPromotedSince(df, cur.PromotionBaseline, started) {
 		// Dragonfly already disagreed with MySQL when the upgrade started;
 		// no promotion has moved it since.
 		return ""
@@ -908,9 +947,25 @@ func dragonflyUpgradeSuperseded(fg *v1beta1.MysqlFailoverGroup, cur *v1beta1.Dra
 // reflects a promotion at once; with no manager registered it is the newer
 // of the status and out-of-band failover records. The upgrade is superseded
 // when that site is set and differs from the upgrade's retained active
-// site, and either the manager names it or the record's lastFailover is not
-// before the upgrade's start. It returns why, and the MySQL active site.
-func (r *MysqlFailoverGroupReconciler) dragonflyUpgradeSupersededByMySQL(fg *v1beta1.MysqlFailoverGroup, cur *v1beta1.DragonflyUpgradeStatus) (why, active string) {
+// site, and either the manager names it or the record was recorded after
+// the upgrade started: its sequence is above the one the run recorded at
+// its start, or, when the run or the record has no sequence (an older
+// operator's), its lastFailover is not before the upgrade's start. It
+// returns why, and the MySQL active site.
+//
+// A record with exactly the run's sequence is the record the run started
+// with only when it is that record (failoverBaseline: the same time and
+// target). Any other record with that number was numbered by an operator
+// process that had not seen the run's baseline, so the numbers do not say
+// which came first, and the stamps are two clocks'. That is returned as
+// ambiguous, with no verdict: the caller changes nothing in Dragonfly
+// until live authority settles it, which is the registered manager naming
+// its active site (the first check here), or the leader's manager
+// numbering its own record above the other (checkForeignFailover), after
+// which the durable record is above or below the run's number again. A run
+// without failoverBaseline (started before the field) judges such a record
+// by its time against startTime, as it judges an unnumbered one.
+func (r *MysqlFailoverGroupReconciler) dragonflyUpgradeSupersededByMySQL(fg *v1beta1.MysqlFailoverGroup, cur *v1beta1.DragonflyUpgradeStatus) (why, active, ambiguous string) {
 	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
 	if r.Runner != nil {
 		// A registered manager that names a site decides. One that names
@@ -919,19 +974,66 @@ func (r *MysqlFailoverGroupReconciler) dragonflyUpgradeSupersededByMySQL(fg *v1b
 		// before the restart (§8.3).
 		if site, ok := r.Runner.ActiveSite(nn); ok && site != "" {
 			if site != cur.ActiveSite {
-				return fmt.Sprintf("MySQL failed over to %q during the upgrade", site), site
+				return fmt.Sprintf("MySQL failed over to %q during the upgrade", site), site, ""
 			}
-			return "", ""
+			return "", "", ""
 		}
 	}
 	rec, _, _ := EffectiveFailoverRecord(fg, time.Now())
 	if rec.LastFailoverTarget == "" || rec.LastFailoverTarget == cur.ActiveSite || rec.LastFailover.IsZero() {
-		return "", ""
+		return "", "", ""
 	}
-	if cur.StartTime != nil && rec.LastFailover.Before(cur.StartTime.Time.UTC().Truncate(time.Second)) {
-		return "", ""
+	beforeStart := cur.StartTime != nil && rec.LastFailover.Before(cur.StartTime.Time.UTC().Truncate(time.Second))
+	switch {
+	case cur.FailoverSequence != nil && rec.Sequence > 0 && rec.Sequence < *cur.FailoverSequence:
+		return "", "", ""
+	case cur.FailoverSequence != nil && rec.Sequence > 0 && rec.Sequence == *cur.FailoverSequence:
+		switch base := cur.FailoverBaseline; {
+		case base == nil:
+			if beforeStart {
+				return "", "", ""
+			}
+		case sameFailoverRecord(newFailoverRecordRef(rec.LastFailover, rec.LastFailoverTarget), failoverRecordRefFromAPI(base)):
+			return "", "", ""
+		default:
+			return "", "", fmt.Sprintf("the failover record (to %q at %s) has the sequence %d the upgrade started with, but is not the record it started with: "+
+				"two operator processes numbered different failovers alike, and the number does not say which is the later",
+				rec.LastFailoverTarget, rec.LastFailover.UTC().Format(time.RFC3339), rec.Sequence)
+		}
+	case cur.FailoverSequence != nil && rec.Sequence > 0:
+		// Numbered above the run's start.
+	case beforeStart:
+		return "", "", ""
 	}
-	return fmt.Sprintf("MySQL failed over to %q during the upgrade", rec.LastFailoverTarget), rec.LastFailoverTarget
+	return fmt.Sprintf("MySQL failed over to %q during the upgrade", rec.LastFailoverTarget), rec.LastFailoverTarget, ""
+}
+
+// noteDragonflyUpgradeAmbiguity logs, and announces with a Warning, that
+// an in-flight upgrade is waiting for the topology manager to settle which
+// failover is the group's latest (dragonflyUpgradeSupersededByMySQL); once
+// per reason, not once per reconcile.
+func (r *MysqlFailoverGroupReconciler) noteDragonflyUpgradeAmbiguity(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, why string) {
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	note := string(fg.UID) + "\x00" + why
+	r.dragonflyUpgradeDeferMu.Lock()
+	prev, seen := r.dragonflyUpgradeAmbiguityNote[nn]
+	if r.dragonflyUpgradeAmbiguityNote == nil {
+		r.dragonflyUpgradeAmbiguityNote = make(map[types.NamespacedName]string)
+	}
+	r.dragonflyUpgradeAmbiguityNote[nn] = note
+	r.dragonflyUpgradeDeferMu.Unlock()
+	if seen && prev == note {
+		return
+	}
+	log.FromContext(ctx).Info("dragonfly snapshot-upgrade held: the failover record is ambiguous", "fg", nn.String(), "reason", why)
+	r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventDragonflyUpgradeHeld,
+		"dragonfly snapshot-restore upgrade held, nothing is changed in Dragonfly: %s", why)
+}
+
+func (r *MysqlFailoverGroupReconciler) clearDragonflyUpgradeAmbiguity(nn types.NamespacedName) {
+	r.dragonflyUpgradeDeferMu.Lock()
+	delete(r.dragonflyUpgradeAmbiguityNote, nn)
+	r.dragonflyUpgradeDeferMu.Unlock()
 }
 
 // abandonDragonflyUpgrade fails a superseded upgrade without touching the

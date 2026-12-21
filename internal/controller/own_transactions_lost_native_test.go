@@ -277,14 +277,16 @@ func newLagNativeEnv(t *testing.T, docker, image string) *lagNativeEnv {
 // start runs a server with the replication settings of a site (GTIDs, a
 // binary log named like the operator's, replica updates logged, no
 // replication started at boot) and its port published on the loopback
-// interface, where the test's checker connects.
-func (env *lagNativeEnv) start(alias string, serverID int) *lagNativeServer {
+// interface, where the test's checker connects. mysqldArgs are appended to
+// the server's command line.
+func (env *lagNativeEnv) start(alias string, serverID int, mysqldArgs ...string) *lagNativeServer {
 	env.t.Helper()
 	s := &lagNativeServer{env: env, name: env.network + "-" + alias, alias: "ownloss-" + alias, serverID: serverID}
-	out, err := exec.Command(env.docker, "run", "-d", "--name", s.name, "--network", env.network, "--network-alias", s.alias,
-		"-p", "127.0.0.1::3306", "-e", "MYSQL_ROOT_PASSWORD="+lagNativePassword, "-e", "MYSQL_ROOT_HOST=%", env.image,
+	args := []string{"run", "-d", "--name", s.name, "--network", env.network, "--network-alias", s.alias,
+		"-p", "127.0.0.1::3306", "-e", "MYSQL_ROOT_PASSWORD=" + lagNativePassword, "-e", "MYSQL_ROOT_HOST=%", env.image,
 		fmt.Sprintf("--server-id=%d", serverID), "--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--log-bin=mysql-bin",
-		"--log-replica-updates=ON", "--skip-replica-start=ON").CombinedOutput()
+		"--log-replica-updates=ON", "--skip-replica-start=ON"}
+	out, err := exec.Command(env.docker, append(args, mysqldArgs...)...).CombinedOutput()
 	if err != nil {
 		env.t.Fatalf("docker run %s: %v\n%s", s.name, err, out)
 	}

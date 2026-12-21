@@ -7,6 +7,8 @@ bin/
 
 k3d-default.yaml
 playground/chaos-results/
+# make bench-tenant-sweep output (test/TENANT_SWEEP_BENCH.md).
+bench-results/
 
 .claude/
 .gocache/
@@ -25,3 +27,6 @@ site/.data/
 # (internal/playground/scenarios) and the course project test harnesses.
 __pycache__/
 *.py[cod]
+
+# A `go build ./cmd/bloodraven` in the repository root writes this binary.
+/bloodraven

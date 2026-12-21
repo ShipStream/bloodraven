@@ -25,6 +25,18 @@
 //     only after every object of its kind was rewritten. From the moment
 //     the CRDs were applied the API server writes that version only, so an
 //     object created or changed while this command runs needs no rewrite.
+//  6. Owner references. Objects the operator created before the upgrade
+//     (Deployments, PVCs, Jobs, Secrets, MysqlBackups of a group, ...) name
+//     their owner through the old version. Their apiVersion is rewritten
+//     to the storage version (internal/ownerrefs), because the garbage
+//     collector cannot resolve an owner through a version the CRDs no
+//     longer serve. The operator does the same for each owner it
+//     reconciles; this step covers every namespace at once. It runs even
+//     when every object is already stored at the storage version, and it
+//     has its own permissions (OwnerReferencePermissions, a separate
+//     example ClusterRole): an account without them gets steps 1 to 5 and
+//     a report that step 6 was skipped. Its failures never hold back steps
+//     4 and 5, which do not depend on it.
 //
 // The command can be run again at any time: a kind that is already
 // migrated is skipped.
@@ -43,13 +55,16 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/metadata"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/shipstream/bloodraven/internal/crdcompat"
+	"github.com/shipstream/bloodraven/internal/ownerrefs"
 )
 
 // DocsURL is where a refusal sends the reader.
@@ -64,6 +79,9 @@ type Options struct {
 	// Dynamic reads and rewrites the objects. The typed client is not
 	// used: it cannot decode an object that does not fit the schema.
 	Dynamic dynamic.Interface
+	// Metadata reads and rewrites the owner references of the objects the
+	// operator owns (step 6). Only their metadata is read.
+	Metadata metadata.Interface
 	// DryRun makes every check and reports what would be done, and writes
 	// nothing.
 	DryRun bool
@@ -88,7 +106,11 @@ func (p Permission) String() string {
 	if p.Subresource != "" {
 		resource += "/" + p.Subresource
 	}
-	out := fmt.Sprintf("%s %s in %s", p.Verb, resource, p.Group)
+	group := p.Group
+	if group == "" {
+		group = "the core group"
+	}
+	out := fmt.Sprintf("%s %s in %s", p.Verb, resource, group)
 	if p.Name != "" {
 		out += " (" + p.Name + ")"
 	}
@@ -114,6 +136,30 @@ func RequiredPermissions() []Permission {
 	return out
 }
 
+// OwnerReferencePermissions lists what step 6 needs besides
+// RequiredPermissions: list and patch on the kinds the operator owns,
+// except the Bloodraven kinds that RequiredPermissions covers. The example
+// ClusterRole bloodraven-owner-reference-migrator
+// (examples/owner-reference-migrator-clusterrole.yaml) grants exactly this.
+// served, when not nil, drops the optional kinds the cluster does not
+// serve.
+func OwnerReferencePermissions(served func(ownerrefs.Resource) bool) []Permission {
+	var out []Permission
+	for _, r := range ownerrefs.Dependents {
+		if r.Group == crdcompat.Group || (served != nil && !served(r)) {
+			continue
+		}
+		out = append(out,
+			Permission{Group: r.Group, Resource: r.Resource, Verb: "list"},
+			Permission{Group: r.Group, Resource: r.Resource, Verb: "patch", Write: true},
+		)
+	}
+	return out
+}
+
+// OwnerReferenceDocsURL is where the report of step 6 sends the reader.
+const OwnerReferenceDocsURL = "https://bloodraven.dev/docs/configuration/crd-versioning#owner-references"
+
 // Refusal is an error that says the migration was not started, or not
 // finished, for a reason the report already spelled out.
 type Refusal struct{ Reason string }
@@ -137,7 +183,7 @@ func Run(ctx context.Context, o Options) error {
 	say := func(format string, args ...any) { fmt.Fprintf(o.Out, format+"\n", args...) }
 
 	// 1. Permissions.
-	missing, err := missingPermissions(ctx, o.Client, o.DryRun)
+	missing, err := missingPermissions(ctx, o.Client, RequiredPermissions(), o.DryRun)
 	if err != nil {
 		return err
 	}
@@ -193,8 +239,9 @@ func Run(ctx context.Context, o Options) error {
 		return refuse("%d CustomResourceDefinition(s) are not ready for the migration", len(crdProblems))
 	}
 	if len(pending) == 0 {
-		say("Every Bloodraven object is already stored as %s/%s. Nothing to do.", crdcompat.Group, target)
-		return nil
+		say("Every Bloodraven object is already stored as %s/%s.", crdcompat.Group, target)
+		say("")
+		return ownerReferences(ctx, o, true, false)
 	}
 
 	// 3. Objects, before any write.
@@ -220,8 +267,9 @@ func Run(ctx context.Context, o Options) error {
 	say("")
 
 	if o.DryRun {
-		say("Dry run: would rewrite the objects of %s and set their storedVersions to %s. Nothing was changed.", strings.Join(sortedKeys(pending), ", "), target)
-		return nil
+		say("Dry run: would rewrite the objects of %s and set their storedVersions to %s.", strings.Join(sortedKeys(pending), ", "), target)
+		say("")
+		return ownerReferences(ctx, o, false, false)
 	}
 
 	// 4. Rewrite.
@@ -265,17 +313,232 @@ func Run(ctx context.Context, o Options) error {
 	}
 	_ = tw.Flush()
 	say("")
+	// The storage outcome is reported before step 6 starts, so an
+	// interrupt or a failure of step 6 cannot hide it.
 	if len(failures) > 0 {
-		say("Not finished:")
+		say("Storage migration not finished:")
 		for _, f := range failures {
 			say("  %s", f)
 		}
 		say("")
 		say("The objects that were rewritten stay rewritten, and status.storedVersions was left alone for every kind with a failure. Run the command again.")
+		say("")
+	}
+	ownerErr := ownerReferences(ctx, o, false, len(failures) > 0)
+	if len(failures) > 0 {
 		return refuse("%d object(s) or CustomResourceDefinition(s) were not migrated", len(failures))
 	}
-	say("Done. Every Bloodraven object is stored as %s/%s.", crdcompat.Group, target)
+	return ownerErr
+}
+
+// ownerReferences is step 6: it rewrites the owner references that name a
+// Bloodraven object through the deprecated version, and ends the report.
+// migrated says that every object was already stored at the storage
+// version, so this run changed nothing else; storageFailed that steps 4 or
+// 5 did not finish, which Run reported and refuses for. It returns a Refusal when a
+// kind could not be checked or a reference could not be rewritten, also in
+// a dry run, whose checks were then incomplete.
+func ownerReferences(ctx context.Context, o Options, migrated, storageFailed bool) error {
+	target := crdcompat.StorageVersion
+	say := func(format string, args ...any) { fmt.Fprintf(o.Out, format+"\n", args...) }
+	// storageDone ends the report of a run whose storage migration
+	// finished in this run.
+	storageDone := func() {
+		if !migrated && !storageFailed && !o.DryRun {
+			say("Done. Every Bloodraven object is stored as %s/%s.", crdcompat.Group, target)
+		}
+	}
+
+	served := func(r ownerrefs.Resource) bool { return !r.Optional || o.serves(r) }
+	missing, err := missingPermissions(ctx, o.Client, OwnerReferencePermissions(served), o.DryRun)
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		say("Owner references to Bloodraven objects: not checked. The account lacks:")
+		for _, p := range missing {
+			say("  %s", p)
+		}
+		say("")
+		say("The operator rewrites them for each owner it reconciles. To check and rewrite them here, also bind the bloodraven-owner-reference-migrator ClusterRole to the account: %s", OwnerReferenceDocsURL)
+		say("")
+		storageDone()
+		switch {
+		case o.DryRun:
+			say("Dry run: nothing was changed.")
+		case migrated:
+			say("Nothing to do for the storage migration.")
+		}
+		return nil
+	}
+
+	scan, err := ownerrefs.Find(ctx, o.Metadata, "")
+	if err != nil {
+		return err
+	}
+	say("Owner references to Bloodraven objects:")
+	tw := tabwriter.NewWriter(o.Out, 0, 4, 2, ' ', 0)
+	stale := map[string][]ownerrefs.Dependent{}
+	for _, d := range scan.Stale {
+		stale[d.Resource.Kind] = append(stale[d.Resource.Kind], d)
+	}
+	notServed := map[string]bool{}
+	for _, k := range scan.NotServed {
+		notServed[k] = true
+	}
+	var failures []string
+	rewrittenAny := false
+	for _, r := range ownerrefs.Dependents {
+		deps := stale[r.Kind]
+		switch err, unchecked := scan.Unchecked[r.Kind]; {
+		case unchecked:
+			failures = append(failures, fmt.Sprintf("%s: could not be listed: %v", r.Kind, err))
+			fmt.Fprintf(tw, "  %s\tnot checked\t%d found before the failure\n", r.Kind, len(deps))
+			if o.DryRun || len(deps) == 0 {
+				continue
+			}
+		case notServed[r.Kind]:
+			fmt.Fprintf(tw, "  %s\tnot served by this cluster\t\n", r.Kind)
+			continue
+		case len(deps) == 0:
+			fmt.Fprintf(tw, "  %s\t%d checked\tall name %s\n", r.Kind, scan.Checked[r.Kind], ownerrefs.Target)
+			continue
+		case o.DryRun:
+			fmt.Fprintf(tw, "  %s\t%d checked\t%d would be rewritten\n", r.Kind, scan.Checked[r.Kind], len(deps))
+			continue
+		}
+		rewritten := 0
+		for _, d := range deps {
+			if err := rewriteOwnerReferences(ctx, o, d); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					_ = tw.Flush()
+					return err
+				}
+				msg := fmt.Sprintf("%s: %v", d, err)
+				if apierrors.IsForbidden(err) {
+					msg += " (on a cluster with the OwnerReferencesPermissionEnforcement admission plugin, changing an owner reference also needs delete on the object)"
+				}
+				failures = append(failures, msg)
+				continue
+			}
+			rewritten++
+		}
+		rewrittenAny = rewrittenAny || rewritten > 0
+		if _, unchecked := scan.Unchecked[r.Kind]; !unchecked {
+			fmt.Fprintf(tw, "  %s\t%d checked\t%d rewritten to %s\t%d failed\n", r.Kind, scan.Checked[r.Kind], rewritten, ownerrefs.Target, len(deps)-rewritten)
+		}
+	}
+	_ = tw.Flush()
+	say("")
+
+	if o.DryRun {
+		for _, d := range scan.Stale {
+			say("  would rewrite: %s", d)
+		}
+		if len(scan.Stale) > 0 {
+			say("")
+		}
+		if len(failures) > 0 {
+			say("Not checked:")
+			for _, f := range failures {
+				say("  %s", f)
+			}
+			say("")
+			say("Dry run: nothing was changed, and the checks above are incomplete.")
+			return refuse("%d kind(s) of owner reference could not be checked", len(failures))
+		}
+		say("Dry run: nothing was changed.")
+		return nil
+	}
+	if len(failures) > 0 {
+		say("Owner references not finished:")
+		for _, f := range failures {
+			say("  %s", f)
+		}
+		say("")
+		say("A reference that was not rewritten keeps %s; the references that were rewritten stay rewritten. Run the command again.", ownerrefs.Old)
+		say("")
+		storageDone()
+		return refuse("%d owner reference(s) or kind(s) were not checked or rewritten", len(failures))
+	}
+	if migrated && !rewrittenAny {
+		say("Every owner reference to a Bloodraven object, on the kinds the operator creates, already names %s. Nothing to do.", ownerrefs.Target)
+		return nil
+	}
+	say("Every owner reference to a Bloodraven object, on the kinds the operator creates, names %s.", ownerrefs.Target)
+	storageDone()
 	return nil
+}
+
+// serves reports whether the cluster serves r. Only a definite answer that
+// it does not (no match in discovery) counts: a discovery error keeps r.
+func (o Options) serves(r ownerrefs.Resource) bool {
+	if o.Client == nil {
+		return true
+	}
+	gvk := r.GVK()
+	_, err := o.Client.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
+	return !meta.IsNoMatchError(err)
+}
+
+// rewriteOwnerReferences rewrites the stale references of d. When the patch
+// fails it reads the object again (a list by name, so it needs only the
+// list permission the scan uses): a dependent that is gone or no longer
+// stale is done, references that moved are patched as they are now, and
+// unchanged references are patched again after a backoff when the failure
+// may heal (ownerrefs.Retryable). A refusal is returned at once.
+func rewriteOwnerReferences(ctx context.Context, o Options, d ownerrefs.Dependent) error {
+	for attempt := 0; ; attempt++ {
+		err := ownerrefs.Rewrite(ctx, o.Metadata, d)
+		if err == nil || attempt >= o.conflictRetries || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		fresh, gerr := o.Metadata.Resource(d.Resource.GVR()).Namespace(d.Namespace).List(ctx,
+			metav1.ListOptions{FieldSelector: "metadata.name=" + d.Name})
+		if gerr != nil {
+			if !ownerrefs.Retryable(gerr) {
+				return err
+			}
+		} else {
+			var current *metav1.PartialObjectMetadata
+			for i := range fresh.Items {
+				if fresh.Items[i].Name == d.Name {
+					current = &fresh.Items[i]
+				}
+			}
+			if current == nil {
+				return nil
+			}
+			refs := current.GetOwnerReferences()
+			stale := ownerrefs.Stale(refs, "")
+			if len(stale) == 0 {
+				return nil
+			}
+			if equalRefs(refs, d.Refs) && !ownerrefs.Retryable(err) {
+				// The references did not move: the API server refused
+				// the patch for a reason a retry does not change.
+				return err
+			}
+			d.Refs, d.Stale = refs, stale
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(o.conflictBackoff << min(attempt, 4)):
+		}
+	}
+}
+
+func equalRefs(a, b []metav1.OwnerReference) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].UID != b[i].UID || a[i].APIVersion != b[i].APIVersion {
+			return false
+		}
+	}
+	return true
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -287,11 +550,11 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-// missingPermissions returns the required permissions the caller lacks. A
+// missingPermissions returns the permissions of perms the caller lacks. A
 // dry run needs the read permissions only.
-func missingPermissions(ctx context.Context, c client.Client, dryRun bool) ([]Permission, error) {
+func missingPermissions(ctx context.Context, c client.Client, perms []Permission, dryRun bool) ([]Permission, error) {
 	var missing []Permission
-	for _, p := range RequiredPermissions() {
+	for _, p := range perms {
 		if dryRun && p.Write {
 			continue
 		}

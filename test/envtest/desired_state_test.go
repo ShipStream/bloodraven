@@ -165,3 +165,30 @@ func TestEnvtest_MysqlBackupDeletionPolicy(t *testing.T) {
 	bad.Spec.DeletionPolicy = "Orphan"
 	wantRefused(t, "deletionPolicy=Orphan", k8sClient.Create(ctx, bad), "deletionPolicy")
 }
+
+// #353: MysqlBackup retentionPolicy defaults to Profile; Keep can be set
+// and removed again after creation, and nothing else is accepted.
+func TestEnvtest_MysqlBackupRetentionPolicy(t *testing.T) {
+	ns := "envtest-e13-backup-retention"
+	ensureNamespace(t, ns)
+
+	mb := newSucceededBackup(ns, "lion", "nightly")
+	mb.Name = "retention-default"
+	if err := k8sClient.Create(ctx, mb); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if mb.Spec.RetentionPolicy != v1beta1.BackupRetentionPolicyProfile {
+		t.Errorf("retentionPolicy defaulted to %q, want Profile", mb.Spec.RetentionPolicy)
+	}
+	for _, policy := range []v1beta1.BackupRetentionPolicy{v1beta1.BackupRetentionPolicyKeep, v1beta1.BackupRetentionPolicyProfile} {
+		mb.Spec.RetentionPolicy = policy
+		if err := k8sClient.Update(ctx, mb); err != nil {
+			t.Fatalf("switch to %s: %v", policy, err)
+		}
+	}
+
+	bad := newSucceededBackup(ns, "lion", "nightly")
+	bad.Name = "retention-forever"
+	bad.Spec.RetentionPolicy = "Forever"
+	wantRefused(t, "retentionPolicy=Forever", k8sClient.Create(ctx, bad), "retentionPolicy")
+}

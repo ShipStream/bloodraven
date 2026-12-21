@@ -24,6 +24,13 @@ func TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd(t *testing.T) {
 		kept := tr.Ops[:0:0]
 		silentAt, healAt := -1, -1
 		for _, op := range tr.Ops {
+			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
+				// Authentication faults: a stream of its own, drawn later
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
+				// faults: a later stream of their own
+				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
+				continue
+			}
 			switch op.Kind {
 			case OpFailedClone:
 				failed++
@@ -43,6 +50,13 @@ func TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd(t *testing.T) {
 				heals++
 				healAt = op.At
 				continue
+			case OpTerminatePod, OpGhostPod, OpBootReplacement, OpRotateKeyring, OpUnfenceFollower, OpBreakPinnedSession,
+				OpSidecarRotation, OpSidecarRotationHeal:
+				// Drawn from a stream of their own, after the evidence
+				// faults existed (TestGenerateTrial_PodFaultsOnlyAdd,
+				// TestGenerateTrial_FollowerKeyFaultsOnlyAdd,
+				// TestGenerateTrial_SessionFaultsOnlyAdd).
+				continue
 			}
 			kept = append(kept, op)
 		}
@@ -50,7 +64,7 @@ func TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd(t *testing.T) {
 			t.Fatalf("seed %d: silent at p%d, healed at p%d (heal-all at p%d)", seed, silentAt, healAt, tr.HealAt)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeOwnLossEvidenceFaults {
 		t.Fatalf("the evidence faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeOwnLossEvidenceFaults)

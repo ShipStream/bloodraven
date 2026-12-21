@@ -14,6 +14,11 @@
 #     are installed.
 #     Set BLOODRAVEN_SETUP_TLS=1 to configure MySQL and the keyring
 #     escrow listener with TLS before the failover group is created.
+#     Set SKIP_IMAGE_BUILD=1 to use images built beforehand, and
+#     SKIP_IMAGE_LOAD=1 when they are already in the cluster's nodes.
+#     Images are loaded into the cluster of the current kubectl context
+#     (k3d-<name> or kind-<name>), so other clusters on the host are left
+#     alone.
 #     Set BLOODRAVEN_SETUP_TOPOLOGY=3site to create the group from
 #     manifests/failovergroup-3site.yaml (iad, pdx, fra) instead of
 #     manifests/failovergroup.yaml (iad, pdx, reader). Sites cannot be
@@ -252,48 +257,66 @@ podman_save() {
   podman save --multi-image-archive -o "$TARFILE" "${IMAGES[@]}"
 }
 
-if command -v k3d >/dev/null 2>&1 && k3d cluster list 2>/dev/null | grep -q .; then
-  # Prefer the cluster kubectl is currently pointing at (k3d contexts are
-  # named "k3d-<cluster>"), so multiple coexisting k3d clusters don't end
-  # up importing images into the wrong one. Falls back to the first
-  # cluster listed if the context is something other than k3d.
-  K3D_CTX=$(kubectl config current-context 2>/dev/null || echo "")
-  if [[ "$K3D_CTX" == k3d-* ]]; then
-    K3D_CLUSTER="${K3D_CTX#k3d-}"
-  else
-    K3D_CLUSTER=$(k3d cluster list --no-headers 2>/dev/null | awk 'NR==1 {print $1}' || echo "")
-  fi
-  if [[ -n "$K3D_CLUSTER" ]]; then
-    info "Loading images into k3d cluster '$K3D_CLUSTER'..."
-    # --mode direct forces k3d to replace images in each node's
-    # containerd. The default ("auto") can no-op when an image with the
-    # same tag already exists, leaving the cluster running stale code
-    # with no warning.
-    if [[ "$RUNTIME" == "podman" ]]; then
-      podman_save
-      k3d image import --mode direct "$TARFILE" -c "$K3D_CLUSTER"
-    else
-      k3d image import --mode direct "${IMAGES[@]}" -c "$K3D_CLUSTER"
-    fi
-    ok "Images loaded (k3d)"
-  fi
-elif command -v minikube >/dev/null 2>&1 && minikube status >/dev/null 2>&1; then
-  info "Minikube detected — images should already be built in minikube's docker."
-  info "If not, run: eval \$(minikube docker-env) and re-run this script."
-elif command -v kind >/dev/null 2>&1 && kind get clusters 2>/dev/null | grep -q .; then
-  KIND_CLUSTER=$(kind get clusters 2>/dev/null | head -1)
-  info "Loading images into kind cluster '$KIND_CLUSTER'..."
+load_k3d() {
+  info "Loading images into k3d cluster '$1'..."
+  # --mode direct forces k3d to replace images in each node's
+  # containerd. The default ("auto") can no-op when an image with the
+  # same tag already exists, leaving the cluster running stale code
+  # with no warning.
   if [[ "$RUNTIME" == "podman" ]]; then
     podman_save
-    kind load image-archive "$TARFILE" --name "$KIND_CLUSTER"
+    k3d image import --mode direct "$TARFILE" -c "$1"
+  else
+    k3d image import --mode direct "${IMAGES[@]}" -c "$1"
+  fi
+  ok "Images loaded (k3d)"
+}
+
+load_kind() {
+  info "Loading images into kind cluster '$1'..."
+  if [[ "$RUNTIME" == "podman" ]]; then
+    podman_save
+    kind load image-archive "$TARFILE" --name "$1"
   else
     for img in "${IMAGES[@]}"; do
-      kind load docker-image "$img" --name "$KIND_CLUSTER"
+      kind load docker-image "$img" --name "$1"
     done
   fi
   ok "Images loaded (kind)"
+}
+
+# The current kubectl context decides where images go (k3d contexts are
+# named "k3d-<cluster>", kind contexts "kind-<cluster>"), so a host with
+# several clusters, of one tool or of both, never loads images into a
+# cluster other than the one this script deploys to. Only a context that
+# names neither falls back to detecting an installed tool.
+CURRENT_CTX=$(kubectl config current-context 2>/dev/null || echo "")
+if [[ -n "${SKIP_IMAGE_LOAD:-}" ]]; then
+  info "SKIP_IMAGE_LOAD is set — skipping image loading (images already in the cluster's nodes)"
+elif [[ "$CURRENT_CTX" == k3d-* ]]; then
+  K3D_CLUSTER="${CURRENT_CTX#k3d-}"
+  if ! k3d cluster list --no-headers 2>/dev/null | awk '{print $1}' | grep -qx "$K3D_CLUSTER"; then
+    fail "kubectl context '$CURRENT_CTX' names k3d cluster '$K3D_CLUSTER', which k3d does not list"
+  fi
+  load_k3d "$K3D_CLUSTER"
+elif [[ "$CURRENT_CTX" == kind-* ]]; then
+  KIND_CLUSTER="${CURRENT_CTX#kind-}"
+  if ! kind get clusters 2>/dev/null | grep -qx "$KIND_CLUSTER"; then
+    fail "kubectl context '$CURRENT_CTX' names kind cluster '$KIND_CLUSTER', which kind does not list"
+  fi
+  load_kind "$KIND_CLUSTER"
+elif [[ "$CURRENT_CTX" == minikube* ]]; then
+  if ! command -v minikube >/dev/null 2>&1 || ! minikube status >/dev/null 2>&1; then
+    fail "kubectl context '$CURRENT_CTX' is a minikube context, but minikube is not running"
+  fi
+  info "Minikube detected — images should already be built in minikube's docker."
+  info "If not, run: eval \$(minikube docker-env) and re-run this script."
+elif command -v k3d >/dev/null 2>&1 && [[ "$(k3d cluster list --no-headers 2>/dev/null | wc -l)" -eq 1 ]]; then
+  load_k3d "$(k3d cluster list --no-headers 2>/dev/null | awk 'NR==1 {print $1}')"
+elif command -v kind >/dev/null 2>&1 && [[ "$(kind get clusters 2>/dev/null | wc -l)" -eq 1 ]]; then
+  load_kind "$(kind get clusters 2>/dev/null)"
 else
-  warn "Could not auto-detect cluster tool. Make sure images are available in your cluster."
+  warn "Could not tell which cluster the context '$CURRENT_CTX' belongs to. Make sure images are available in your cluster."
   warn "See script header for image loading instructions."
 fi
 
@@ -376,6 +399,73 @@ else
   warn "No default StorageClass found — applying storageclass.yaml as-is (rancher.io/local-path)"
   kubectl apply -f "$SCRIPT_DIR/manifests/storageclass.yaml"
 fi
+
+# The local-path provisioner (k3d, kind, minikube's storage-provisioner-rancher
+# addon) creates and deletes each volume's directory with a helper pod pinned
+# to the volume's node. The operator taints the nodes of read-only sites
+# (<namespace>.db-readonly.bloodraven.shipstream.io/<group>:NoExecute), so a
+# helper pod that does not tolerate it is evicted and a claim that binds after
+# the taint stays Pending (#294). The key names the group, and scenarios create
+# other groups, so the helper pod tolerates every taint: it is already pinned
+# to its node and lives seconds. This changes the cluster's provisioner for
+# every claim, not only the playground's, and teardown.sh leaves it so.
+#
+# The provisioner reads helperPod.yaml when it starts. The provisioner's pod
+# template carries the SHA-256 of the template it was started with
+# (playground.bloodraven.shipstream.io/helper-pod-sha256); when that differs
+# from the ConfigMap's, setting it rolls the provisioner. A run interrupted
+# between the ConfigMap change and the roll therefore still rolls it next time.
+# cmd/playground-chaos reset does the same (internal/playground/kube/localpath.go).
+LOCAL_PATH_DIGEST_ANNOTATION="playground.bloodraven.shipstream.io/helper-pod-sha256"
+sha256_hex() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  else
+    shasum -a 256 | cut -d' ' -f1
+  fi
+}
+tolerate_taints_in_local_path_helper() {
+  local ns="$1" deployment current normalized patched tmp digest running
+  deployment=$(kubectl -n "$ns" get deployment local-path-provisioner --ignore-not-found -o name)
+  if [[ -z "$deployment" ]]; then
+    warn "local-path-config in $ns has no local-path-provisioner beside it; not changing it"
+    return 0
+  fi
+  current=$(kubectl -n "$ns" get configmap local-path-config -o go-template='{{index .data "helperPod.yaml"}}')
+  if [[ -z "$current" || "$current" == "<no value>" ]]; then
+    warn "local-path-config in $ns has no helperPod.yaml; not changing it"
+    return 0
+  fi
+  tmp=$(mktemp)
+  printf '%s\n' "$current" >"$tmp"
+  normalized=$(kubectl patch --local -f "$tmp" --type=merge -p '{}' -o yaml)
+  patched=$(kubectl patch --local -f "$tmp" --type=merge \
+    -p '{"spec":{"tolerations":[{"operator":"Exists"}]}}' -o yaml)
+  if [[ "$patched" != "$normalized" ]]; then
+    printf '%s\n' "$patched" >"$tmp"
+    kubectl -n "$ns" patch configmap local-path-config --type=merge -p "{\"data\":$(
+      kubectl create configmap local-path-config --from-file=helperPod.yaml="$tmp" --dry-run=client -o jsonpath='{.data}'
+    )}"
+  fi
+  rm -f "$tmp"
+  digest=$(kubectl -n "$ns" get configmap local-path-config -o go-template='{{index .data "helperPod.yaml"}}' | sha256_hex)
+  running=$(kubectl -n "$ns" get deployment local-path-provisioner \
+    -o jsonpath="{.spec.template.metadata.annotations.${LOCAL_PATH_DIGEST_ANNOTATION//./\\.}}")
+  if [[ "$running" != "$digest" ]]; then
+    info "Restarting local-path-provisioner in $ns to load its helper pod template"
+    kubectl -n "$ns" patch deployment local-path-provisioner --type=strategic \
+      -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"$LOCAL_PATH_DIGEST_ANNOTATION\":\"$digest\"}}}}}"
+  fi
+  kubectl -n "$ns" rollout status deployment/local-path-provisioner --timeout=120s
+  ok "local-path helper pod in $ns tolerates every taint"
+}
+# Listed on its own line, so that a failed list stops setup (set -e does not
+# apply to a command substitution in a for loop's word list).
+LOCAL_PATH_NAMESPACES=$(kubectl get configmap -A --field-selector metadata.name=local-path-config \
+  -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}')
+for ns in $LOCAL_PATH_NAMESPACES; do
+  tolerate_taints_in_local_path_helper "$ns"
+done
 sed "s|image: bloodraven-dns-webhook|image: ${IMG_PREFIX}bloodraven-dns-webhook|" \
   "$SCRIPT_DIR/manifests/external-dns.yaml" | kubectl apply -f -
 kubectl apply -f "$SCRIPT_DIR/manifests/dashboard-rbac.yaml"
@@ -449,8 +539,8 @@ sed "s|image: bloodraven-dashboard|image: ${IMG_PREFIX}bloodraven-dashboard|" \
 info "Waiting for MySQL PVCs to bind..."
 PVCS_BOUND=0
 for i in $(seq 1 180); do
-  # Clear taints each second: local-path helper pods do not tolerate the
-  # operator's readonly taint, and one eviction can stall provisioning.
+  # Clear taints each second. The local-path helper pod tolerates them now
+  # (above); this stays for provisioners whose helper pods do not.
   for node in $(kubectl get nodes -o name 2>/dev/null); do
     kubectl taint "$node" bloodraven-playground.db-readonly.bloodraven.shipstream.io/playground- 2>/dev/null || true
   done

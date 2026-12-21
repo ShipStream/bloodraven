@@ -274,16 +274,24 @@ spec:
                         type: object
                     type: object
                   image:
-                    default: container-registry.oracle.com/mysql/community-server:9.7
+                    default: mysql:9.7
                     description: |-
                       Image is the container image containing mysqlsh. It must include
                       util.dumpInstance() and util.loadDump() with native S3 support
                       (mysqlsh 8.0.32+). Defaults to DefaultBackupImage; production
                       deployments should always pin a full major.minor tag here and
-                      avoid floating tags.
+                      avoid floating tags. The image must run on the architecture of the
+                      nodes the Jobs land on; the default is multi-arch.
                     type: string
                   imagePullSecrets:
-                    description: ImagePullSecrets for the backup image. Keyed by name.
+                    description: |-
+                      ImagePullSecrets for every Job and CronJob the operator runs for the
+                      group: backups, restores, verifications, the PITR archive check,
+                      artifact cleanup and the schedule triggers. They run the backup image
+                      and the operator image, so the list must grant access to both when
+                      either comes from a private registry. A non-empty list replaces the
+                      pull Secrets of the pods' ServiceAccount. The MySQL pods use
+                      spec.imagePullSecrets. Keyed by name.
                     items:
                       description: |-
                         LocalObjectReference contains enough information to let you locate the
@@ -343,6 +351,17 @@ spec:
                           Enabled turns binlog archival on or off. Omitting spec.backup.pitr
                           entirely is equivalent to Enabled=false.
                         type: boolean
+                      maxBinlogAge:
+                        description: |-
+                          MaxBinlogAge optionally rotates a writable primary's active binlog
+                          once its opening event is at least this old. Omit to disable periodic
+                          rotation. Rotation does not guarantee archive or restore coverage.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: maxBinlogAge must be between 1m and 168h
+                          rule: duration(self) >= duration('1m') && duration(self)
+                            <= duration('168h')
                       maxBinlogSize:
                         default: 100M
                         description: |-
@@ -825,7 +844,7 @@ spec:
                                 subPath:
                                   description: |-
                                     SubPath inside the PVC to use. Each backup lands under
-                                    "<subPath>/<mysqlbackup-name>/".
+                                    "<subPath>/ns_<namespace>/<mysqlbackup-name>/".
                                     A ".." segment is rejected so the path cannot leave the PVC.
                                   maxLength: 512
                                   pattern: ^/*((?:[^/.][^/]*|\.|\.[^/.][^/]*|\.\.[^/]+)/+)*(?:[^/.][^/]*|\.|\.[^/.][^/]*|\.\.[^/]+)?$
@@ -877,8 +896,8 @@ spec:
                                 prefix:
                                   description: |-
                                     Prefix is the object-name prefix inside the bucket. Each backup
-                                    lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                                    "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                                    lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                                    archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                                     segments ("a//b") and "." or ".." segments are refused: the dump
                                     writer keeps a prefix as written, while the archive and every reader
                                     (standby discovery, dump-meta) resolve it as a path, so such a
@@ -912,6 +931,14 @@ spec:
                               match type
                             rule: (self.type == 'S3' && has(self.s3) && !has(self.pvc))
                               || (self.type == 'PVC' && has(self.pvc) && !has(self.s3))
+                          - message: 'the last segment of s3.prefix must not start
+                              with ns_: ns_<namespace> directories under the prefix
+                              hold each namespace''s dumps'
+                            rule: '!has(self.s3) || !has(self.s3.prefix) || !self.s3.prefix.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
+                          - message: 'the last segment of pvc.subPath must not start
+                              with ns_: ns_<namespace> directories under the subPath
+                              hold each namespace''s dumps'
+                            rule: '!has(self.pvc) || !has(self.pvc.subPath) || !self.pvc.subPath.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
                           - message: 'pvc.provisioned is immutable and cannot be added
                               or removed, also by changing storage.type: the operator
                               applies it only when it creates the claim; add a profile
@@ -1637,6 +1664,43 @@ spec:
                     type: string
                 required:
                 - operatorSecretName
+                type: object
+              deployment:
+                description: |-
+                  Deployment configures how the deployment API (/deploy/v1) admits
+                  coordination for this group. Omitted keeps the defaults of every
+                  field.
+                properties:
+                  admitDuringNonActiveRecovery:
+                    description: |-
+                      AdmitDuringNonActiveRecovery keeps the group stable for the
+                      deployment API, so it grants new leases, while the only recovery in
+                      the group is that of sites other than the active site and is their
+                      own: an unreachable replica, a replica that does not replicate or
+                      whose source correction failed, an old primary waiting for its
+                      reclone or being reattached, or a site that lost transactions the
+                      active site still holds. Every default per-site check runs on every
+                      site, and a site is waived only when each check it fails is one of
+                      these and its latest probe answered read-only. Anything else that
+                      makes the group unstable still refuses: a planned failover, an
+                      ordered update, a restore and its peer reclones, a Dragonfly upgrade
+                      or Dragonfly problem, a clone in progress (the reclone itself) or
+                      one that failed, a writable, unclassified or writable-answering
+                      non-active site, a source correction the operator holds back itself
+                      or that failed on the active site, a topology change not yet
+                      persisted or observed, and any recovery or divergence on the active
+                      site. The deployment API lists the waived sites in
+                      nonActiveRecovery. The policy changes deployment admission only (GET
+                      and grants), not failover, promotion or the paced rollout, and
+                      changing it does not revoke a held lease.
+
+                      The cost is redundancy: schema changes then run while the waived
+                      sites are behind or unavailable. If the active site fails meanwhile,
+                      emergency failover can still promote a waived read-only site, which
+                      lacks the deployment's changes and every write it missed. DDL can
+                      also make a later replay of a divergent site's transactions fail.
+                      Default: false (any site's recovery makes the group unstable).
+                    type: boolean
                 type: object
               dns:
                 description: DNS configures the external DNS record managed via the
@@ -2437,6 +2501,7 @@ spec:
                           this false leaves table and column names in plaintext on disk.
                           Default true. The statement reuses the existing master key, so it
                           is safe to run against a sealed (read-only) keyring.
+                          A change rolls every site, as the sidecar reads it at start.
                         type: boolean
                       tables:
                         default: true
@@ -2552,6 +2617,8 @@ spec:
                 description: |-
                   ExtraContainers are additional containers injected into every MySQL pod.
                   Useful for exporters, log shippers, or other sidecars. Keyed by name.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -4139,6 +4206,8 @@ spec:
                 description: |-
                   ExtraInitContainers are additional init containers injected into every MySQL pod.
                   These run after the operator's built-in init container. Keyed by name.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -5777,6 +5846,41 @@ spec:
                 default: mysql:9.7
                 description: 'Image is the MySQL container image. Default: mysql:9.7'
                 type: string
+              imagePullSecrets:
+                description: |-
+                  ImagePullSecrets are the pull Secrets of the MySQL pods, in the
+                  group's namespace. They apply to every image those pods run: image
+                  (also run by the init and keyring-init containers), the sidecar, and
+                  extraContainers and extraInitContainers. A non-empty list replaces
+                  the pull Secrets of the pods' ServiceAccount (the namespace's
+                  default), as in any pod, so it must cover every registry the pods
+                  pull from. The group's Jobs and CronJobs use
+                  spec.backup.imagePullSecrets instead. Order does not matter. A change
+                  rolls the sites. Keyed by name; a name must not be empty.
+                items:
+                  description: |-
+                    LocalObjectReference contains enough information to let you locate the
+                    referenced object inside the same namespace.
+                  properties:
+                    name:
+                      default: ""
+                      description: |-
+                        Name of the referent.
+                        This field is effectively required, but due to backwards compatibility is
+                        allowed to be empty. Instances of this type with an empty value here are
+                        almost certainly wrong.
+                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      type: string
+                  type: object
+                  x-kubernetes-map-type: atomic
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+                x-kubernetes-validations:
+                - message: spec.imagePullSecrets[].name must not be empty
+                  rule: self.all(s, size(s.name) > 0)
               initFromBackup:
                 description: |-
                   InitFromBackup, when set, gates normal bootstrap on a one-shot
@@ -6008,8 +6112,8 @@ spec:
                           prefix:
                             description: |-
                               Prefix is the object-name prefix inside the bucket. Each backup
-                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                              archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                               segments ("a//b") and "." or ".." segments are refused: the dump
                               writer keeps a prefix as written, while the archive and every reader
                               (standby discovery, dump-meta) resolve it as a path, so such a
@@ -6084,10 +6188,14 @@ spec:
                     description: |-
                       DrainTimeout bounds the time the source primary has to shed
                       active application connections after super_read_only=ON is set.
-                      During this window the reconciler repeatedly calls
-                      KillAppConnections; if any connections remain after the timeout
-                      the state machine proceeds anyway so a stuck client cannot block
-                      a planned switchover indefinitely. Default: 30s. Bounds: 1s to 10m.
+                      During this window the run drains the cohort of application
+                      sessions its first drain pass found on the fenced source: each
+                      pass kills the cohort sessions still connected, and the drain ends
+                      once none remains. Sessions that connect later, Bloodraven's own
+                      and server threads are not in the cohort. If cohort sessions remain
+                      after the timeout the state machine proceeds anyway so a stuck
+                      client cannot block a planned switchover indefinitely. Default: 30s.
+                      Bounds: 1s to 10m.
                     maxLength: 64
                     type: string
                     x-kubernetes-validations:
@@ -6131,6 +6239,8 @@ spec:
                 description: |-
                   PodAnnotations are additional annotations applied to every MySQL pod managed by this failover group.
                   These are merged with the operator's required annotations; operator annotations take precedence on conflict.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 type: object
               podLabels:
                 additionalProperties:
@@ -6138,6 +6248,8 @@ spec:
                 description: |-
                   PodLabels are additional labels applied to every MySQL pod managed by this failover group.
                   These are merged with the operator's required labels; operator labels take precedence on conflict.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 type: object
               podSecurityContext:
                 description: |-
@@ -6616,8 +6728,8 @@ spec:
                           prefix:
                             description: |-
                               Prefix is the object-name prefix inside the bucket. Each backup
-                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                              archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                               segments ("a//b") and "." or ".." segments are refused: the dump
                               writer keeps a prefix as written, while the archive and every reader
                               (standby discovery, dump-meta) resolve it as a path, so such a
@@ -6700,6 +6812,8 @@ spec:
                     description: |-
                       LeaseTimeout is how long before a sidecar lease expires. Default: 20s.
                       Bounds: 3s to 10m, and at least 3x PeerCheckInterval.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 64
                     type: string
                     x-kubernetes-validations:
@@ -6712,6 +6826,8 @@ spec:
                       auxiliary endpoint, which the sidecar calls for its startup
                       active-site check and the PITR retention cutoff. When empty, the
                       operator uses its configured default auxiliary Service address.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 253
                     pattern: ^[A-Za-z0-9.-]+:[0-9]{1,5}$
                     type: string
@@ -6720,6 +6836,8 @@ spec:
                     description: |-
                       PeerCheckInterval is how often the sidecar checks its peer. Default: 5s.
                       Bounds: 1s to 1m.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 64
                     type: string
                     x-kubernetes-validations:
@@ -7071,9 +7189,14 @@ spec:
                       rule: self.all(x, self.filter(y, y == x).size() == 1)
                 type: object
               terminationGracePeriodSeconds:
-                default: 60
-                description: 'TerminationGracePeriodSeconds is the grace period for
-                  MySQL container shutdown. Default: 60'
+                default: 600
+                description: |-
+                  TerminationGracePeriodSeconds is the grace period for MySQL container shutdown.
+                  Default: 600 (groups created while the default was 60 store 60 and keep it
+                  until the field is set). It is a maximum, not a delay: mysqld exits as soon as its
+                  shutdown flush ends; the cost is that a hung mysqld is killed later.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 format: int64
                 minimum: 1
                 type: integer
@@ -7170,7 +7293,9 @@ spec:
                 description: |-
                   ActiveSite is the name of the site currently acting as primary (writable).
                   Durable: the topology manager restores it after a restart, before it
-                  has observed the sites.
+                  has observed the sites. If status is lost while failover history remains,
+                  the UID-scoped awaiting-primary-observation annotation holds automatic
+                  promotion until a unique writable primary candidate is observed.
                 type: string
               backupSchedules:
                 description: |-
@@ -7246,6 +7371,131 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              binlogSeal:
+                description: BinlogSeal holds the durable on-demand PITR seal receipt
+                  and rotation throttle.
+                properties:
+                  lastAttemptAt:
+                    description: LastAttemptAt throttles attempts across operator
+                      restarts.
+                    format: date-time
+                    type: string
+                  request:
+                    description: Request is retained after removing the annotation
+                      or disabling PITR.
+                    properties:
+                      archiveID:
+                        maxLength: 64
+                        type: string
+                      completedAt:
+                        format: date-time
+                        type: string
+                      contentID:
+                        description: ContentID is the verified archive object's content
+                          identity.
+                        maxLength: 64
+                        type: string
+                      destination:
+                        maxLength: 4096
+                        type: string
+                      failoverSequence:
+                        description: FailoverSequence also detects promotions that
+                          retain the same active site.
+                        format: int64
+                        type: integer
+                      file:
+                        maxLength: 255
+                        type: string
+                      fileToken:
+                        description: FileToken associates the sealed file with the
+                          earlier active-file observation.
+                        maxLength: 128
+                        type: string
+                      generation:
+                        format: int64
+                        type: integer
+                      id:
+                        maxLength: 36
+                        type: string
+                      keyRevision:
+                        maxLength: 253
+                        type: string
+                      lastEventTime:
+                        description: LastEventTime is the file's last event timestamp.
+                          It does not certify a restore target.
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 256
+                        type: string
+                      phase:
+                        enum:
+                        - Pending
+                        - Rotating
+                        - AwaitingArchive
+                        - Succeeded
+                        - Failed
+                        type: string
+                      serverUUID:
+                        maxLength: 64
+                        type: string
+                      site:
+                        maxLength: 253
+                        type: string
+                      startedAt:
+                        format: date-time
+                        type: string
+                      topologyGeneration:
+                        format: int64
+                        type: integer
+                    required:
+                    - id
+                    - phase
+                    - startedAt
+                    type: object
+                type: object
+              bootstrapFailure:
+                description: |-
+                  BootstrapFailure is the clone (fresh-deploy bootstrap, reclone or
+                  auto-clone) that failed last, while its failure stands: its target
+                  has neither replicated nor been the writable primary since, and no
+                  later clone has started. Absent otherwise.
+                  Durable: a restarted operator restores the failure from it, so
+                  Degraded and Bootstrapping keep reporting BootstrapFailed for the
+                  same target.
+                properties:
+                  failedAt:
+                    description: FailedAt is when the clone failed.
+                    format: date-time
+                    type: string
+                  message:
+                    description: Message is the clone's error, at most 1024 bytes.
+                    maxLength: 1024
+                    type: string
+                  serverUUID:
+                    description: |-
+                      ServerUUID is the target's server_uuid as the failed attempt last
+                      knew it: the one a clone the attempt installed gave the target, when
+                      the attempt failed after the clone. A failed clone keeps the
+                      target's; a site that later reports another one was cloned or
+                      rebuilt since, and the failure no longer stands. Empty when the
+                      attempt could not know it; such a failure ends only when the target
+                      replicates, becomes the primary, or a new clone starts.
+                    maxLength: 64
+                    type: string
+                  site:
+                    description: |-
+                      Site is the clone's target. Empty when the clone failed before it
+                      chose one.
+                    maxLength: 63
+                    type: string
+                  source:
+                    description: |-
+                      Source is what started the clone: fresh-deploy, reclone or
+                      auto-clone.
+                    maxLength: 32
+                    type: string
+                type: object
               conditions:
                 description: Conditions represent the latest available observations.
                 items:
@@ -7326,6 +7576,18 @@ spec:
                       this field, and sites can run different images while an upgrade
                       runs or after one stopped part way (status.dragonfly.upgrade).
                     type: string
+                  lastPromotionSequence:
+                    description: |-
+                      LastPromotionSequence is the number of the promotion attempt
+                      lastPromotionTime and lastPromotionTarget describe. Every attempt
+                      the operator records takes the stored number plus one, in a write
+                      conditioned on the stored one, so the records are ordered without
+                      comparing the clocks of the operator processes that wrote them.
+                      Absent on a record an operator release from before the field wrote.
+                    format: int64
+                    maximum: 9007199254740991
+                    minimum: 0
+                    type: integer
                   lastPromotionTarget:
                     description: |-
                       LastPromotionTarget is the site promoted in the most recent
@@ -7467,6 +7729,53 @@ spec:
                         description: CompletionTime is set on Succeeded or Failed.
                         format: date-time
                         type: string
+                      failoverBaseline:
+                        description: |-
+                          FailoverBaseline identifies the failover record (the newer of
+                          status.lastFailover and the out-of-band annotations) when the run
+                          started; without a time and a target, there was none. A record with
+                          the sequence failoverSequence is the one the run started with only
+                          when it is this record: two operator processes that each missed the
+                          other's record can give two failovers the same sequence, and a
+                          record with that sequence, another time or target and another site
+                          than activeSite is then neither before nor after the run by its
+                          number. The run changes nothing in Dragonfly while that lasts
+                          (until the topology manager names the active site or renumbers its
+                          record). Absent on a run an operator release from before the field
+                          started; that run compares such a record's time with startTime.
+                        properties:
+                          sequence:
+                            description: |-
+                              Sequence is the failover's number. Every promotion takes the next
+                              number above the highest the group's failover records have held, so
+                              two numbered records are ordered by it, not by the clocks of the
+                              operator processes that stamped them. Absent on a record an operator
+                              release from before the field wrote; such a record is ordered by
+                              time.
+                            format: int64
+                            maximum: 9007199254740991
+                            minimum: 0
+                            type: integer
+                          target:
+                            description: Target is the site the failover promoted.
+                            type: string
+                          time:
+                            description: Time is when the failover was recorded.
+                            format: date-time
+                            type: string
+                        type: object
+                      failoverSequence:
+                        description: |-
+                          FailoverSequence is the highest failover record sequence either
+                          durable copy held when the run started (0: none). A failover
+                          record with a higher sequence that names another site than
+                          activeSite supersedes the run. Absent on a run an operator release
+                          from before the field started; that run compares the record's time
+                          with startTime instead.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       message:
                         description: Message is a human-readable status line.
                         type: string
@@ -7481,6 +7790,31 @@ spec:
                         - Succeeded
                         - Failed
                         type: string
+                      promotionBaseline:
+                        description: |-
+                          PromotionBaseline is the Dragonfly promotion record
+                          (status.dragonfly.lastPromotion*) when the run started. Another
+                          record there, for a successful promotion to another site than
+                          activeSite, supersedes the run. Absent on a run an operator release
+                          from before the field started; that run compares lastPromotionTime
+                          with startTime instead.
+                        properties:
+                          sequence:
+                            description: |-
+                              Sequence is status.dragonfly.lastPromotionSequence; absent for a
+                              record an operator release from before that field wrote.
+                            format: int64
+                            maximum: 9007199254740991
+                            minimum: 0
+                            type: integer
+                          target:
+                            description: Target is status.dragonfly.lastPromotionTarget.
+                            type: string
+                          time:
+                            description: Time is status.dragonfly.lastPromotionTime.
+                            format: date-time
+                            type: string
+                        type: object
                       reason:
                         description: Reason is a machine-readable terminal reason.
                         maxLength: 1024
@@ -7619,6 +7953,43 @@ spec:
                           - Sealed
                           - Failed
                           type: string
+                        rotationBaseline:
+                          description: |-
+                            RotationBaseline is what an admin keyring rotation of this site
+                            started from. Set when the rotation is admitted, kept through
+                            Escrowed and any return to Unsealed, cleared when the site is
+                            Sealed again. The rotation is proven by an InnoDB master key of the
+                            site's own server that is not in it.
+                          properties:
+                            escrowSecret:
+                              description: EscrowSecret is the escrow Secret the keys
+                                were read from.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            innodbKeys:
+                              description: |-
+                                InnoDBKeys are the InnoDB master key data_ids
+                                (INNODBKey-<server_uuid>-<id>) that escrow held: all of them, or,
+                                when ServerUUID is set, only that server identity's.
+                              items:
+                                maxLength: 128
+                                type: string
+                              maxItems: 4096
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            serverUUID:
+                              description: |-
+                                ServerUUID, when set, is the server identity whose keys InnoDBKeys
+                                holds: the escrow held more InnoDB master keys than InnoDBKeys can
+                                list, so only that identity's were recorded. The rotation is then
+                                proven by a key of that identity (or of the server's identity now,
+                                when the sidecar reports it) outside InnoDBKeys.
+                              maxLength: 36
+                              type: string
+                          required:
+                          - escrowSecret
+                          type: object
                         unsealReason:
                           description: |-
                             UnsealReason records why the site is unsealed. Empty when the site
@@ -7643,6 +8014,155 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+              fenceGate:
+                description: |-
+                  FenceGate is the operator's durable record for the emergency
+                  failover's fence gate and the primary re-assert: the last unique
+                  writable primary pod, the longest fence timing a sidecar of the group
+                  may still run, and the pods whose sidecar reported a fence failure.
+                  Durable: losing lastPrimary leaves a self-fenced primary for a human
+                  after an operator outage; losing sidecarTiming lets a restarted
+                  operator wait a shorter lease than a running sidecar holds; losing a
+                  fence failure lets a failover promote past a writable old primary.
+                properties:
+                  lastPrimary:
+                    description: |-
+                      LastPrimary is the last pod the operator saw as the group's unique
+                      writable primary. NoPrimary never clears it. Written by the topology
+                      merge.
+                    properties:
+                      observedAt:
+                        description: |-
+                          ObservedAt is when the operator last saw that pod writable as the
+                          unique primary.
+                        format: date-time
+                        type: string
+                      pod:
+                        description: |-
+                          Pod is the primary's pod (its MySQL @@hostname). Empty when the
+                          hostname did not name one pod.
+                        maxLength: 253
+                        type: string
+                      site:
+                        description: Site is the primary's site.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                    required:
+                    - observedAt
+                    - site
+                    type: object
+                  sidecarTiming:
+                    description: |-
+                      SidecarTiming is the longest fence timing, and the narrowest peer
+                      set, a sidecar of the group may still run. Written by the group
+                      reconciler only: raised before it writes a sidecar template that
+                      changes them and when a pod reports a longer timing, and lowered to
+                      the spec once every pod runs the current template and reported fence
+                      protocol 3 itself.
+                    properties:
+                      leaseTimeout:
+                        description: LeaseTimeout is the longest operator lease a
+                          sidecar may run with.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: fenceGate.sidecarTiming.leaseTimeout must be between
+                            0s and 10m
+                          rule: duration(self) >= duration('0s') && duration(self)
+                            <= duration('10m')
+                      legacyPossible:
+                        description: |-
+                          LegacyPossible is true while a pod of the group may still run a
+                          sidecar without the operator lease (v1.10.0 or older). While it is
+                          true the lease rule and the unheard-pod bound never prove an old
+                          primary fenced: an emergency failover past it is promoted on the
+                          labelled legacy path, on its pods' own evidence (early) or at the
+                          legacy deadline (unproven). Set when the record is initialised and
+                          again on positive evidence of such a sidecar; cleared only when the
+                          record is lowered to the spec.
+                        type: boolean
+                      peerCheckInterval:
+                        description: |-
+                          PeerCheckInterval is the longest peer check interval a sidecar may
+                          run with.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: fenceGate.sidecarTiming.peerCheckInterval must
+                            be between 0s and 1m
+                          rule: duration(self) >= duration('0s') && duration(self)
+                            <= duration('1m')
+                      peers:
+                        description: Peers is the most peer sidecars a sidecar may
+                          ping.
+                        format: int32
+                        maximum: 15
+                        minimum: 0
+                        type: integer
+                      settledSpecHash:
+                        description: |-
+                          SettledSpecHash is the spec hash every pod of the group ran (each
+                          site's, combined in site order) when the record was last lowered to
+                          the spec. Empty while a rollout that changes the timing runs, and
+                          after LegacyPossible was set again.
+                        type: string
+                      updatedAt:
+                        description: UpdatedAt is when the record last changed.
+                        format: date-time
+                        type: string
+                      witnessSites:
+                        description: |-
+                          WitnessSites are the sites every sidecar template that may still run
+                          pings. Only their sidecars can vouch that an old primary's lease is
+                          no longer extended by a peer's attestation.
+                        items:
+                          type: string
+                        maxItems: 16
+                        type: array
+                    required:
+                    - leaseTimeout
+                    - peerCheckInterval
+                    - peers
+                    - updatedAt
+                    type: object
+                  unresolvedFenceFailures:
+                    description: |-
+                      UnresolvedFenceFailures are pods whose sidecar reported that it could
+                      neither set super_read_only nor kill mysqld, with no later proof of
+                      the same pod. Each blocks every emergency promotion past its site.
+                      Written by the topology merge; cleared by a later proof of the pod, or
+                      by an administrator who confirmed the pod's mysqld is gone. At most 32
+                      are recorded; the operator keeps blocking on any it could not record.
+                    items:
+                      description: |-
+                        PodFenceFailure is a pod whose sidecar reported that it could neither
+                        set super_read_only nor kill mysqld.
+                      properties:
+                        pod:
+                          description: Pod is the pod's name.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        reportedAt:
+                          description: |-
+                            ReportedAt is when the failure was last reported, rounded up to the
+                            minute.
+                          format: date-time
+                          type: string
+                        site:
+                          description: Site is the pod's site.
+                          maxLength: 63
+                          minLength: 1
+                          type: string
+                      required:
+                      - pod
+                      - reportedAt
+                      - site
+                      type: object
+                    maxItems: 32
+                    type: array
+                type: object
               lastBackupTime:
                 description: |-
                   LastBackupTime is the completion time of the most recent successful
@@ -7656,8 +8176,9 @@ spec:
                   recorded, the site it promoted and that site's GTID set at promotion.
                   Durable: the topology manager restores the failover cooldown and the
                   promotion watermark from it, or from its annotation copies
-                  (bloodraven.shipstream.io/last-failover, last-failover-target and
-                  promotion-gtid-executed) when those are newer, after a restart.
+                  (bloodraven.shipstream.io/last-failover, last-failover-target,
+                  promotion-gtid-executed and failover-sequence) when those are newer,
+                  after a restart.
                 properties:
                   promotionGtidExecuted:
                     description: |-
@@ -7665,6 +8186,18 @@ spec:
                       target at the moment of its promotion, before it began accepting
                       writes. Used for data-loss accounting.
                     type: string
+                  sequence:
+                    description: |-
+                      Sequence is the failover's number. Every promotion takes the next
+                      number above the highest the group's failover records have held, so
+                      two numbered records are ordered by it, not by the clocks of the
+                      operator processes that stamped them. Absent on a record an operator
+                      release from before the field wrote; such a record is ordered by
+                      time.
+                    format: int64
+                    maximum: 9007199254740991
+                    minimum: 0
+                    type: integer
                   target:
                     description: Target is the site the failover promoted.
                     type: string
@@ -7862,8 +8395,10 @@ spec:
                           type: string
                         keySecretName:
                           description: |-
-                            KeySecretName is the immutable, operator-made key snapshot
-                            (mysql-<group>-pitr-key-<h10>); empty for None.
+                            KeySecretName is the immutable, operator-made key snapshot: a
+                            group's mysql-<group>-pitr-key-<h10>, a MysqlStandbyCluster's
+                            msc-<standby>-pitr-key-<h10> (both truncated with a hash suffix when
+                            the owner's name is long); empty for None.
                           maxLength: 253
                           type: string
                         mode:
@@ -8006,8 +8541,22 @@ spec:
                       ClaimBaseline identifies the durable failover record at the grant
                       (the newer of status and the out-of-band record): its time, at
                       second precision, and its target. A re-proof compares those two by
-                      value.
+                      value. Its sequence is the number of the topology manager's record
+                      at the grant: a failover numbered above it was recorded after the
+                      run started.
                     properties:
+                      sequence:
+                        description: |-
+                          Sequence is the failover's number. Every promotion takes the next
+                          number above the highest the group's failover records have held, so
+                          two numbered records are ordered by it, not by the clocks of the
+                          operator processes that stamped them. Absent on a record an operator
+                          release from before the field wrote; such a record is ordered by
+                          time.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       target:
                         description: Target is the site the failover promoted.
                         type: string
@@ -8019,6 +8568,16 @@ spec:
                   claimTime:
                     description: ClaimTime is when the claim was granted.
                     format: date-time
+                    type: string
+                  decidedRequestDigest:
+                    description: |-
+                      DecidedRequestDigest is the SHA-256 (hex) of the planned-failover
+                      request annotation this terminal record decided on: the run's own
+                      request, or one the run refused, still on the group when the record
+                      was written. A later pass removes an annotation with this digest
+                      instead of admitting it as a new request, and clears the field once
+                      the annotation is gone.
+                    maxLength: 64
                     type: string
                   dns:
                     description: DNS records publishing the promoted target.
@@ -8110,6 +8669,31 @@ spec:
                             - ReplicaOfNoOne
                             - Skipped
                             type: string
+                          promotionBaseline:
+                            description: |-
+                              PromotionBaseline is the Dragonfly promotion record
+                              (status.dragonfly.lastPromotion*) when the takeover was intended.
+                              Another record there, for a successful promotion to another site
+                              than the run's target, means Dragonfly has moved since the takeover.
+                              Absent on a record an operator release from before the field wrote;
+                              that record compares lastPromotionTime with completionTime instead.
+                            properties:
+                              sequence:
+                                description: |-
+                                  Sequence is status.dragonfly.lastPromotionSequence; absent for a
+                                  record an operator release from before that field wrote.
+                                format: int64
+                                maximum: 9007199254740991
+                                minimum: 0
+                                type: integer
+                              target:
+                                description: Target is status.dragonfly.lastPromotionTarget.
+                                type: string
+                              time:
+                                description: Time is status.dragonfly.lastPromotionTime.
+                                format: date-time
+                                type: string
+                            type: object
                           state:
                             description: DragonflyTakeoverState is the state of the
                               target Dragonfly's takeover.
@@ -8134,12 +8718,24 @@ spec:
                     description: Drain records the source connection drain.
                     properties:
                       completionTime:
+                        description: CompletionTime is when the drain ended, cleanly
+                          or at its budget.
                         format: date-time
                         type: string
                       remainingConnections:
+                        description: |-
+                          RemainingConnections is how many sessions of the drain's cohort (the
+                          application sessions its first pass found on the fenced source) were
+                          still connected when it ended; sessions that connected later are not
+                          counted. 0 means every cohort session is gone, or the source
+                          restarted. Unset when the last pass could not tell (unknown, never
+                          0). An operator restart takes a new cohort.
                         format: int32
                         type: integer
                       startTime:
+                        description: |-
+                          StartTime is when the drain began. A record that has one keeps it
+                          across operator restarts; the drainTimeout budget runs from it.
                         format: date-time
                         type: string
                     required:
@@ -8222,6 +8818,17 @@ spec:
                       confirmationTime:
                         format: date-time
                         type: string
+                      failoverSequence:
+                        description: |-
+                          FailoverSequence is the number the topology manager gave the run's
+                          failover record (status.lastFailover.sequence) when it recorded the
+                          promotion. A restart that re-applies the run orders it by this
+                          number. Absent on a run an operator release from before the field
+                          recorded.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       intentTime:
                         format: date-time
                         type: string
@@ -8853,6 +9460,35 @@ spec:
                       is being populated.
                     type: string
                 type: object
+              restoreDamage:
+                description: |-
+                  RestoreDamage keeps the primary fenced after a full-instance loader may
+                  have changed its dataset. It survives retries, spec edits and failures.
+                  Durable: keep this record with the offline fence and held peer queue
+                  across backups and CR migrations so automation cannot resume prematurely.
+                properties:
+                  originRunID:
+                    description: OriginRunID is the run whose loader first required
+                      the damage fence.
+                    type: string
+                  runID:
+                    description: RunID is the owning run, which may be a later repair
+                      attempt.
+                    type: string
+                  since:
+                    description: Since is when the original loader was authorized
+                      to start.
+                    format: date-time
+                    type: string
+                  site:
+                    description: Site is the target primary that must remain fenced.
+                    type: string
+                required:
+                - originRunID
+                - runID
+                - since
+                - site
+                type: object
               restoreInPlace:
                 description: |-
                   RestoreInPlace tracks an in-flight or completed in-place restore
@@ -8896,14 +9532,17 @@ spec:
                     type: string
                   confirmTokenUsed:
                     description: |-
-                      ConfirmTokenUsed records the spec.restoreInPlace.confirm value of
-                      the most recent executed restore. Subsequent reconciles ignore
-                      any spec.confirm <= this value; a new restore requires a strictly
-                      greater RFC 3339 timestamp. It carries over unchanged while a newer
-                      request is running and when that request is rejected or cancelled,
-                      and it is kept when spec.restoreInPlace is removed. A run whose Job
-                      disappeared after spec.restoreInPlace was removed (JobLost) may
-                      have executed, so it records that run's confirm (RunConfirm).
+                      ConfirmTokenUsed records the last used spec.restoreInPlace.confirm
+                      value. Subsequent reconciles ignore any spec.confirm <= this value;
+                      a new restore requires a strictly greater RFC 3339 timestamp. A
+                      run's confirm is used when its Job ran or may have run, and also
+                      when the run ended without a Job because it could not use its
+                      source, could not stop its peers after the fence, had its scope
+                      edited or was cancelled by moving confirm back. It carries over
+                      unchanged while a newer request is running and when that request is
+                      refused before it was accepted (an invalid spec, a missing
+                      privilege) or cancelled by removing spec.restoreInPlace or by a
+                      change of the peer set.
                     type: string
                   jobCreating:
                     description: |-
@@ -9181,7 +9820,7 @@ spec:
                       before the restore Job is created is bound into it first, so it is
                       always the confirm the Job runs with. It identifies the run after
                       spec.restoreInPlace is removed. Empty once the run is terminal;
-                      ConfirmTokenUsed then records what executed.
+                      ConfirmTokenUsed then records the last used confirm.
                     type: string
                   runID:
                     description: |-
@@ -9235,6 +9874,14 @@ spec:
                     description: |-
                       ConfirmToken is the spec.restoreInPlace.confirm value of the
                       restore that owns the fence.
+                    type: string
+                  priorEventScheduler:
+                    description: PriorEventScheduler is the runtime event_scheduler
+                      before fencing.
+                    enum:
+                    - "ON"
+                    - "OFF"
+                    - DISABLED
                     type: string
                   priorOfflineMode:
                     description: |-
@@ -9485,8 +10132,29 @@ spec:
                       format: int64
                       type: integer
                     gtidExecuted:
-                      description: GtidExecuted is the GTID executed set (populated
-                        when replication status is enriched).
+                      description: |-
+                        GtidExecuted is the site's executed GTID set, sampled at the poll
+                        that last set lastSeenTime: Executed_Gtid_Set from SHOW REPLICA
+                        STATUS on a follower, @@global.gtid_executed on a site without a
+                        replication channel (the active site included). It is written with
+                        the other topology fields, when the topology changes, not on every
+                        poll, so it can be older than the site's current set. Every
+                        transaction the site had committed before lastSeenTime is in it.
+                        Empty when that poll's read of the site failed or had not answered
+                        when status was written.
+                      type: string
+                    lastProbeAnswer:
+                      description: |-
+                        LastProbeAnswer is what the site answered the operator's latest
+                        successful probe: ReadOnly or Writable. A probe that fails leaves
+                        it unchanged, so an Unreachable site shows what it last answered,
+                        and a site that answers writable shows Writable before the
+                        recoveryThreshold debounce publishes the state. It is kept while no
+                        operator process has had an answer from the site. Empty until the
+                        operator has had one.
+                      enum:
+                      - ReadOnly
+                      - Writable
                       type: string
                     lastSeenTime:
                       description: LastSeenTime is the last time this site was successfully
@@ -9566,11 +10234,28 @@ spec:
                       - Unknown
                       - NotApplicable
                       type: string
+                    replicationError:
+                      description: |-
+                        ReplicationError is the last error the site's replica status
+                        reported (Last_IO_Error or Last_SQL_Error), at most 512 bytes. It is
+                        written with the other topology fields, the same write that reports
+                        it in the Degraded condition (ReplicationError), and is empty when
+                        the site reported none or its replica status was not read.
+                      maxLength: 512
+                      type: string
                     secondsBehindSource:
                       description: SecondsBehindSource is the replication lag in seconds
                         (populated when replication status is enriched).
                       format: int64
                       type: integer
+                    serverUUID:
+                      description: |-
+                        ServerUUID is the @@server_uuid the site last reported to the
+                        operator's poll. A clone gives the site a new one; it is kept
+                        while the site cannot be read. Empty until the operator has read
+                        the site.
+                      maxLength: 64
+                      type: string
                     sourceConvergenceReason:
                       description: |-
                         SourceConvergenceReason is a stable machine-readable explanation of
@@ -9579,6 +10264,7 @@ spec:
                       - DirectSource
                       - SourceMismatch
                       - ProbeFailed
+                      - ActiveProbeFailed
                       - MutationFailed
                       - GTIDDiverged
                       - RestorePeerHold
@@ -9732,6 +10418,89 @@ spec:
                 format: int64
                 minimum: 0
                 type: integer
+              topologyProblems:
+                description: |-
+                  TopologyProblems attributes every cause behind the Degraded,
+                  RecoveryPending and Bootstrapping conditions to the site it belongs
+                  to, or to the whole group, including causes a higher-ranked reason
+                  hides in a condition. The topology manager writes it in the same
+                  status write as those conditions and binds it to them with a digest.
+                  Absent until the first status write of an operator that writes it.
+                  The conditions stay the human summary and keep their ranking.
+                properties:
+                  digest:
+                    description: |-
+                      Digest is a SHA-256 over this block's items and the status fields
+                      they describe: activeSite, topologyGeneration, status.sites,
+                      status.bootstrapFailure and the Ready, Degraded, RecoveryPending and
+                      Bootstrapping conditions (type, status, reason, message and
+                      observedGeneration). A write that changes any of those without
+                      writing this block (an operator from before it, the bootstrap-only
+                      condition write) leaves a digest that no longer matches, and the
+                      attribution is then unknown.
+                    maxLength: 71
+                    type: string
+                  items:
+                    description: |-
+                      Items lists every cause, sorted by condition, site and reason. An
+                      empty list with a matching digest says that nothing stands.
+                    items:
+                      description: TopologyProblem is one cause behind a topology
+                        condition.
+                      properties:
+                        condition:
+                          description: |-
+                            Condition is the condition the cause belongs to: Degraded,
+                            RecoveryPending or Bootstrapping.
+                          enum:
+                          - Degraded
+                          - RecoveryPending
+                          - Bootstrapping
+                          type: string
+                        reason:
+                          description: |-
+                            Reason is the reason the condition carries when this cause is the
+                            highest-ranked one.
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        site:
+                          description: |-
+                            Site is the site the cause belongs to. Empty for a cause of the
+                            whole group (a topology alert, a refusal, a fence that protects the
+                            primary, a clone that failed before it chose a target).
+                          maxLength: 63
+                          type: string
+                      required:
+                      - condition
+                      - reason
+                      type: object
+                    maxItems: 200
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  observedGeneration:
+                    description: |-
+                      ObservedGeneration is the .metadata.generation the topology manager
+                      had applied when it wrote the block: the observedGeneration of the
+                      conditions it attributes.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  truncated:
+                    description: |-
+                      Truncated says that more causes stood than items holds: the
+                      attribution is incomplete.
+                    type: boolean
+                  version:
+                    description: Version is the layout of this block and of what Digest
+                      covers.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                required:
+                - digest
+                - version
+                type: object
               updatePhase:
                 description: |-
                   UpdatePhase is the current phase of an ordered update. Absent when
@@ -10124,16 +10893,24 @@ spec:
                         type: object
                     type: object
                   image:
-                    default: container-registry.oracle.com/mysql/community-server:9.7
+                    default: mysql:9.7
                     description: |-
                       Image is the container image containing mysqlsh. It must include
                       util.dumpInstance() and util.loadDump() with native S3 support
                       (mysqlsh 8.0.32+). Defaults to DefaultBackupImage; production
                       deployments should always pin a full major.minor tag here and
-                      avoid floating tags.
+                      avoid floating tags. The image must run on the architecture of the
+                      nodes the Jobs land on; the default is multi-arch.
                     type: string
                   imagePullSecrets:
-                    description: ImagePullSecrets for the backup image. Keyed by name.
+                    description: |-
+                      ImagePullSecrets for every Job and CronJob the operator runs for the
+                      group: backups, restores, verifications, the PITR archive check,
+                      artifact cleanup and the schedule triggers. They run the backup image
+                      and the operator image, so the list must grant access to both when
+                      either comes from a private registry. A non-empty list replaces the
+                      pull Secrets of the pods' ServiceAccount. The MySQL pods use
+                      spec.imagePullSecrets. Keyed by name.
                     items:
                       description: |-
                         LocalObjectReference contains enough information to let you locate the
@@ -10193,6 +10970,17 @@ spec:
                           Enabled turns binlog archival on or off. Omitting spec.backup.pitr
                           entirely is equivalent to Enabled=false.
                         type: boolean
+                      maxBinlogAge:
+                        description: |-
+                          MaxBinlogAge optionally rotates a writable primary's active binlog
+                          once its opening event is at least this old. Omit to disable periodic
+                          rotation. Rotation does not guarantee archive or restore coverage.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: maxBinlogAge must be between 1m and 168h
+                          rule: duration(self) >= duration('1m') && duration(self)
+                            <= duration('168h')
                       maxBinlogSize:
                         default: 100M
                         description: |-
@@ -10675,7 +11463,7 @@ spec:
                                 subPath:
                                   description: |-
                                     SubPath inside the PVC to use. Each backup lands under
-                                    "<subPath>/<mysqlbackup-name>/".
+                                    "<subPath>/ns_<namespace>/<mysqlbackup-name>/".
                                     A ".." segment is rejected so the path cannot leave the PVC.
                                   maxLength: 512
                                   pattern: ^/*((?:[^/.][^/]*|\.|\.[^/.][^/]*|\.\.[^/]+)/+)*(?:[^/.][^/]*|\.|\.[^/.][^/]*|\.\.[^/]+)?$
@@ -10727,8 +11515,8 @@ spec:
                                 prefix:
                                   description: |-
                                     Prefix is the object-name prefix inside the bucket. Each backup
-                                    lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                                    "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                                    lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                                    archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                                     segments ("a//b") and "." or ".." segments are refused: the dump
                                     writer keeps a prefix as written, while the archive and every reader
                                     (standby discovery, dump-meta) resolve it as a path, so such a
@@ -10762,6 +11550,14 @@ spec:
                               match type
                             rule: (self.type == 'S3' && has(self.s3) && !has(self.pvc))
                               || (self.type == 'PVC' && has(self.pvc) && !has(self.s3))
+                          - message: 'the last segment of s3.prefix must not start
+                              with ns_: ns_<namespace> directories under the prefix
+                              hold each namespace''s dumps'
+                            rule: '!has(self.s3) || !has(self.s3.prefix) || !self.s3.prefix.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
+                          - message: 'the last segment of pvc.subPath must not start
+                              with ns_: ns_<namespace> directories under the subPath
+                              hold each namespace''s dumps'
+                            rule: '!has(self.pvc) || !has(self.pvc.subPath) || !self.pvc.subPath.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
                           - message: 'pvc.provisioned is immutable and cannot be added
                               or removed, also by changing storage.type: the operator
                               applies it only when it creates the claim; add a profile
@@ -11487,6 +12283,43 @@ spec:
                     type: string
                 required:
                 - operatorSecretName
+                type: object
+              deployment:
+                description: |-
+                  Deployment configures how the deployment API (/deploy/v1) admits
+                  coordination for this group. Omitted keeps the defaults of every
+                  field.
+                properties:
+                  admitDuringNonActiveRecovery:
+                    description: |-
+                      AdmitDuringNonActiveRecovery keeps the group stable for the
+                      deployment API, so it grants new leases, while the only recovery in
+                      the group is that of sites other than the active site and is their
+                      own: an unreachable replica, a replica that does not replicate or
+                      whose source correction failed, an old primary waiting for its
+                      reclone or being reattached, or a site that lost transactions the
+                      active site still holds. Every default per-site check runs on every
+                      site, and a site is waived only when each check it fails is one of
+                      these and its latest probe answered read-only. Anything else that
+                      makes the group unstable still refuses: a planned failover, an
+                      ordered update, a restore and its peer reclones, a Dragonfly upgrade
+                      or Dragonfly problem, a clone in progress (the reclone itself) or
+                      one that failed, a writable, unclassified or writable-answering
+                      non-active site, a source correction the operator holds back itself
+                      or that failed on the active site, a topology change not yet
+                      persisted or observed, and any recovery or divergence on the active
+                      site. The deployment API lists the waived sites in
+                      nonActiveRecovery. The policy changes deployment admission only (GET
+                      and grants), not failover, promotion or the paced rollout, and
+                      changing it does not revoke a held lease.
+
+                      The cost is redundancy: schema changes then run while the waived
+                      sites are behind or unavailable. If the active site fails meanwhile,
+                      emergency failover can still promote a waived read-only site, which
+                      lacks the deployment's changes and every write it missed. DDL can
+                      also make a later replay of a divergent site's transactions fail.
+                      Default: false (any site's recovery makes the group unstable).
+                    type: boolean
                 type: object
               dns:
                 description: DNS configures the external DNS record managed via the
@@ -12287,6 +13120,7 @@ spec:
                           this false leaves table and column names in plaintext on disk.
                           Default true. The statement reuses the existing master key, so it
                           is safe to run against a sealed (read-only) keyring.
+                          A change rolls every site, as the sidecar reads it at start.
                         type: boolean
                       tables:
                         default: true
@@ -12402,6 +13236,8 @@ spec:
                 description: |-
                   ExtraContainers are additional containers injected into every MySQL pod.
                   Useful for exporters, log shippers, or other sidecars. Keyed by name.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -13989,6 +14825,8 @@ spec:
                 description: |-
                   ExtraInitContainers are additional init containers injected into every MySQL pod.
                   These run after the operator's built-in init container. Keyed by name.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -15627,6 +16465,41 @@ spec:
                 default: mysql:9.7
                 description: 'Image is the MySQL container image. Default: mysql:9.7'
                 type: string
+              imagePullSecrets:
+                description: |-
+                  ImagePullSecrets are the pull Secrets of the MySQL pods, in the
+                  group's namespace. They apply to every image those pods run: image
+                  (also run by the init and keyring-init containers), the sidecar, and
+                  extraContainers and extraInitContainers. A non-empty list replaces
+                  the pull Secrets of the pods' ServiceAccount (the namespace's
+                  default), as in any pod, so it must cover every registry the pods
+                  pull from. The group's Jobs and CronJobs use
+                  spec.backup.imagePullSecrets instead. Order does not matter. A change
+                  rolls the sites. Keyed by name; a name must not be empty.
+                items:
+                  description: |-
+                    LocalObjectReference contains enough information to let you locate the
+                    referenced object inside the same namespace.
+                  properties:
+                    name:
+                      default: ""
+                      description: |-
+                        Name of the referent.
+                        This field is effectively required, but due to backwards compatibility is
+                        allowed to be empty. Instances of this type with an empty value here are
+                        almost certainly wrong.
+                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      type: string
+                  type: object
+                  x-kubernetes-map-type: atomic
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+                x-kubernetes-validations:
+                - message: spec.imagePullSecrets[].name must not be empty
+                  rule: self.all(s, size(s.name) > 0)
               initFromBackup:
                 description: |-
                   InitFromBackup, when set, gates normal bootstrap on a one-shot
@@ -15858,8 +16731,8 @@ spec:
                           prefix:
                             description: |-
                               Prefix is the object-name prefix inside the bucket. Each backup
-                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                              archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                               segments ("a//b") and "." or ".." segments are refused: the dump
                               writer keeps a prefix as written, while the archive and every reader
                               (standby discovery, dump-meta) resolve it as a path, so such a
@@ -15934,10 +16807,14 @@ spec:
                     description: |-
                       DrainTimeout bounds the time the source primary has to shed
                       active application connections after super_read_only=ON is set.
-                      During this window the reconciler repeatedly calls
-                      KillAppConnections; if any connections remain after the timeout
-                      the state machine proceeds anyway so a stuck client cannot block
-                      a planned switchover indefinitely. Default: 30s. Bounds: 1s to 10m.
+                      During this window the run drains the cohort of application
+                      sessions its first drain pass found on the fenced source: each
+                      pass kills the cohort sessions still connected, and the drain ends
+                      once none remains. Sessions that connect later, Bloodraven's own
+                      and server threads are not in the cohort. If cohort sessions remain
+                      after the timeout the state machine proceeds anyway so a stuck
+                      client cannot block a planned switchover indefinitely. Default: 30s.
+                      Bounds: 1s to 10m.
                     maxLength: 64
                     type: string
                     x-kubernetes-validations:
@@ -15981,6 +16858,8 @@ spec:
                 description: |-
                   PodAnnotations are additional annotations applied to every MySQL pod managed by this failover group.
                   These are merged with the operator's required annotations; operator annotations take precedence on conflict.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 type: object
               podLabels:
                 additionalProperties:
@@ -15988,6 +16867,8 @@ spec:
                 description: |-
                   PodLabels are additional labels applied to every MySQL pod managed by this failover group.
                   These are merged with the operator's required labels; operator labels take precedence on conflict.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 type: object
               podSecurityContext:
                 description: |-
@@ -16466,8 +17347,8 @@ spec:
                           prefix:
                             description: |-
                               Prefix is the object-name prefix inside the bucket. Each backup
-                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                              archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                               segments ("a//b") and "." or ".." segments are refused: the dump
                               writer keeps a prefix as written, while the archive and every reader
                               (standby discovery, dump-meta) resolve it as a path, so such a
@@ -16550,6 +17431,8 @@ spec:
                     description: |-
                       LeaseTimeout is how long before a sidecar lease expires. Default: 20s.
                       Bounds: 3s to 10m, and at least 3x PeerCheckInterval.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 64
                     type: string
                     x-kubernetes-validations:
@@ -16562,6 +17445,8 @@ spec:
                       auxiliary endpoint, which the sidecar calls for its startup
                       active-site check and the PITR retention cutoff. When empty, the
                       operator uses its configured default auxiliary Service address.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 253
                     pattern: ^[A-Za-z0-9.-]+:[0-9]{1,5}$
                     type: string
@@ -16570,6 +17455,8 @@ spec:
                     description: |-
                       PeerCheckInterval is how often the sidecar checks its peer. Default: 5s.
                       Bounds: 1s to 1m.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 64
                     type: string
                     x-kubernetes-validations:
@@ -16921,9 +17808,14 @@ spec:
                       rule: self.all(x, self.filter(y, y == x).size() == 1)
                 type: object
               terminationGracePeriodSeconds:
-                default: 60
-                description: 'TerminationGracePeriodSeconds is the grace period for
-                  MySQL container shutdown. Default: 60'
+                default: 600
+                description: |-
+                  TerminationGracePeriodSeconds is the grace period for MySQL container shutdown.
+                  Default: 600 (groups created while the default was 60 store 60 and keep it
+                  until the field is set). It is a maximum, not a delay: mysqld exits as soon as its
+                  shutdown flush ends; the cost is that a hung mysqld is killed later.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 format: int64
                 minimum: 1
                 type: integer
@@ -17020,7 +17912,9 @@ spec:
                 description: |-
                   ActiveSite is the name of the site currently acting as primary (writable).
                   Durable: the topology manager restores it after a restart, before it
-                  has observed the sites.
+                  has observed the sites. If status is lost while failover history remains,
+                  the UID-scoped awaiting-primary-observation annotation holds automatic
+                  promotion until a unique writable primary candidate is observed.
                 type: string
               backupSchedules:
                 description: |-
@@ -17096,6 +17990,131 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              binlogSeal:
+                description: BinlogSeal holds the durable on-demand PITR seal receipt
+                  and rotation throttle.
+                properties:
+                  lastAttemptAt:
+                    description: LastAttemptAt throttles attempts across operator
+                      restarts.
+                    format: date-time
+                    type: string
+                  request:
+                    description: Request is retained after removing the annotation
+                      or disabling PITR.
+                    properties:
+                      archiveID:
+                        maxLength: 64
+                        type: string
+                      completedAt:
+                        format: date-time
+                        type: string
+                      contentID:
+                        description: ContentID is the verified archive object's content
+                          identity.
+                        maxLength: 64
+                        type: string
+                      destination:
+                        maxLength: 4096
+                        type: string
+                      failoverSequence:
+                        description: FailoverSequence also detects promotions that
+                          retain the same active site.
+                        format: int64
+                        type: integer
+                      file:
+                        maxLength: 255
+                        type: string
+                      fileToken:
+                        description: FileToken associates the sealed file with the
+                          earlier active-file observation.
+                        maxLength: 128
+                        type: string
+                      generation:
+                        format: int64
+                        type: integer
+                      id:
+                        maxLength: 36
+                        type: string
+                      keyRevision:
+                        maxLength: 253
+                        type: string
+                      lastEventTime:
+                        description: LastEventTime is the file's last event timestamp.
+                          It does not certify a restore target.
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 256
+                        type: string
+                      phase:
+                        enum:
+                        - Pending
+                        - Rotating
+                        - AwaitingArchive
+                        - Succeeded
+                        - Failed
+                        type: string
+                      serverUUID:
+                        maxLength: 64
+                        type: string
+                      site:
+                        maxLength: 253
+                        type: string
+                      startedAt:
+                        format: date-time
+                        type: string
+                      topologyGeneration:
+                        format: int64
+                        type: integer
+                    required:
+                    - id
+                    - phase
+                    - startedAt
+                    type: object
+                type: object
+              bootstrapFailure:
+                description: |-
+                  BootstrapFailure is the clone (fresh-deploy bootstrap, reclone or
+                  auto-clone) that failed last, while its failure stands: its target
+                  has neither replicated nor been the writable primary since, and no
+                  later clone has started. Absent otherwise.
+                  Durable: a restarted operator restores the failure from it, so
+                  Degraded and Bootstrapping keep reporting BootstrapFailed for the
+                  same target.
+                properties:
+                  failedAt:
+                    description: FailedAt is when the clone failed.
+                    format: date-time
+                    type: string
+                  message:
+                    description: Message is the clone's error, at most 1024 bytes.
+                    maxLength: 1024
+                    type: string
+                  serverUUID:
+                    description: |-
+                      ServerUUID is the target's server_uuid as the failed attempt last
+                      knew it: the one a clone the attempt installed gave the target, when
+                      the attempt failed after the clone. A failed clone keeps the
+                      target's; a site that later reports another one was cloned or
+                      rebuilt since, and the failure no longer stands. Empty when the
+                      attempt could not know it; such a failure ends only when the target
+                      replicates, becomes the primary, or a new clone starts.
+                    maxLength: 64
+                    type: string
+                  site:
+                    description: |-
+                      Site is the clone's target. Empty when the clone failed before it
+                      chose one.
+                    maxLength: 63
+                    type: string
+                  source:
+                    description: |-
+                      Source is what started the clone: fresh-deploy, reclone or
+                      auto-clone.
+                    maxLength: 32
+                    type: string
+                type: object
               conditions:
                 description: Conditions represent the latest available observations.
                 items:
@@ -17176,6 +18195,18 @@ spec:
                       this field, and sites can run different images while an upgrade
                       runs or after one stopped part way (status.dragonfly.upgrade).
                     type: string
+                  lastPromotionSequence:
+                    description: |-
+                      LastPromotionSequence is the number of the promotion attempt
+                      lastPromotionTime and lastPromotionTarget describe. Every attempt
+                      the operator records takes the stored number plus one, in a write
+                      conditioned on the stored one, so the records are ordered without
+                      comparing the clocks of the operator processes that wrote them.
+                      Absent on a record an operator release from before the field wrote.
+                    format: int64
+                    maximum: 9007199254740991
+                    minimum: 0
+                    type: integer
                   lastPromotionTarget:
                     description: |-
                       LastPromotionTarget is the site promoted in the most recent
@@ -17317,6 +18348,53 @@ spec:
                         description: CompletionTime is set on Succeeded or Failed.
                         format: date-time
                         type: string
+                      failoverBaseline:
+                        description: |-
+                          FailoverBaseline identifies the failover record (the newer of
+                          status.lastFailover and the out-of-band annotations) when the run
+                          started; without a time and a target, there was none. A record with
+                          the sequence failoverSequence is the one the run started with only
+                          when it is this record: two operator processes that each missed the
+                          other's record can give two failovers the same sequence, and a
+                          record with that sequence, another time or target and another site
+                          than activeSite is then neither before nor after the run by its
+                          number. The run changes nothing in Dragonfly while that lasts
+                          (until the topology manager names the active site or renumbers its
+                          record). Absent on a run an operator release from before the field
+                          started; that run compares such a record's time with startTime.
+                        properties:
+                          sequence:
+                            description: |-
+                              Sequence is the failover's number. Every promotion takes the next
+                              number above the highest the group's failover records have held, so
+                              two numbered records are ordered by it, not by the clocks of the
+                              operator processes that stamped them. Absent on a record an operator
+                              release from before the field wrote; such a record is ordered by
+                              time.
+                            format: int64
+                            maximum: 9007199254740991
+                            minimum: 0
+                            type: integer
+                          target:
+                            description: Target is the site the failover promoted.
+                            type: string
+                          time:
+                            description: Time is when the failover was recorded.
+                            format: date-time
+                            type: string
+                        type: object
+                      failoverSequence:
+                        description: |-
+                          FailoverSequence is the highest failover record sequence either
+                          durable copy held when the run started (0: none). A failover
+                          record with a higher sequence that names another site than
+                          activeSite supersedes the run. Absent on a run an operator release
+                          from before the field started; that run compares the record's time
+                          with startTime instead.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       message:
                         description: Message is a human-readable status line.
                         type: string
@@ -17331,6 +18409,31 @@ spec:
                         - Succeeded
                         - Failed
                         type: string
+                      promotionBaseline:
+                        description: |-
+                          PromotionBaseline is the Dragonfly promotion record
+                          (status.dragonfly.lastPromotion*) when the run started. Another
+                          record there, for a successful promotion to another site than
+                          activeSite, supersedes the run. Absent on a run an operator release
+                          from before the field started; that run compares lastPromotionTime
+                          with startTime instead.
+                        properties:
+                          sequence:
+                            description: |-
+                              Sequence is status.dragonfly.lastPromotionSequence; absent for a
+                              record an operator release from before that field wrote.
+                            format: int64
+                            maximum: 9007199254740991
+                            minimum: 0
+                            type: integer
+                          target:
+                            description: Target is status.dragonfly.lastPromotionTarget.
+                            type: string
+                          time:
+                            description: Time is status.dragonfly.lastPromotionTime.
+                            format: date-time
+                            type: string
+                        type: object
                       reason:
                         description: Reason is a machine-readable terminal reason.
                         maxLength: 1024
@@ -17469,6 +18572,43 @@ spec:
                           - Sealed
                           - Failed
                           type: string
+                        rotationBaseline:
+                          description: |-
+                            RotationBaseline is what an admin keyring rotation of this site
+                            started from. Set when the rotation is admitted, kept through
+                            Escrowed and any return to Unsealed, cleared when the site is
+                            Sealed again. The rotation is proven by an InnoDB master key of the
+                            site's own server that is not in it.
+                          properties:
+                            escrowSecret:
+                              description: EscrowSecret is the escrow Secret the keys
+                                were read from.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            innodbKeys:
+                              description: |-
+                                InnoDBKeys are the InnoDB master key data_ids
+                                (INNODBKey-<server_uuid>-<id>) that escrow held: all of them, or,
+                                when ServerUUID is set, only that server identity's.
+                              items:
+                                maxLength: 128
+                                type: string
+                              maxItems: 4096
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            serverUUID:
+                              description: |-
+                                ServerUUID, when set, is the server identity whose keys InnoDBKeys
+                                holds: the escrow held more InnoDB master keys than InnoDBKeys can
+                                list, so only that identity's were recorded. The rotation is then
+                                proven by a key of that identity (or of the server's identity now,
+                                when the sidecar reports it) outside InnoDBKeys.
+                              maxLength: 36
+                              type: string
+                          required:
+                          - escrowSecret
+                          type: object
                         unsealReason:
                           description: |-
                             UnsealReason records why the site is unsealed. Empty when the site
@@ -17493,6 +18633,155 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+              fenceGate:
+                description: |-
+                  FenceGate is the operator's durable record for the emergency
+                  failover's fence gate and the primary re-assert: the last unique
+                  writable primary pod, the longest fence timing a sidecar of the group
+                  may still run, and the pods whose sidecar reported a fence failure.
+                  Durable: losing lastPrimary leaves a self-fenced primary for a human
+                  after an operator outage; losing sidecarTiming lets a restarted
+                  operator wait a shorter lease than a running sidecar holds; losing a
+                  fence failure lets a failover promote past a writable old primary.
+                properties:
+                  lastPrimary:
+                    description: |-
+                      LastPrimary is the last pod the operator saw as the group's unique
+                      writable primary. NoPrimary never clears it. Written by the topology
+                      merge.
+                    properties:
+                      observedAt:
+                        description: |-
+                          ObservedAt is when the operator last saw that pod writable as the
+                          unique primary.
+                        format: date-time
+                        type: string
+                      pod:
+                        description: |-
+                          Pod is the primary's pod (its MySQL @@hostname). Empty when the
+                          hostname did not name one pod.
+                        maxLength: 253
+                        type: string
+                      site:
+                        description: Site is the primary's site.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                    required:
+                    - observedAt
+                    - site
+                    type: object
+                  sidecarTiming:
+                    description: |-
+                      SidecarTiming is the longest fence timing, and the narrowest peer
+                      set, a sidecar of the group may still run. Written by the group
+                      reconciler only: raised before it writes a sidecar template that
+                      changes them and when a pod reports a longer timing, and lowered to
+                      the spec once every pod runs the current template and reported fence
+                      protocol 3 itself.
+                    properties:
+                      leaseTimeout:
+                        description: LeaseTimeout is the longest operator lease a
+                          sidecar may run with.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: fenceGate.sidecarTiming.leaseTimeout must be between
+                            0s and 10m
+                          rule: duration(self) >= duration('0s') && duration(self)
+                            <= duration('10m')
+                      legacyPossible:
+                        description: |-
+                          LegacyPossible is true while a pod of the group may still run a
+                          sidecar without the operator lease (v1.10.0 or older). While it is
+                          true the lease rule and the unheard-pod bound never prove an old
+                          primary fenced: an emergency failover past it is promoted on the
+                          labelled legacy path, on its pods' own evidence (early) or at the
+                          legacy deadline (unproven). Set when the record is initialised and
+                          again on positive evidence of such a sidecar; cleared only when the
+                          record is lowered to the spec.
+                        type: boolean
+                      peerCheckInterval:
+                        description: |-
+                          PeerCheckInterval is the longest peer check interval a sidecar may
+                          run with.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: fenceGate.sidecarTiming.peerCheckInterval must
+                            be between 0s and 1m
+                          rule: duration(self) >= duration('0s') && duration(self)
+                            <= duration('1m')
+                      peers:
+                        description: Peers is the most peer sidecars a sidecar may
+                          ping.
+                        format: int32
+                        maximum: 15
+                        minimum: 0
+                        type: integer
+                      settledSpecHash:
+                        description: |-
+                          SettledSpecHash is the spec hash every pod of the group ran (each
+                          site's, combined in site order) when the record was last lowered to
+                          the spec. Empty while a rollout that changes the timing runs, and
+                          after LegacyPossible was set again.
+                        type: string
+                      updatedAt:
+                        description: UpdatedAt is when the record last changed.
+                        format: date-time
+                        type: string
+                      witnessSites:
+                        description: |-
+                          WitnessSites are the sites every sidecar template that may still run
+                          pings. Only their sidecars can vouch that an old primary's lease is
+                          no longer extended by a peer's attestation.
+                        items:
+                          type: string
+                        maxItems: 16
+                        type: array
+                    required:
+                    - leaseTimeout
+                    - peerCheckInterval
+                    - peers
+                    - updatedAt
+                    type: object
+                  unresolvedFenceFailures:
+                    description: |-
+                      UnresolvedFenceFailures are pods whose sidecar reported that it could
+                      neither set super_read_only nor kill mysqld, with no later proof of
+                      the same pod. Each blocks every emergency promotion past its site.
+                      Written by the topology merge; cleared by a later proof of the pod, or
+                      by an administrator who confirmed the pod's mysqld is gone. At most 32
+                      are recorded; the operator keeps blocking on any it could not record.
+                    items:
+                      description: |-
+                        PodFenceFailure is a pod whose sidecar reported that it could neither
+                        set super_read_only nor kill mysqld.
+                      properties:
+                        pod:
+                          description: Pod is the pod's name.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        reportedAt:
+                          description: |-
+                            ReportedAt is when the failure was last reported, rounded up to the
+                            minute.
+                          format: date-time
+                          type: string
+                        site:
+                          description: Site is the pod's site.
+                          maxLength: 63
+                          minLength: 1
+                          type: string
+                      required:
+                      - pod
+                      - reportedAt
+                      - site
+                      type: object
+                    maxItems: 32
+                    type: array
+                type: object
               lastBackupTime:
                 description: |-
                   LastBackupTime is the completion time of the most recent successful
@@ -17506,8 +18795,9 @@ spec:
                   recorded, the site it promoted and that site's GTID set at promotion.
                   Durable: the topology manager restores the failover cooldown and the
                   promotion watermark from it, or from its annotation copies
-                  (bloodraven.shipstream.io/last-failover, last-failover-target and
-                  promotion-gtid-executed) when those are newer, after a restart.
+                  (bloodraven.shipstream.io/last-failover, last-failover-target,
+                  promotion-gtid-executed and failover-sequence) when those are newer,
+                  after a restart.
                 properties:
                   promotionGtidExecuted:
                     description: |-
@@ -17515,6 +18805,18 @@ spec:
                       target at the moment of its promotion, before it began accepting
                       writes. Used for data-loss accounting.
                     type: string
+                  sequence:
+                    description: |-
+                      Sequence is the failover's number. Every promotion takes the next
+                      number above the highest the group's failover records have held, so
+                      two numbered records are ordered by it, not by the clocks of the
+                      operator processes that stamped them. Absent on a record an operator
+                      release from before the field wrote; such a record is ordered by
+                      time.
+                    format: int64
+                    maximum: 9007199254740991
+                    minimum: 0
+                    type: integer
                   target:
                     description: Target is the site the failover promoted.
                     type: string
@@ -17712,8 +19014,10 @@ spec:
                           type: string
                         keySecretName:
                           description: |-
-                            KeySecretName is the immutable, operator-made key snapshot
-                            (mysql-<group>-pitr-key-<h10>); empty for None.
+                            KeySecretName is the immutable, operator-made key snapshot: a
+                            group's mysql-<group>-pitr-key-<h10>, a MysqlStandbyCluster's
+                            msc-<standby>-pitr-key-<h10> (both truncated with a hash suffix when
+                            the owner's name is long); empty for None.
                           maxLength: 253
                           type: string
                         mode:
@@ -17856,8 +19160,22 @@ spec:
                       ClaimBaseline identifies the durable failover record at the grant
                       (the newer of status and the out-of-band record): its time, at
                       second precision, and its target. A re-proof compares those two by
-                      value.
+                      value. Its sequence is the number of the topology manager's record
+                      at the grant: a failover numbered above it was recorded after the
+                      run started.
                     properties:
+                      sequence:
+                        description: |-
+                          Sequence is the failover's number. Every promotion takes the next
+                          number above the highest the group's failover records have held, so
+                          two numbered records are ordered by it, not by the clocks of the
+                          operator processes that stamped them. Absent on a record an operator
+                          release from before the field wrote; such a record is ordered by
+                          time.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       target:
                         description: Target is the site the failover promoted.
                         type: string
@@ -17869,6 +19187,16 @@ spec:
                   claimTime:
                     description: ClaimTime is when the claim was granted.
                     format: date-time
+                    type: string
+                  decidedRequestDigest:
+                    description: |-
+                      DecidedRequestDigest is the SHA-256 (hex) of the planned-failover
+                      request annotation this terminal record decided on: the run's own
+                      request, or one the run refused, still on the group when the record
+                      was written. A later pass removes an annotation with this digest
+                      instead of admitting it as a new request, and clears the field once
+                      the annotation is gone.
+                    maxLength: 64
                     type: string
                   dns:
                     description: DNS records publishing the promoted target.
@@ -17960,6 +19288,31 @@ spec:
                             - ReplicaOfNoOne
                             - Skipped
                             type: string
+                          promotionBaseline:
+                            description: |-
+                              PromotionBaseline is the Dragonfly promotion record
+                              (status.dragonfly.lastPromotion*) when the takeover was intended.
+                              Another record there, for a successful promotion to another site
+                              than the run's target, means Dragonfly has moved since the takeover.
+                              Absent on a record an operator release from before the field wrote;
+                              that record compares lastPromotionTime with completionTime instead.
+                            properties:
+                              sequence:
+                                description: |-
+                                  Sequence is status.dragonfly.lastPromotionSequence; absent for a
+                                  record an operator release from before that field wrote.
+                                format: int64
+                                maximum: 9007199254740991
+                                minimum: 0
+                                type: integer
+                              target:
+                                description: Target is status.dragonfly.lastPromotionTarget.
+                                type: string
+                              time:
+                                description: Time is status.dragonfly.lastPromotionTime.
+                                format: date-time
+                                type: string
+                            type: object
                           state:
                             description: DragonflyTakeoverState is the state of the
                               target Dragonfly's takeover.
@@ -17984,12 +19337,24 @@ spec:
                     description: Drain records the source connection drain.
                     properties:
                       completionTime:
+                        description: CompletionTime is when the drain ended, cleanly
+                          or at its budget.
                         format: date-time
                         type: string
                       remainingConnections:
+                        description: |-
+                          RemainingConnections is how many sessions of the drain's cohort (the
+                          application sessions its first pass found on the fenced source) were
+                          still connected when it ended; sessions that connected later are not
+                          counted. 0 means every cohort session is gone, or the source
+                          restarted. Unset when the last pass could not tell (unknown, never
+                          0). An operator restart takes a new cohort.
                         format: int32
                         type: integer
                       startTime:
+                        description: |-
+                          StartTime is when the drain began. A record that has one keeps it
+                          across operator restarts; the drainTimeout budget runs from it.
                         format: date-time
                         type: string
                     required:
@@ -18072,6 +19437,17 @@ spec:
                       confirmationTime:
                         format: date-time
                         type: string
+                      failoverSequence:
+                        description: |-
+                          FailoverSequence is the number the topology manager gave the run's
+                          failover record (status.lastFailover.sequence) when it recorded the
+                          promotion. A restart that re-applies the run orders it by this
+                          number. Absent on a run an operator release from before the field
+                          recorded.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       intentTime:
                         format: date-time
                         type: string
@@ -18703,6 +20079,35 @@ spec:
                       is being populated.
                     type: string
                 type: object
+              restoreDamage:
+                description: |-
+                  RestoreDamage keeps the primary fenced after a full-instance loader may
+                  have changed its dataset. It survives retries, spec edits and failures.
+                  Durable: keep this record with the offline fence and held peer queue
+                  across backups and CR migrations so automation cannot resume prematurely.
+                properties:
+                  originRunID:
+                    description: OriginRunID is the run whose loader first required
+                      the damage fence.
+                    type: string
+                  runID:
+                    description: RunID is the owning run, which may be a later repair
+                      attempt.
+                    type: string
+                  since:
+                    description: Since is when the original loader was authorized
+                      to start.
+                    format: date-time
+                    type: string
+                  site:
+                    description: Site is the target primary that must remain fenced.
+                    type: string
+                required:
+                - originRunID
+                - runID
+                - since
+                - site
+                type: object
               restoreInPlace:
                 description: |-
                   RestoreInPlace tracks an in-flight or completed in-place restore
@@ -18746,14 +20151,17 @@ spec:
                     type: string
                   confirmTokenUsed:
                     description: |-
-                      ConfirmTokenUsed records the spec.restoreInPlace.confirm value of
-                      the most recent executed restore. Subsequent reconciles ignore
-                      any spec.confirm <= this value; a new restore requires a strictly
-                      greater RFC 3339 timestamp. It carries over unchanged while a newer
-                      request is running and when that request is rejected or cancelled,
-                      and it is kept when spec.restoreInPlace is removed. A run whose Job
-                      disappeared after spec.restoreInPlace was removed (JobLost) may
-                      have executed, so it records that run's confirm (RunConfirm).
+                      ConfirmTokenUsed records the last used spec.restoreInPlace.confirm
+                      value. Subsequent reconciles ignore any spec.confirm <= this value;
+                      a new restore requires a strictly greater RFC 3339 timestamp. A
+                      run's confirm is used when its Job ran or may have run, and also
+                      when the run ended without a Job because it could not use its
+                      source, could not stop its peers after the fence, had its scope
+                      edited or was cancelled by moving confirm back. It carries over
+                      unchanged while a newer request is running and when that request is
+                      refused before it was accepted (an invalid spec, a missing
+                      privilege) or cancelled by removing spec.restoreInPlace or by a
+                      change of the peer set.
                     type: string
                   jobCreating:
                     description: |-
@@ -19031,7 +20439,7 @@ spec:
                       before the restore Job is created is bound into it first, so it is
                       always the confirm the Job runs with. It identifies the run after
                       spec.restoreInPlace is removed. Empty once the run is terminal;
-                      ConfirmTokenUsed then records what executed.
+                      ConfirmTokenUsed then records the last used confirm.
                     type: string
                   runID:
                     description: |-
@@ -19085,6 +20493,14 @@ spec:
                     description: |-
                       ConfirmToken is the spec.restoreInPlace.confirm value of the
                       restore that owns the fence.
+                    type: string
+                  priorEventScheduler:
+                    description: PriorEventScheduler is the runtime event_scheduler
+                      before fencing.
+                    enum:
+                    - "ON"
+                    - "OFF"
+                    - DISABLED
                     type: string
                   priorOfflineMode:
                     description: |-
@@ -19335,8 +20751,29 @@ spec:
                       format: int64
                       type: integer
                     gtidExecuted:
-                      description: GtidExecuted is the GTID executed set (populated
-                        when replication status is enriched).
+                      description: |-
+                        GtidExecuted is the site's executed GTID set, sampled at the poll
+                        that last set lastSeenTime: Executed_Gtid_Set from SHOW REPLICA
+                        STATUS on a follower, @@global.gtid_executed on a site without a
+                        replication channel (the active site included). It is written with
+                        the other topology fields, when the topology changes, not on every
+                        poll, so it can be older than the site's current set. Every
+                        transaction the site had committed before lastSeenTime is in it.
+                        Empty when that poll's read of the site failed or had not answered
+                        when status was written.
+                      type: string
+                    lastProbeAnswer:
+                      description: |-
+                        LastProbeAnswer is what the site answered the operator's latest
+                        successful probe: ReadOnly or Writable. A probe that fails leaves
+                        it unchanged, so an Unreachable site shows what it last answered,
+                        and a site that answers writable shows Writable before the
+                        recoveryThreshold debounce publishes the state. It is kept while no
+                        operator process has had an answer from the site. Empty until the
+                        operator has had one.
+                      enum:
+                      - ReadOnly
+                      - Writable
                       type: string
                     lastSeenTime:
                       description: LastSeenTime is the last time this site was successfully
@@ -19416,11 +20853,28 @@ spec:
                       - Unknown
                       - NotApplicable
                       type: string
+                    replicationError:
+                      description: |-
+                        ReplicationError is the last error the site's replica status
+                        reported (Last_IO_Error or Last_SQL_Error), at most 512 bytes. It is
+                        written with the other topology fields, the same write that reports
+                        it in the Degraded condition (ReplicationError), and is empty when
+                        the site reported none or its replica status was not read.
+                      maxLength: 512
+                      type: string
                     secondsBehindSource:
                       description: SecondsBehindSource is the replication lag in seconds
                         (populated when replication status is enriched).
                       format: int64
                       type: integer
+                    serverUUID:
+                      description: |-
+                        ServerUUID is the @@server_uuid the site last reported to the
+                        operator's poll. A clone gives the site a new one; it is kept
+                        while the site cannot be read. Empty until the operator has read
+                        the site.
+                      maxLength: 64
+                      type: string
                     sourceConvergenceReason:
                       description: |-
                         SourceConvergenceReason is a stable machine-readable explanation of
@@ -19429,6 +20883,7 @@ spec:
                       - DirectSource
                       - SourceMismatch
                       - ProbeFailed
+                      - ActiveProbeFailed
                       - MutationFailed
                       - GTIDDiverged
                       - RestorePeerHold
@@ -19582,6 +21037,89 @@ spec:
                 format: int64
                 minimum: 0
                 type: integer
+              topologyProblems:
+                description: |-
+                  TopologyProblems attributes every cause behind the Degraded,
+                  RecoveryPending and Bootstrapping conditions to the site it belongs
+                  to, or to the whole group, including causes a higher-ranked reason
+                  hides in a condition. The topology manager writes it in the same
+                  status write as those conditions and binds it to them with a digest.
+                  Absent until the first status write of an operator that writes it.
+                  The conditions stay the human summary and keep their ranking.
+                properties:
+                  digest:
+                    description: |-
+                      Digest is a SHA-256 over this block's items and the status fields
+                      they describe: activeSite, topologyGeneration, status.sites,
+                      status.bootstrapFailure and the Ready, Degraded, RecoveryPending and
+                      Bootstrapping conditions (type, status, reason, message and
+                      observedGeneration). A write that changes any of those without
+                      writing this block (an operator from before it, the bootstrap-only
+                      condition write) leaves a digest that no longer matches, and the
+                      attribution is then unknown.
+                    maxLength: 71
+                    type: string
+                  items:
+                    description: |-
+                      Items lists every cause, sorted by condition, site and reason. An
+                      empty list with a matching digest says that nothing stands.
+                    items:
+                      description: TopologyProblem is one cause behind a topology
+                        condition.
+                      properties:
+                        condition:
+                          description: |-
+                            Condition is the condition the cause belongs to: Degraded,
+                            RecoveryPending or Bootstrapping.
+                          enum:
+                          - Degraded
+                          - RecoveryPending
+                          - Bootstrapping
+                          type: string
+                        reason:
+                          description: |-
+                            Reason is the reason the condition carries when this cause is the
+                            highest-ranked one.
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        site:
+                          description: |-
+                            Site is the site the cause belongs to. Empty for a cause of the
+                            whole group (a topology alert, a refusal, a fence that protects the
+                            primary, a clone that failed before it chose a target).
+                          maxLength: 63
+                          type: string
+                      required:
+                      - condition
+                      - reason
+                      type: object
+                    maxItems: 200
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  observedGeneration:
+                    description: |-
+                      ObservedGeneration is the .metadata.generation the topology manager
+                      had applied when it wrote the block: the observedGeneration of the
+                      conditions it attributes.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  truncated:
+                    description: |-
+                      Truncated says that more causes stood than items holds: the
+                      attribution is incomplete.
+                    type: boolean
+                  version:
+                    description: Version is the layout of this block and of what Digest
+                      covers.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                required:
+                - digest
+                - version
+                type: object
               updatePhase:
                 description: |-
                   UpdatePhase is the current phase of an ordered update. Absent when

@@ -604,6 +604,13 @@ func TestStandbyCluster_ArchiveIdentity(t *testing.T) {
 			}
 			store := &fakeStore{Objects: tt.objects}
 			store.Objects[atKey] = []byte(atJSON)
+			if tt.decrypt {
+				// The dump is encrypted with the key the standby is given;
+				// the plaintext archive is what it refuses.
+				if err := sidecar.WrapWithEncryptionOptions(store, []byte("k"), false).Put(context.Background(), atKey, strings.NewReader(atJSON), int64(len(atJSON))); err != nil {
+					t.Fatal(err)
+				}
+			}
 			r, recorder := newTestReconciler(t, objs, store)
 			got, _ := reconcileStandby(t, r, "test-sc", "default")
 			skc := standbyFindCondition(got, v1beta1.StandbyConditionSourceConfigKnown)
@@ -651,17 +658,14 @@ func TestStandbyCluster_PassphraseUsesTrimPassphrase(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "pp", Namespace: "default"},
 		Data:       map[string][]byte{"passphrase": []byte("\vkey  \n")},
 	}}, &fakeStore{Objects: map[string][]byte{}})
-	file, dir, err := r.resolvePassphraseToFile(context.Background(), "default", v1beta1.PassphraseSecretKeyRef{Name: "pp"}, "")
-	if err != nil {
-		t.Fatal(err)
+	cr := minimalStandbyCR("test-sc", "default")
+	cr.Spec.Source.Decryption = &v1beta1.BackupDecryptionSpec{PassphraseSecretKeyRef: v1beta1.PassphraseSecretKeyRef{Name: "pp"}}
+	live, err := r.readStandbyLiveKey(context.Background(), cr)
+	if err != nil || live.missing != "" {
+		t.Fatalf("readStandbyLiveKey = %+v, %v", live, err)
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	got, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "\vkey  " {
-		t.Fatalf("passphrase = %q, want %q", got, "\vkey  ")
+	if string(live.trimmed) != "\vkey  " {
+		t.Fatalf("passphrase = %q, want %q", live.trimmed, "\vkey  ")
 	}
 }
 

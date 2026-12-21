@@ -42,16 +42,35 @@ const (
 // ArchiveTailSource is what the pre-reclone wait reads PITR archiving
 // from. The runner wires the group's archiver poller.
 type ArchiveTailSource interface {
-	// ArchivingEnabled reports whether PITR archiving is enabled for the
-	// group. It is called on the poll goroutine and must not block: no
-	// I/O. When false the reclone skips the rotation, the wait and the
-	// Event.
-	ArchivingEnabled() bool
+	// ArchiveTailNeed reports whether the wait applies to the recipient
+	// site. It is called on the poll goroutine and must not block: no
+	// I/O. ArchiveTailNone skips the rotation, the wait and the Event.
+	ArchiveTailNeed(site string) ArchiveTailNeed
 	// TailStatus reads one site's /archiver/status. It is called off the
 	// poll goroutine; ctx is cancelled when the wait no longer needs the
 	// answer.
 	TailStatus(ctx context.Context, site string) (*mysql.ArchiverStatus, error)
 }
+
+// ArchiveTailNeed is whether the pre-reclone archive-tail wait applies to a
+// recipient.
+type ArchiveTailNeed int
+
+const (
+	// ArchiveTailNone: no archiver can run on the recipient; the reclone
+	// skips the wait.
+	ArchiveTailNone ArchiveTailNeed = iota
+	// ArchiveTailProbe: the group's writers run no archiver, but the
+	// recipient may (its Deployment carries an enabled render, or may
+	// still run a pod of an older template: a PITR disable or enable that
+	// has not reached every site). The wait runs; a sidecar that answers
+	// with archiving disabled ends it at once with no Event, since there
+	// is no archive its tail would belong to.
+	ArchiveTailProbe
+	// ArchiveTailRequired: the group's writers run an archiver; a
+	// recipient without one is announced (PITRArchiveTailNotArchived).
+	ArchiveTailRequired
+)
 
 // recloneTailWait is one pre-reclone wait: from the first poll that found
 // the reclone ready to start until the recipient's tail is archived or the
@@ -84,6 +103,9 @@ type recloneTailWait struct {
 	noArchiver bool
 	// last is why the tail is not confirmed archived yet, for the Event.
 	last string
+	// probe: the need is ArchiveTailProbe, so a sidecar that runs no
+	// archiver ends the wait without an Event.
+	probe bool
 	// step is the step in flight, nil when none.
 	step *recloneTailStep
 }
@@ -181,7 +203,11 @@ type recloneTailReport struct {
 // flight (pauseRecloneArchiveTail).
 func (tm *TopologyManager) recloneArchiveTailSettled(ctx context.Context, recipient *siteTracker) bool {
 	src := tm.ArchiveTail
-	if src == nil || !src.ArchivingEnabled() {
+	need := ArchiveTailNone
+	if src != nil {
+		need = src.ArchiveTailNeed(recipient.name)
+	}
+	if need == ArchiveTailNone {
 		tm.dropRecloneTailWait()
 		return true
 	}
@@ -198,12 +224,18 @@ func (tm *TopologyManager) recloneArchiveTailSettled(ctx context.Context, recipi
 		tm.recloneTail = w
 		tm.logger.Info("pre-reclone archive tail wait started", "site", w.site, "timeout", preRecloneArchiveTailTimeout.String())
 	}
+	// The need is read on every poll: a probe becomes required once the
+	// group's writers run an archiver.
+	w.probe = need == ArchiveTailProbe
 	// At most two passes: collect and judge what an earlier poll started,
 	// start the next step, and judge that one too if it already returned
 	// (it does when a simulation runs steps inline).
 	for pass := 0; ; pass++ {
 		tm.collectRecloneTailStep(w, now)
 		if reason, done := w.verdict(now); done {
+			if w.probe && w.noArchiver {
+				return tm.skipRecloneTailWait(w, now, reason)
+			}
 			return tm.settleRecloneTailWait(w, now, reason)
 		}
 		if w.step != nil || pass > 0 {
@@ -250,6 +282,17 @@ func (tm *TopologyManager) settleRecloneTailWait(w *recloneTailWait, now time.Ti
 	if tm.ArchiveTailNotArchivedCallback != nil {
 		tm.ArchiveTailNotArchivedCallback(w.site, reason)
 	}
+	return true
+}
+
+// skipRecloneTailWait ends a probe wait whose recipient runs no archiver:
+// the group's writers run none either, so the tail belongs to no archive
+// and the clone may start without an Event.
+func (tm *TopologyManager) skipRecloneTailWait(w *recloneTailWait, now time.Time, reason string) bool {
+	waited := now.Sub(w.startedAt).Milliseconds()
+	tm.dropRecloneTailWait()
+	tm.recloneTailSettled = w.site
+	tm.logger.Info("pre-reclone archive tail wait skipped", "site", w.site, "waitedMs", waited, "reason", reason)
 	return true
 }
 

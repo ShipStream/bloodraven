@@ -402,7 +402,9 @@ type RolloutPacer struct {
 	logger   *slog.Logger
 	states   rolloutStateSource
 	// unstable is the group stability check (DeploymentLeaseManager's
-	// UnstableReason, which also knows a held planned-failover claim).
+	// UnstableReason, which also knows a held planned-failover claim). It
+	// is the default contract: spec.deployment's admission policy
+	// (AdmissionReason) does not apply to a roll.
 	unstable func(*v1beta1.MysqlFailoverGroup) string
 	cfg      RolloutPacerConfig
 	now      func() time.Time

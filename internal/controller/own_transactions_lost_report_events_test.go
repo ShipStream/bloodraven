@@ -28,7 +28,7 @@ func TestEmitOwnLossEvents_WitnessCauseAndFailures(t *testing.T) {
 		t.Helper()
 		site.Name = "dc2"
 		r.emitOwnLossEvents(fg, &v1beta1.MysqlFailoverGroupStatus{Sites: []v1beta1.SiteStatus{{Name: "dc2", LostGtid: stored}}},
-			TopologySnapshot{Sites: []SiteSnapshot{site}})
+			TopologySnapshot{Sites: []SiteSnapshot{site}}, r.managers[nn])
 		return strings.Join(drainEvents(rec), "\n")
 	}
 	report := SiteSnapshot{State: state.StateReadOnly, RecoveryState: v1beta1.RecoveryStateRecloneRequired,

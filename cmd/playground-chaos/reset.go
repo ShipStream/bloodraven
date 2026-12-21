@@ -10,10 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -108,6 +109,7 @@ func (r *resetter) run(ctx context.Context) error {
 
 func (r *resetter) resetPhases() []resetPhase {
 	return []resetPhase{
+		{"make local-path helper pod tolerate taints", r.tolerateTaintsInLocalPathHelper},
 		{"scale operator down", r.scaleOperatorDown},
 		{"scale MySQL down", r.scaleMysqlDown},
 		{"sync MySQL deployment specs", r.syncMySQLDeploymentSpecs},
@@ -317,20 +319,94 @@ func (r *resetter) nodeIsLocalContainer(ctx context.Context, node string) bool {
 	return exec.CommandContext(ctx, r.runtime, "container", "inspect", node).Run() == nil
 }
 
+// tolerateTaintsInLocalPathHelper makes the local-path helper pod tolerate
+// the operator's db-readonly taints, as setup.sh does, for a cluster set up
+// before it did (#294), and rolls a provisioner that has not loaded that
+// template yet. It runs before the reset takes anything down, so a cluster
+// it cannot change stops the reset before MySQL is wiped, and the helper
+// pods that delete the old volumes on tainted nodes already tolerate it.
+func (r *resetter) tolerateTaintsInLocalPathHelper(ctx context.Context, _ []v1beta1.SiteSpec) error {
+	return r.forEachLocalPathProvisioner(ctx, func(ns string) error {
+		digest, changed, err := r.k.EnsureLocalPathHelperToleratesTaints(ctx, ns)
+		if errors.Is(err, pgkube.ErrHelperPodTemplateUnusable) {
+			r.warn("%v; not changing it", err)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if changed {
+			r.info("local-path helper pod in %s now tolerates every taint", ns)
+		}
+		dep, err := r.k.Kubernetes.AppsV1().Deployments(ns).Get(ctx, pgkube.LocalPathProvisionerDeployment, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if dep.Spec.Template.Annotations[pgkube.LocalPathHelperDigestAnnotation] == digest {
+			return nil
+		}
+		return r.rollLocalPathProvisioner(ctx, ns, map[string]string{pgkube.LocalPathHelperDigestAnnotation: digest})
+	})
+}
+
+// restartLocalPathProvisioner restarts the provisioner after the wipe, which
+// resets its failure count, and waits until the restarted pods serve.
 func (r *resetter) restartLocalPathProvisioner(ctx context.Context, _ []v1beta1.SiteSpec) error {
-	dep, err := r.k.Kubernetes.AppsV1().Deployments("kube-system").Get(ctx, "local-path-provisioner", metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		r.warn("local-path-provisioner not found; skipping")
-		return nil
-	}
+	return r.forEachLocalPathProvisioner(ctx, func(ns string) error {
+		annotations := map[string]string{"kubectl.kubernetes.io/restartedAt": time.Now().UTC().Format(time.RFC3339Nano)}
+		cm, err := r.k.Kubernetes.CoreV1().ConfigMaps(ns).Get(ctx, pgkube.LocalPathConfigMap, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if helperPod, ok := cm.Data[pgkube.LocalPathHelperPodKey]; ok {
+			annotations[pgkube.LocalPathHelperDigestAnnotation] = pgkube.HelperPodDigest(helperPod)
+		}
+		return r.rollLocalPathProvisioner(ctx, ns, annotations)
+	})
+}
+
+// forEachLocalPathProvisioner calls fn for each namespace that holds both a
+// local-path-config and the provisioner Deployment. A ConfigMap of that name
+// without a Deployment beside it is not the playground's provisioner.
+func (r *resetter) forEachLocalPathProvisioner(ctx context.Context, fn func(ns string) error) error {
+	namespaces, err := r.k.LocalPathProvisionerNamespaces(ctx)
 	if err != nil {
 		return err
 	}
-	patch := []byte(fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":%q}}}}}`, time.Now().UTC().Format(time.RFC3339Nano)))
-	if _, err := r.k.Kubernetes.AppsV1().Deployments("kube-system").Patch(ctx, dep.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	if len(namespaces) == 0 {
+		r.warn("%s not found; skipping", pgkube.LocalPathConfigMap)
+		return nil
+	}
+	for _, ns := range namespaces {
+		if _, err := r.k.Kubernetes.AppsV1().Deployments(ns).Get(ctx, pgkube.LocalPathProvisionerDeployment, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			r.warn("%s/%s not found; skipping %s/%s", ns, pgkube.LocalPathProvisionerDeployment, ns, pgkube.LocalPathConfigMap)
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := fn(ns); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rollLocalPathProvisioner sets annotations on the provisioner's pod
+// template and waits until the rollout that starts has finished: an
+// Available condition alone still describes the old pod, which keeps the
+// template it read when it started.
+func (r *resetter) rollLocalPathProvisioner(ctx context.Context, ns string, annotations map[string]string) error {
+	patch, err := json.Marshal(map[string]any{
+		"spec": map[string]any{"template": map[string]any{"metadata": map[string]any{"annotations": annotations}}},
+	})
+	if err != nil {
 		return err
 	}
-	return r.waitDeploymentAvailable(ctx, "kube-system", dep.Name, 60*time.Second)
+	dep, err := r.k.Kubernetes.AppsV1().Deployments(ns).Patch(ctx, pgkube.LocalPathProvisionerDeployment, types.StrategicMergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		return err
+	}
+	return r.waitDeploymentRolledOut(ctx, ns, pgkube.LocalPathProvisionerDeployment, dep.Generation, 120*time.Second)
 }
 
 func (r *resetter) reapplyMysqlSecret(ctx context.Context, _ []v1beta1.SiteSpec) error {
@@ -364,16 +440,34 @@ func (r *resetter) reapplyMysqlSecret(ctx context.Context, _ []v1beta1.SiteSpec)
 // converged cluster: its encryptionAtRest records the escrow Secret each
 // site's keyring is projected from, and dropping it would make the
 // restarted operator treat encrypted sites as a fresh bootstrap; its
-// archive bindings name the snapshots its pods mount.
+// archive bindings name the snapshots its pods mount. Restore damage,
+// database fences and the reclone queue protect this dataset and survive
+// only the live normalization pass.
 // plannedFailoverHold must go with plannedFailover: a hold left behind is
 // hydrated by the restarted operator and keeps emergency failover,
-// bootstrap and DNS reconcile held on the fresh cluster.
-// TestMFGStatusFieldsToClear classifies every status field, so a new one
-// must be added here or to its kept list.
+// bootstrap and DNS reconcile held on the fresh cluster. bootstrapFailure
+// goes with the sites it describes: left behind, the restarted operator
+// restores a clone failure of the reset cluster. topologyProblems
+// attributes the conditions and sites the reset removes.
+//
+// fenceGate is split (an entry "a/b" removes /status/a/b). Both passes
+// scale every MySQL pod down, so the fence gate's record of pods goes:
+// lastPrimary names the last writable pod, and the restarted operator
+// would take it as a suspect and a re-assert authority beside the cleared
+// activeSite and lastFailover; unresolvedFenceFailures names pods that no
+// longer exist, which no later proof of the same pod can lift, so each
+// would block every emergency failover past its site. sidecarTiming is
+// kept: the reconciler owns it, and it describes the sidecar templates the
+// reset leaves running. Dropping it would re-initialise it with
+// legacyPossible set, sending every failover after the reset down the
+// labelled legacy path until the record settles again.
+//
+// TestMFGStatusFieldsToClear classifies every status field, and every
+// fenceGate field, so a new one must be added here or to its kept list.
 func mfgStatusFieldsToClear(keepEncryption bool) []string {
-	fields := []string{"activeSite", "sites", "conditions", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"}
+	fields := []string{"activeSite", "sites", "conditions", "topologyProblems", "bootstrapFailure", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly", "fenceGate/lastPrimary", "fenceGate/unresolvedFenceFailures"}
 	if !keepEncryption {
-		fields = append(fields, "encryptionAtRest", "pitrArchiveBindings", "storage")
+		fields = append(fields, "encryptionAtRest", "pitrArchiveBindings", "storage", "restoreDamage", "restoreOfflineFence", "restoreReclones")
 	}
 	return fields
 }
@@ -386,15 +480,20 @@ const (
 	dumpKeySnapshotApp  = "mysql-dump-key"
 )
 
-// staleKeySnapshots selects the key snapshots a wipe deletes: every archive
-// key snapshot (the wipe also clears the bindings that name them), and
-// every dump key whose MysqlBackup is gone. A dump key of a backup that
+// staleKeySnapshots selects the key snapshots a wipe deletes: every group
+// archive key snapshot (the wipe also clears the bindings that name them),
+// and every dump key whose MysqlBackup is gone. A dump key of a backup that
 // still exists is kept: its artifact cleanup decrypts with it, and blocks
-// with PassphraseSecretMissing without it.
+// with PassphraseSecretMissing without it. A MysqlStandbyCluster's archive
+// key snapshots are kept too: the wipe does not touch the standby's
+// bindings, which would turn KeyMaterialLost without them.
 func staleKeySnapshots(secrets []corev1.Secret, liveBackups map[types.UID]bool) []corev1.Secret {
 	var out []corev1.Secret
 	for _, s := range secrets {
 		if s.Labels[keySnapshotAppLabel] == dumpKeySnapshotApp && liveBackups[types.UID(s.Labels[v1beta1.MysqlBackupUIDLabel])] {
+			continue
+		}
+		if s.Labels[v1beta1.StandbyClusterUIDLabel] != "" {
 			continue
 		}
 		out = append(out, s)
@@ -461,8 +560,8 @@ func (r *resetter) clearMFGStatusFields(ctx context.Context, names []string) err
 	// The request annotation too: status.plannedFailover goes below, and a
 	// surviving request (a Deferred one keeps its annotation) would start a
 	// new switchover on the reset cluster.
-	if err := r.clearPlannedFailoverRequest(ctx); err != nil {
-		return fmt.Errorf("clear planned-failover request annotation: %w", err)
+	if err := r.clearResetAnnotations(ctx, slices.Contains(names, "restoreDamage")); err != nil {
+		return fmt.Errorf("clear reset annotations: %w", err)
 	}
 	status, err := json.Marshal(mfg.Status)
 	if err != nil {
@@ -472,12 +571,7 @@ func (r *resetter) clearMFGStatusFields(ctx context.Context, names []string) err
 	if err := json.Unmarshal(status, &fields); err != nil {
 		return err
 	}
-	var ops []pgkube.JSONPatchOp
-	for _, field := range names {
-		if _, ok := fields[field]; ok {
-			ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/" + field})
-		}
-	}
+	ops := statusRemoveOps(fields, names)
 	if len(ops) == 0 {
 		return nil
 	}
@@ -489,12 +583,44 @@ func (r *resetter) clearMFGStatusFields(ctx context.Context, names []string) err
 	return r.k.Controller.Status().Patch(ctx, target, client.RawPatch(types.JSONPatchType, body))
 }
 
-// clearPlannedFailoverRequest deletes the planned-failover request
-// annotation. Only a reset does this: the operator keeps a request until it
-// has consumed it.
-func (r *resetter) clearPlannedFailoverRequest(ctx context.Context) error {
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{
-		v1beta1.PlannedFailoverAnnotation: nil}}})
+// statusRemoveOps returns one JSON patch remove for each of paths present
+// in status (the group's status as a JSON object). A path is a field name,
+// or "parent/child" for a field of a nested object. An absent field gets
+// no op: a remove of a missing path fails the whole patch (422).
+func statusRemoveOps(status map[string]any, paths []string) []pgkube.JSONPatchOp {
+	var ops []pgkube.JSONPatchOp
+	for _, path := range paths {
+		node := any(status)
+		present := true
+		for _, key := range strings.Split(path, "/") {
+			obj, ok := node.(map[string]any)
+			if !ok {
+				present = false
+				break
+			}
+			if node, ok = obj[key]; !ok {
+				present = false
+				break
+			}
+		}
+		if present {
+			ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/" + path})
+		}
+	}
+	return ops
+}
+
+// clearResetAnnotations deletes the unconsumed failover request. A data
+// wipe also removes annotations that hold or refer to the previous dataset.
+func (r *resetter) clearResetAnnotations(ctx context.Context, wipe bool) error {
+	annotations := map[string]any{v1beta1.PlannedFailoverAnnotation: nil}
+	if wipe {
+		annotations[v1beta1.AwaitingPrimaryObservationAnnotation] = nil
+		annotations[v1beta1.AcknowledgePrimaryObservationAnnotation] = nil
+		annotations[v1beta1.RestoreAcceptDamagedAnnotation] = nil
+		annotations[v1beta1.RestoreDamageAnnotation] = nil
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
 	if err != nil {
 		return err
 	}
@@ -653,6 +779,28 @@ func (r *resetter) waitDeploymentAvailable(ctx context.Context, namespace, name 
 		}
 		return deploymentAvailable(dep), deploymentSummary(dep), nil
 	})
+}
+
+// waitDeploymentRolledOut waits until the Deployment's rollout of generation
+// has finished, by the rule `kubectl rollout status` applies: the controller
+// has observed the generation, every replica is updated and available, and
+// no old replica is left.
+func (r *resetter) waitDeploymentRolledOut(ctx context.Context, namespace, name string, generation int64, timeout time.Duration) error {
+	return pollUntil(ctx, timeout, time.Second, func(ctx context.Context) (bool, string, error) {
+		dep, err := r.k.Kubernetes.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return false, "get deployment failed: " + err.Error(), nil
+		}
+		return deploymentRolledOut(dep, generation), fmt.Sprintf("generation=%d observed=%d replicas=%d %s", generation, dep.Status.ObservedGeneration, dep.Status.Replicas, deploymentSummary(dep)), nil
+	})
+}
+
+func deploymentRolledOut(dep *appsv1.Deployment, generation int64) bool {
+	status := dep.Status
+	return status.ObservedGeneration >= generation &&
+		status.UpdatedReplicas >= desiredReplicas(dep) &&
+		status.Replicas <= status.UpdatedReplicas &&
+		status.AvailableReplicas >= status.UpdatedReplicas
 }
 
 func deploymentAvailable(dep *appsv1.Deployment) bool {
@@ -866,8 +1014,26 @@ func (r *resetter) loadReplicationCredentials(ctx context.Context) (struct{ root
 func (r *resetter) createReplicationUser(ctx context.Context, db *sql.DB, replUser, replPassword string) error {
 	stmt := fmt.Sprintf("SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF; SET SESSION sql_log_bin=0; CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s'; GRANT REPLICATION SLAVE, REPLICATION CLIENT, BACKUP_ADMIN, CLONE_ADMIN ON *.* TO '%s'@'%%'; FLUSH PRIVILEGES; SET SESSION sql_log_bin=1;",
 		escapeSQLString(replUser), escapeSQLString(replPassword), escapeSQLString(replUser))
-	_, err := db.ExecContext(ctx, stmt)
-	return err
+	return retryResetStartupFence(ctx, func() error {
+		_, err := db.ExecContext(ctx, stmt)
+		return err
+	})
+}
+
+// The sidecar's one-time startup fence can land between the reset's
+// SET GLOBAL and CREATE USER or GRANT. Only during fresh playground setup,
+// with the operator stopped, retry the whole idempotent batch once so
+// sql_log_bin is disabled on whichever connection executes the retry.
+func retryResetStartupFence(ctx context.Context, run func() error) error {
+	err := run()
+	var serverErr *mysqldriver.MySQLError
+	if !errors.As(err, &serverErr) || serverErr.Number != 1290 || !strings.Contains(serverErr.Message, "--super-read-only") {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return run()
 }
 
 func escapeSQLString(s string) string {

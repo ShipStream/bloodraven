@@ -67,14 +67,15 @@ across two clusters, with no shared GTID history to reason from.
 
 You will find a CRD called `MysqlStandbyCluster` and assume it is the DR mechanism. It is not.
 Today it is **observability only**. Its controller re-scans the source bucket on
-`spec.freshness.discoveryInterval` (default 5m) and publishes two conditions, plus a `Ready` that
+`spec.freshness.discoveryInterval` (default 5m) and publishes three conditions, plus a `Ready` that
 summarises them:
 
 | Condition | True means |
 |---|---|
 | `BucketReadable` | The DR cluster listed the source prefix and could read it. |
 | `SourceConfigKnown` | The dump metadata parsed — `status.discovered` now carries dump name, location, GTID set, and the archived binlog window. |
-| `Ready` | Both of the above are `True` (reason `SourceDiscovered`). Otherwise it carries the reason of the first one that is not, `BucketReadable` first. `kubectl get mysqlstandbycluster` shows only this one as a column. |
+| `PITRArchiveBindingReady` | The archive is bound to the key its first scan verified (kept in a key snapshot), and the DR passphrase Secret in `spec.source.decryption` still holds that key. An edited or deleted Secret turns it `False` (`KeyChangeRefused`, `KeySourceRemoved`) while the standby keeps reading with the snapshot. |
+| `Ready` | All of the above are `True` (reason `SourceDiscovered`). Otherwise it carries the status and reason of the first one that is not, in that order. So `Ready=False` with a fresh `status.discovered` means the scan works but the key a DR restore would read has drifted. `kubectl get mysqlstandbycluster` shows only this one as a column. |
 
 That is the whole of it: **no MySQL contact, no restore Jobs, no activation.** A standby cluster
 sitting at `BucketReadable=True` has told you that a DR bootstrap would be *possible* and roughly
@@ -139,11 +140,15 @@ CNAME or GSLB. A perfect restore behind a stale CNAME is still an outage.
 
 ## The day-2 surface you can hand to on-call
 
-`kubectl bloodraven` has exactly seven subcommands: `status`, `promote`, `reclone`, `backup`,
-`verify-backup`, `version`, `help`. Nothing else. The design property that makes it safe to put in
-a runbook is stated in the plugin's own header: it only writes resources the operator already
-reads — annotations on `MysqlFailoverGroup`, plus `MysqlBackup` and `MysqlBackupVerification`
-CRs — and **it never talks to MySQL directly**. There is no back door. `kubectl bloodraven promote`
+`kubectl bloodraven` has exactly nine subcommands: `status`, `promote`, `reclone`,
+`ack-planned-failover-hold`, `backup`, `verify-backup`, `migrate-storage`, `version`, `help`.
+Nothing else. The design property that makes it safe to put in a runbook is stated in the plugin's
+own header: it only writes resources the operator already reads — annotations on
+`MysqlFailoverGroup`, plus `MysqlBackup` and `MysqlBackupVerification` CRs — and **it never talks
+to MySQL directly**. The one subcommand that writes more is `migrate-storage`, which is an upgrade
+step and not an on-call tool (unit 7, topic 3): it rewrites every Bloodraven object, unchanged, at
+the CRDs' storage version, then updates each CRD's `status.storedVersions`, under a ClusterRole of
+its own. There is no back door. `kubectl bloodraven promote`
 behaves identically to the annotation, obeys the cooldown, the reader refusal, the lag gate, every
 gate you already know. An on-call engineer cannot use the plugin to do something the operator
 would have refused.
@@ -159,7 +164,7 @@ Now commit to a verdict on each of these. Not "noted" — block or accept-with-a
 | Backups on a PVC only | PVC-local backups are not durable; the failure that takes the PVC takes them. | **Block.** |
 | No backup ever verified | An unverified backup is an assumption. Schrödinger backups. | **Block.** |
 | The application-side write gap | No shipped alert covers it. Unowned, it is invisible until an incident. | **Block** until somebody owns it by name. |
-| `replication.maxLagSeconds` (whatever you set) | Drives only the `ReplicationLagging` condition. It is **not** a promotion gate — a replica beyond the threshold is still promoted. `playground` sets `30`; a group that omits the field gets `300`. Either way it gates nothing. | Accept, owner must know this. |
+| `replication.maxLagSeconds` (whatever you set) | Reports lag (a site's `Lagging` state and the `ReplicationLagging` condition) and, while `readOnlyMaxLagSeconds` is unset, sets the reader-endpoint cutoff. It is **not** a promotion gate — a replica beyond the threshold is still promoted. `playground` sets `30`; a group that omits the field gets `300`. Either way it gates no promotion. | Accept, owner must know this. |
 | Runbook timings from the playground | The playground overrides the shipped defaults: `failoverCooldown: 30s` (vs 5m), `maxLagSeconds: 30` (vs 300), `dns.ttlSeconds: 10` (vs 60). No timing you measured there transfers. | Accept, owner re-measures on real config. |
 | A `role: ReadOnly` reader in the group | It can neither be promoted nor source a backup. It is not a spare. | Accept, owner must know this. |
 

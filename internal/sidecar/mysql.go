@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,14 @@ type StatusInfo struct {
 	// super_read_only for whether the instance is fenced; read this for
 	// whether this monitor is the one that fenced it.
 	SelfFenced bool `json:"self_fenced"`
+	// RotationInFlight reports whether an InnoDB master key rotation is
+	// known to run on this server: one this sidecar issued, or one its
+	// latest fence attempt found listed (any actor's) and deferred or timed
+	// out behind. It explains a fence that is owed but not written: the
+	// sidecar sends no super_read_only write to a read-only server while a
+	// rotation runs, because the write would wait behind it for the global
+	// read lock and stall the replica's applier.
+	RotationInFlight bool `json:"rotation_in_flight"`
 }
 
 // mysqlQuerier abstracts MySQL queries for testing.
@@ -41,7 +50,7 @@ type mysqlQuerier interface {
 	queryStatus(ctx context.Context) (*StatusInfo, error)
 	isConnectable(ctx context.Context) bool
 	IsReadOnly(ctx context.Context) (bool, error)
-	SetSuperReadOnly(ctx context.Context) error
+	FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error)
 	ClearSuperReadOnly(ctx context.Context) error
 }
 
@@ -59,6 +68,7 @@ func NewLiveMysqlFromDSN(dsn string) (*LiveMysql, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open mysql: %w", err)
 	}
+	tagSidecarConnections(cfg)
 	connector, err := mysqldriver.NewConnector(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open mysql: %w", err)
@@ -171,12 +181,24 @@ func (m *LiveMysql) IsSuperReadOnly(ctx context.Context) (bool, error) {
 	return superReadOnly == 1, nil
 }
 
-func (m *LiveMysql) SetSuperReadOnly(ctx context.Context) error {
-	_, err := m.db.ExecContext(ctx, "SET GLOBAL super_read_only = ON")
+// FenceSuperReadOnly sets super_read_only ON with
+// internalmysql.FenceSuperReadOnly, on a connection pinned for it: it
+// reads the flags and the running master key rotations first, sends no
+// write to a read-only server that rotates, and bounds the write to the
+// server's 2s lock wait. A connection that cannot be pinned (mysqld
+// refuses, or the pool's connections are all stuck) is a failed probe,
+// whatever the mode: nothing can be sent.
+func (m *LiveMysql) FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error) {
+	conn, err := m.db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("set super_read_only: %w", err)
+		return internalmysql.FenceOutcome{Kind: internalmysql.FenceProbeFailed}, fmt.Errorf("set super_read_only: pin connection: %w", err)
 	}
-	return nil
+	defer conn.Close()
+	out, err := internalmysql.FenceSuperReadOnly(ctx, conn, mode)
+	if err != nil {
+		return out, fmt.Errorf("set super_read_only: %w", err)
+	}
+	return out, nil
 }
 
 func (m *LiveMysql) ClearSuperReadOnly(ctx context.Context) error {
@@ -214,6 +236,9 @@ func (m *LiveMysql) ClearSuperReadOnly(ctx context.Context) error {
 // share this filter. Its call sites want the applier gone: the bootstrap
 // path kills connections so CLONE's DROP DATA phase is not blocked on
 // open table handles. Do not "unify" the two.
+//
+// The operator's own sessions are spared too, by their connection
+// attribute rather than here (operatorSessionIDs).
 func killableConnection(user, command string) bool {
 	switch user {
 	case "", "system user", "event_scheduler":
@@ -261,6 +286,47 @@ func isNoSuchTable(err error) bool {
 	return errors.As(err, &mysqlErr) && mysqlErr.Number == erNoSuchTable
 }
 
+// operatorSessionsSQL lists the sessions that carry a program_name
+// connection attribute, with its value.
+const operatorSessionsSQL = "SELECT PROCESSLIST_ID, ATTR_VALUE FROM performance_schema.session_connect_attrs WHERE ATTR_NAME = 'program_name'"
+
+// operatorSessionIDs returns the processlist ids of the operator's own
+// sessions: those whose program_name connection attribute is
+// bloodraven-operator (internalmysql.ProgramNameOperator, set by the
+// operator's checker on every connection). ok is false when the attributes
+// cannot be read (no performance_schema, no privilege, a broken
+// connection); the caller then spares none, as before the attribute
+// existed.
+//
+// The fence evicts application sessions; the operator's are not. During an
+// emergency failover the operator reads the fenced old primary on a pinned
+// session (its catch-up), and the old primary's sidecar fences on the
+// demotion the operator published just before: killing that session broke
+// the catch-up. Sparing a session that sets the attribute itself is
+// harmless: super_read_only already stops its writes.
+func (m *LiveMysql) operatorSessionIDs(ctx context.Context) (ids map[int64]bool, ok bool) {
+	rows, err := m.db.QueryContext(ctx, operatorSessionsSQL)
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close()
+	ids = make(map[int64]bool)
+	for rows.Next() {
+		var id sql.NullInt64
+		var value sql.NullString
+		if err := rows.Scan(&id, &value); err != nil {
+			return nil, false
+		}
+		if id.Valid && value.String == internalmysql.ProgramNameOperator {
+			ids[id.Int64] = true
+		}
+	}
+	if rows.Err() != nil {
+		return nil, false
+	}
+	return ids, true
+}
+
 func (m *LiveMysql) KillConnections(ctx context.Context) (int, error) {
 	// The operator's CLONE INSTANCE is not an application session; spare
 	// it. If clone status cannot be read, evict as before rather than
@@ -300,6 +366,12 @@ func (m *LiveMysql) KillConnections(ctx context.Context) (int, error) {
 	// KILL while rows are still streaming — the session feeding this very
 	// result set is a candidate. Close is idempotent with the defer above.
 	rows.Close()
+
+	// Read after the list, so every listed operator session already has its
+	// attributes. Processlist ids are never reused while the server runs.
+	if operator, ok := m.operatorSessionIDs(ctx); ok && len(operator) > 0 {
+		targets = slices.DeleteFunc(targets, func(id int64) bool { return operator[id] })
+	}
 
 	var killed, failed int
 	var killErrs []error
@@ -571,14 +643,41 @@ func (m *LiveMysql) RotateInnoDBMasterKey(ctx context.Context) error {
 	return rotateErr
 }
 
-// EncryptSystemTablespace encrypts the `mysql` tablespace. It reuses the
-// existing master key rather than creating one, so it is safe to run
-// against a sealed, read-only keyring.
+// EncryptSystemTablespace encrypts the `mysql` tablespace. With a usable
+// InnoDB master key (internalmysql.InnoDBMasterKeyUsable) it reuses that
+// key and works against a sealed, read-only keyring too. Without one
+// InnoDB must create a key first: a writable keyring stores it, a sealed
+// one cannot and the statement fails with error 1533 (issue #175).
 func (m *LiveMysql) EncryptSystemTablespace(ctx context.Context) error {
 	if _, err := m.db.ExecContext(ctx, "ALTER TABLESPACE mysql ENCRYPTION='Y'"); err != nil {
 		return fmt.Errorf("alter tablespace mysql encryption: %w", err)
 	}
 	return nil
+}
+
+// MasterKeyIdentity reads, in one statement, what the keyring agent's
+// InnoDB master key verdict needs besides the keyring file: the server's
+// identity and its durable encryption anchors (the redo and undo log
+// settings and the `mysql` tablespace's ENCRYPTION, read by name). It
+// never counts tablespaces, so it stays cheap on an instance with many.
+func (m *LiveMysql) MasterKeyIdentity(ctx context.Context) (masterKeyIdentity, error) {
+	var uuid string
+	var redo, undo, sys sql.NullString
+	if err := m.db.QueryRowContext(ctx,
+		"SELECT @@server_uuid, @@innodb_redo_log_encrypt, @@innodb_undo_log_encrypt, "+
+			"(SELECT ENCRYPTION FROM information_schema.INNODB_TABLESPACES WHERE NAME = 'mysql')",
+	).Scan(&uuid, &redo, &undo, &sys); err != nil {
+		return masterKeyIdentity{}, fmt.Errorf("query server identity and encryption anchors: %w", err)
+	}
+	id := masterKeyIdentity{
+		ServerUUID:       strings.TrimSpace(uuid),
+		RedoLogEncrypted: mysqlOptionalBool(redo),
+		UndoLogEncrypted: mysqlOptionalBool(undo),
+	}
+	if sys.Valid {
+		id.SystemTablespaceEncrypted = tablespaceEncrypted(sys.String)
+	}
+	return id, nil
 }
 
 // Close closes the underlying database connection.

@@ -36,10 +36,10 @@ Currently automated (every `runner.Register` entry in `internal/playground/scena
 - `02-planned-switchover` (§S; planned-failover state machine — annotates the MFG with `bloodraven.shipstream.io/planned-failover=<peer>`, asserts `Admitting→Fencing→Draining→WaitingForLag→Promoting→Publishing→Succeeded`, outcome `Succeeded` with `lastFailover.promotionGtidExecuted` equal to `fence.gtidSet`, and the `bloodraven_planned_failovers_total{result="succeeded"}` increment)
 - `04-data-integrity-on-failover` (§4; seeds rows, blocks on `WAIT_FOR_EXECUTED_GTID_SET`, kills primary, asserts `GTID_SUBSET(pre, post)=1` and full row count on the new primary)
 - `05-operator-kill-during-failover` (§5; scales the active primary to 0, sleeps 1s, kills the operator pod, asserts the cluster reconverges to 1 writable + all followers read-only with `Ready=True` and no sidecar exhausts its operator-and-peer lease during the short gap; an immediate topology-mismatch self-fence is allowed because it safely closes a promotion/publication race)
-- `05-split-brain-auto-resolve` (§SBR; requires `spec.splitBrainPolicy.sitePriorities` set — clears `super_read_only` on the read-only site to force both writable, asserts the operator fences the non-preferred site, increments `bloodraven_split_brain_auto_resolve_total{prefer_site=...}`, and logs `split-brain auto-resolve`)
+- `05-split-brain-auto-resolve` (§SBR; requires `spec.splitBrainPolicy.sitePriorities` set — clears `super_read_only` on the read-only site to force both writable, asserts the operator fences the non-preferred site, increments `bloodraven_split_brain_auto_resolve_total{prefer_site=...}`, and logs `split-brain auto-resolve`; the scenario restarts the operator first, so the winner is recorded within the fence gate's cold-start bound, `coldFailoverBound`, about 93s with the defaults — the loser is fenced at once)
 - `06-self-fence-isolated-primary` (§6; scales operator AND every non-self peer, including the reader, to 0 — true isolation path, complements `09-`)
 - `08-gtid-divergence-detection` (§8; manufactures a rogue write on the old primary, asserts `recoveryState=RecoveryBlocked` + `divergentTransactionCount>0` + `divergence detected` log; auto-reclones in cleanup)
-- `09-anti-flap-cooldown` (§9; force-deletes the active primary, waits for failover + the original primary to come back as a reachable read-only candidate, then scales the new primary to 0 inside `failoverCooldown` and asserts `failovers_total` increments by exactly 1 across all sites — best-effort log scan for `failover blocked by anti-flap cooldown`)
+- `09-anti-flap-cooldown` (§9; raises `failoverCooldown` to 90s, scales the active primary to 0 (a pod delete is not a reliable first fault), waits for failover + the original primary to come back as a caught-up read-only candidate, then scales the new primary to 0 inside `failoverCooldown`; asserts `failover blocked by anti-flap cooldown`, no promotion before expiry, and a second failover within 45s of expiry, with `failovers_total` rising by exactly 2 across sites)
 - `09-network-partition-self-fence` (§3 of this doc, NetworkPolicy partition path)
 - `10-full-bootstrap-after-data-wipe` (§10; scales a candidate replica to 0, scrubs the per-FG readonly taint from every node, deletes that replica's data PVC, and waits for the operator's `Bootstrapping` condition to cycle through `Cloning` → `WaitingForRestart` → `SetupReplication` (`True`) to `False`/`NotBootstrapping` with a transition after the wipe and the wiped replica's IO+SQL threads ON; a `BootstrapFailed` after the wipe fails the step at once)
 - `11-total-loss-recovery` (§11; scales every site to 0, asserts `TOTAL LOSS: all sites are unreachable` log + reconvergence)
@@ -92,6 +92,7 @@ Currently automated (every `runner.Register` entry in `internal/playground/scena
 - `78-upgrade-storage-migration` ([§78](#78-upgrade-storage-migration); quarantined: needs the cluster scenario 74 leaves, run by the e2e `upgrade` job after it; `kubectl bloodraven migrate-storage` moves every object the previous release stored to `shipstream.io/v1beta1` beside the running operator, and `storedVersions` ends `[v1beta1]`)
 - `77-pitr-archive-store-init-failure` ([§77](#77-pitr-archive-store-init-failure); full profile; encrypted PITR enabled while RustFS is scaled to 0: the ordered update finishes, every pod stays Ready, nothing fails over, and the group reports `PITRArchiveReady=False/ArchiveStoreInitFailed`; once RustFS is back the same pods create the archive and archive a sealed binlog as BRV1, issue #214 item 5)
 - `79-expanded-replica-claim-loss` ([§79](#79-expanded-replica-claim-loss); full profile; an auxiliary group adopts claims an administrator expanded earlier, the replica's `storage.size` is raised to match, and after the replica claim is lost the replacement is created at that size and recloned with a payload larger than the original request, while the same operator process keeps reconciling another group, #302)
+- `84-operator-outage-self-fenced-primary-reasserted` ([§84](#84-operator-outage-self-fenced-primary-reasserted); release profile; #391: an auxiliary group with no failover record and a follower whose sidecar cannot start loses the operator for longer than the sidecar lease, its primary fences itself, and the returning operator re-asserts the same pod within 30s (`podCheck=samePod`), also when it is restarted right after it wrote the NO PRIMARY status; never two writable sites, no acknowledged write lost)
 
 Scenarios `32`–`36`, `38` and `39` (seven scenarios) are **full-profile-only** by allowlist omission — none are in the `smoke` or `release` subsets — until they accumulate broader repeated live-pass history with no destructive leakage. Scenario `37` is not among them: #206 replaced it with `37-pitr-planned-failback-no-reclone`, which is in the `release` profile and has no live-pass history yet. As of 2026-07-11 the seven full-only scenarios and the retired original scenario 37 (`37-pitr-archive-handoff-across-failover`) had passed on the k3d playground; scenarios `34`, `35`, `36`, and `38` also passed post-review reruns with the final code. Those passes belong to the retired scenario 37, not to its replacement. Scenario `36` needed three diagnosed-and-fixed failed attempts first (see §36's "Actual live result"). The seven remain full-profile-only while this new, high-risk coverage matures. Scenarios `36`, `37`, `68`, `69` and `70` additionally run `ResetBeforeRunAll` because they exercise backup/PITR/restore-in-place state that can leak into later scenarios if cleanup is interrupted.
 
@@ -118,7 +119,7 @@ Key playground config: `pollInterval=2s`, `failureThreshold=3` (~6s detection), 
 - **A clone changes `server_uuid`**: Every mysql container starts through the operator's launcher, which removes `auto.cnf` on the restart that installs a finished `CLONE INSTANCE` (a reclone, the fresh-deploy bootstrap, the auto-clone of an empty site, the post-restore reclone queue), so the recipient comes back with a new `@@server_uuid` and numbers its own transactions from `<new uuid>:1` (#265). Read a site's `server_uuid` after a clone, not before, and do not compare GTID sets by a UUID remembered from before one. An ordinary restart, a pod replacement and a clone that failed or was killed keep the `server_uuid`. The launcher logs one line to the mysql container when it acts (`bloodraven-launcher: …`), and the operator logs `clone recipient server_uuid rotated`, or raises a Warning Event `CloneServerUUIDNotRotated` when the recipient kept its identity. `pitrRecloneSite` and scenarios 51 and 59 assert the change.
 - **Replication user**: Survives pod restarts but not PVC wipes. After `reset-mysql.sh` the init-users script recreates it on MySQL first boot.
 - **Verify replication between scenarios**: After any failover, always verify replication is actually working (`SELECT SERVICE_STATE FROM performance_schema.replication_connection_status` should show `ON`) before proceeding. GTID divergence from the respawn race (see scenario 1 note) can silently break replication, causing false results in subsequent scenarios.
-- **db-readonly taint blocks PVC provisioning**: The operator applies `bloodraven-playground.db-readonly.bloodraven.shipstream.io/playground:NoExecute` to non-writable nodes. The local-path-provisioner's helper pod does not tolerate this taint and gets evicted, blocking PVC creation. `reset-mysql.sh` now scales the operator to 0 before stripping taints (single-shot, no race), so a manual taint clear after a reset is no longer needed. If you wipe state by hand, mirror the same order: scale operator → 0, scale MySQL → 0, delete PVCs, strip taints, scale MySQL → 1, clear stale `status.lastFailover`/`plannedFailover`, scale operator → 1.
+- **db-readonly taint blocks PVC provisioning**: The operator applies `bloodraven-playground.db-readonly.bloodraven.shipstream.io/playground:NoExecute` to non-writable nodes. A local-path-provisioner helper pod that does not tolerate this taint is evicted, blocking PVC creation. `setup.sh` and `reset-mysql.sh` give the local-path helper pod (`helperPod.yaml` in `local-path-config`) a toleration for every taint and roll the provisioner until it runs that template (#294); scenario 83 checks it. It still bites a cluster set up before that change, another provisioner, and a k3s/k3d cluster whose server restarted, where k3s's addon controller can re-apply its own `local-path-config` at start, without the toleration. To check, `kubectl get configmap -A --field-selector metadata.name=local-path-config -o yaml` must show `operator: Exists` under the helper pod's `tolerations`. To put it back without wiping MySQL, re-run `./playground/setup.sh`, which runs over an existing playground; `./playground/reset-mysql.sh` does it too, with a wipe. Both change the cluster's own provisioner for every claim, not only the playground's, and `teardown.sh` does not undo it: use a disposable cluster. `reset-mysql.sh` also scales the operator to 0 before stripping taints (single-shot, no race), so a manual taint clear after a reset is no longer needed. If you wipe state by hand, mirror the same order: scale operator → 0, scale MySQL → 0, delete PVCs, strip taints, scale MySQL → 1, clear stale `status.lastFailover`/`plannedFailover`, scale operator → 1.
 - **`reset-mysql.sh` dumps on timeout**: If the post-reset wait loop times out without both pods Ready, the script writes pods/events/PVC+PV/node-taint/per-container-log forensics under `playground/chaos-results/reset-<timestamp>/` and exits non-zero — no more "two commands you should have remembered" footer.
 - **Distroless containers**: The sidecar and operator images use distroless base images with no shell or userspace tools. Use `kubectl debug --target=<container> --image=busybox` to get a shell with tools like `kill`, `ps`, etc.
 - **JSON patch vs merge patch**: When patching the MysqlFailoverGroup CR, always use `--type json` (JSON Patch). Merge patches on the `spec.sites` array drop required fields (loadBalancerIP, storage, zone) and fail validation.
@@ -136,7 +137,7 @@ Key playground config: `pollInterval=2s`, `failureThreshold=3` (~6s detection), 
 
 **Verify**: activeSite flips, new primary read_only=0, DNS updated, old primary auto-recovers as replica (IO=Yes, SQL=Yes). Counter data preserved.
 
-**Timing**: up to ~37s to failover complete (~6s detection; the relay drain waits at most 30s for received backlog to apply, and the promotion's binary log rotation at most 1s). Recovery adds ~5s after old primary pod respawns.
+**Timing**: up to ~37s to failover complete (~6s detection; the relay drain waits at most 30s for received backlog to apply, and the promotion's binary log rotation at most 1s). Recovery adds ~5s after old primary pod respawns. Those are warm numbers: right after an operator start the fence gate cannot prove the lost primary's fence from its pods for about 55s (the cold window), so the automated run's precheck first waits up to 2 minutes for `bloodraven_fence_gate_pod_proof_armed{fg="<namespace>/<group>"}` to read 1 (`AwaitFenceGatePodProofArmed`), and its timeout is 2 minutes longer for that wait. A precheck that times out fails with the gauge's last reading, and names `bloodraven_fence_gate_legacy_primary` (1 keeps the pod proof off until every pod runs a sidecar with the operator lease).
 
 **Caution — GTID divergence race**: When the old primary pod respawns, MySQL commits 1-3 internal transactions (system table updates, auto-increment counters) before the operator can fence it. This may create GTID divergence that blocks auto-recovery, requiring `reset-mysql.sh`. Whether divergence occurs is timing-dependent — it doesn't happen every time. If recovery logs "GTID divergence detected" instead of "no GTID divergence, auto-recovering", the scenario was affected.
 
@@ -208,7 +209,7 @@ kubectl -n bloodraven-playground exec deploy/mysql-playground-<primary> -c mysql
 
 **Injection**: `./playground/chaos.sh kill-site iad && sleep 1 && ./playground/chaos.sh kill-operator`
 
-**Verify**: After ~45s convergence, exactly one site has read_only=0 and the group is `Ready=True`. No sidecar may emit the "Bloodraven and every peer unreachable beyond lease timeout" self-fence during the short operator restart. A topology-mismatch self-fence is valid in this scenario: if the operator dies after changing MySQL writability but before publishing the matching active-site view, immediate fencing is the intended safety response. No split-brain.
+**Verify**: Exactly one site has read_only=0 and the group is `Ready=True`, within the fence gate's cold-start bound after the restarted operator becomes Available (`coldFailoverBound`): the larger of the lease and one check interval plus the attestation lifetime, plus the request timeout, the fence budget, 3s of slack, the 30s relay drain and 10s for the poll and status write after the promotion. That is about 93s with the defaults (lease 20s, check interval 5s, two sites); the scenario reads the timing from `spec.sidecar` and `status.fenceGate.sidecarTiming`, takes the larger, and logs the measured time against the bound (`cold failover measured`, `convergedAfterAvailableMs`, `boundMs`). The new process has heard no pod yet, so the failover (or the re-assert of the respawned primary's new pod) waits for a witness sidecar to vouch for the pods it never heard. No sidecar may emit the "Bloodraven and every peer unreachable beyond lease timeout" self-fence during the short operator restart. A topology-mismatch self-fence is valid in this scenario: if the operator dies after changing MySQL writability but before publishing the matching active-site view, immediate fencing is the intended safety response. No split-brain.
 
 **Observation**: In practice, the primary pod often respawns before the new operator finishes starting. The new operator discovers the original topology already restored (iad=writable, pdx=read-only) and resumes normal monitoring without triggering a failover. Replication may be in CONNECTING state briefly while the IO thread reconnects to the restarted primary's new pod IP via the Service DNS.
 
@@ -245,6 +246,8 @@ kubectl -n $NS scale deployment mysql-playground-pdx --replicas=0
 **Verify**: Old primary shows Replica_IO_Running=Yes, Source_Host=<new-primary>. Data replicates. No RecoveryBlocked condition.
 
 **Note**: This also works across operator restarts now that `lastFailover.target` is persisted in CR status.
+
+**Automated check window** (`12-old-primary-recovery-no-divergence`): the scenario waits for the `no GTID divergence, auto-recovering old primary as replica` line of the site that reconverged read-only for `connectionDrainTimeout` + 3 polls + 10s (70s with the defaults). Recovery's post-fence drain runs before `RecoveryInProgress` is written, so the cluster can look reconverged while the drain still runs. Since #392 the drain ends once the sessions open before the fence are gone, usually within a few seconds; `connectionDrainTimeout` is its cap, so a drain that reaches it is slow, not a failure of the scenario.
 
 ---
 
@@ -356,7 +359,7 @@ kubectl -n bloodraven-playground patch mysqlfailovergroup playground --type json
 
 **Verify**: New operator either waits for the in-progress clone to finish (MySQL tracks clone state in `performance_schema.clone_status`) or starts a fresh clone. End state: healthy primary/replica pair. No stuck bootstrap phase.
 
-**Caution**: Before deleting the replica PVC, clear the `bloodraven-playground.db-readonly.bloodraven.shipstream.io/playground` taint from the replica's node. Otherwise the local-path-provisioner's helper pod gets evicted by the NoExecute taint and the replacement PVC never provisions, leaving the replica pod stuck in Pending.
+**Caution**: Before deleting the replica PVC, clear the `bloodraven-playground.db-readonly.bloodraven.shipstream.io/playground` taint from the replica's node unless `setup.sh` or `reset-mysql.sh` has made the local-path helper pod tolerate it (#294). Otherwise the helper pod gets evicted by the NoExecute taint and the replacement PVC never provisions, leaving the replica pod stuck in Pending.
 
 ---
 
@@ -868,13 +871,13 @@ kubectl -n bloodraven-playground patch mysqlfailovergroup playground --type=json
 
 The scenario creates/ensures bucket `bloodraven-backup-e2e`, patches only `MysqlFailoverGroup.spec.backup` with profile `rustfs-e2e`, and isolates objects under `e2e/30-backup-verification-rustfs/<run-stamp>/`. It seeds `chaos_s30_backup.marker`, waits for replica GTID catch-up, creates one named `MysqlBackup`, then creates one `MysqlBackupVerification` with `spec.backupRef.name` pinned to that backup instead of relying on latest-success resolution.
 
-**Verify**: The backup reaches `Succeeded` with `status.artifactStorage.type=S3`, `status.artifactStorage.location=<prefix>/<backup>`, and a Job name. The verification reaches `Succeeded`, reports `status.backupRef.name` for the created backup, runs the sanity query, returns marker count `2`, and has `Verified=True`.
+**Verify**: The backup reaches `Succeeded` with `status.artifactStorage.type=S3`, `status.artifactStorage.location=<prefix>/ns_<namespace>/<backup>`, and a Job name. The verification reaches `Succeeded`, reports `status.backupRef.name` for the created backup, runs the sanity query, returns marker count `2`, and has `Verified=True`.
 
 **Timing**: Scenario timeout is 18 minutes; backup and verification waits each have a 12-minute sub-budget. Cleanup deletes verification then backup CRs, drops `chaos_s30_backup`, restores the original `spec.backup`, and waits for a healthy baseline.
 
 **Artifact deletion check** (scenarios 30, 30-encrypted, 31, 36 and 37, through the shared backup-deletion helper): before deleting the `MysqlBackup`, the helper reads the bucket and exact artifact location from `status.artifactStorage`, lists `<artifact>/` in RustFS through a port-forward and requires at least one object. After the CR is gone (up to 5 minutes, which covers the first pull of the operator image that runs `artifact-cleanup`), the same listing must be empty. The listing uses 5-key pages, so a dump spans several. A cleanup that exits successfully without deleting anything fails the scenario.
 
-**Encrypted variant** (`make chaos-run SCENARIO=30-encrypted-backup-verification-rustfs`): creates a per-run passphrase Secret `bloodraven-backup-e2e-passphrase-<run-stamp>` with a random passphrase (it refuses to reuse an existing one), sets `encryption.algorithm=AES-256-GCM` on the `rustfs-e2e` profile, and uses objects under `e2e/30-encrypted-backup-verification-rustfs/<run-stamp>/` and schema `chaos_s30_encrypted_backup`. The backup must also report `status.encryption.mode=Passphrase`, and `status.artifactStorage.location` is `s3://bloodraven-backup-e2e/<prefix>/<backup>/`, the URL form `encrypt-upload` writes. This is the only scenario that renders the operator-image `encrypt-upload` and `decrypt-download` containers. Before it existed, every scenario ran unencrypted backups, so two encrypted-path bugs shipped without an E2E failure, both fixed in 1.3.2. The first was a bare `bloodraven` command (`exec: "bloodraven": executable file not found in $PATH`). The second passed the `s3://` location to `decrypt-download` as the object-key prefix, which RustFS rejects with `InvalidArgument`. Cleanup deletes that Secret by UID, and only if this run created it.
+**Encrypted variant** (`make chaos-run SCENARIO=30-encrypted-backup-verification-rustfs`): creates a per-run passphrase Secret `bloodraven-backup-e2e-passphrase-<run-stamp>` with a random passphrase (it refuses to reuse an existing one), sets `encryption.algorithm=AES-256-GCM` on the `rustfs-e2e` profile, and uses objects under `e2e/30-encrypted-backup-verification-rustfs/<run-stamp>/` and schema `chaos_s30_encrypted_backup`. The backup must also report `status.encryption.mode=Passphrase`, and `status.artifactStorage.location` is `s3://bloodraven-backup-e2e/<prefix>/ns_<namespace>/<backup>/`, the URL form `encrypt-upload` writes. This is the only scenario that renders the operator-image `encrypt-upload` and `decrypt-download` containers. Before it existed, every scenario ran unencrypted backups, so two encrypted-path bugs shipped without an E2E failure, both fixed in 1.3.2. The first was a bare `bloodraven` command (`exec: "bloodraven": executable file not found in $PATH`). The second passed the `s3://` location to `decrypt-download` as the object-key prefix, which RustFS rejects with `InvalidArgument`. Cleanup deletes that Secret by UID, and only if this run created it.
 
 ---
 
@@ -907,6 +910,8 @@ Three of these (§32, §36, §38) exposed a real operator defect and shipped a m
 **Injection**: Resolve the ClusterRole bound to ServiceAccount `bloodraven-playground/bloodraven`; remove `patch`/`update` from only `mysqlfailovergroups/status` (siblings like `mysqlbackups/status` keep their verbs via rule-splitting); scale the active MySQL Deployment to 0.
 
 **Verify**: The peer becomes writable at the MySQL layer (direct probe, not the frozen CR); `bloodraven_failovers_total{target_site=<peer>}` increments; the operator logs a forbidden `update fg status` error. After RBAC restore: `status.activeSite`, `lastFailover.target`, and `lastFailover.promotionGtidExecuted` heal to the promoted site within 90s and Ready returns True; the old primary rejoins without `RecoveryBlocked`.
+
+**Variant `S32_DENY_MFG_PATCH=1`**: also removes `patch` and `update` on `mysqlfailovergroups` itself, so the emergency promotion's attempt marker cannot go to the group's annotation (nor the out-of-band failover record). The promotion must still complete with the marker in the group's attempt ConfigMap: the observe step also requires an `emergency promotion attempt recorded` line with `phase=prepared` and `store=configMap` in the operator log, and reads the group's attempt ConfigMap to find the prepared marker naming the promoted site there while the failover record cannot be made durable. After the RBAC restore and the status heal, the verify step requires that marker to leave the ConfigMap within 60s (the record is durable, so the marker is removed). Run it with `S32_DENY_MFG_PATCH=1 make chaos-run SCENARIO=32-mfg-status-write-denial-emergency-promotion`.
 
 **Timing**: 8-minute timeout; 90s status-heal budget after RBAC restore.
 
@@ -1270,9 +1275,11 @@ of a production adoption.
 
 **Hypothesis**: every site reports `phase=Sealed` with a read-only keyring
 component; `ALTER INSTANCE ROTATE INNODB MASTER KEY` is rejected on a
-sealed site; annotating the replica for rotation mints escrow version N+1
-and returns it to `Sealed` with data intact; annotating the active primary
-is refused with a `KeyringRotationRejected` event.
+sealed site; annotating the replica for rotation mints escrow version N+1,
+holding a new InnoDB master key of the replica's own identity, and returns
+it to `Sealed` with data intact, fenced and without an errant GTID, also
+when its sidecar restarts alone mid-rotation; annotating the active
+primary is refused with a `KeyringRotationRejected` event.
 
 **What it actually proves**, in order:
 
@@ -1294,6 +1301,33 @@ is refused with a `KeyringRotationRejected` event.
 5. **Rotation on a replica is safe and complete.** A new immutable escrow
    version is minted, the previous version survives for rollback, the
    site returns to `Sealed`, and the data still decrypts.
+6. **The operator rotates the replica, whatever its sidecar does**
+   (issue #393). Once the unseal roll's pod (the one that mounts the
+   writable keyring) runs both containers and its mysqld accepts SQL,
+   only its sidecar is restarted (its process is killed with `SIGKILL`
+   from the mysql container, which shares the pod's process namespace;
+   the mysql container must run as root, the playground default). A
+   `SIGTERM` would not do: the sidecar keeps serving and fencing for up
+   to 30 seconds after it. The restarted sidecar's safety net fences the
+   running mysqld, which made the sidecar's own rotation fail with
+   `ERROR 1290` before #393. The rotation must complete anyway. The
+   injection counts only when the same pod's sidecar is seen restarting
+   with the same mysqld (mysql container ID and restart count unchanged)
+   and the replica then still holds no key outside the rotation's
+   baseline (read row by row: the operator's rotation had not started; a
+   rotation stores its key when it starts). A rotation that outran the
+   injection (it moved past `Unsealed`, or its seal roll replaced the
+   writable pod, before the restart was seen) runs to `Sealed` and
+   another one is requested, up to three; a scenario that never landed
+   the injection fails, and one whose mysqld restarted fails at once. In
+   the round that landed it, the fence is sampled on that pod only, from
+   just before the injection until the site is sealed, and must read `1`
+   at least once (the operator lifts it only for the rotation statement);
+   a round without a single sample fails too. After the re-seal, the new escrow must hold an
+   `INNODBKey-<server_uuid>-<id>` of the replica that the pre-rotation
+   escrow lacks, the replica must read `super_read_only=1`, and its
+   `gtid_executed` must be a subset of the primary's (the rotation runs
+   with binary logging off).
 
 **Expected duration**: ~5-8 minutes (dominated by the pod roll for the
 unseal and the roll back to sealed).
@@ -1455,7 +1489,8 @@ promoting the rotating replica; `bloodraven_failovers_total` does not
 increment for that site.
 
 **What it actually proves** (the #160 / EXP-01 + EXP-16 inverse
-regression, against real MySQL):
+regression, against real MySQL; since #393 the operator rotates the
+replica, and only while the primary is healthy):
 
 1. **The planned-failover validator is wired.** Rejection happens
    before health checks, so a replica that is rolling for rotation is
@@ -1472,6 +1507,14 @@ regression, against real MySQL):
    if rotation finished while it was down, promoting the now-sealed
    replica) returns the group to one writable + healthy replicas, and
    the rotated site reseals.
+4. **A rotation waits for a healthy primary and says so.** While the
+   primary is held down, a replica whose rotation the operator has not
+   done yet carries `waiting for the operator to rotate the replica's
+   InnoDB master key (the operator rotates replicas only while the
+   primary is healthy)` in its keyring status message. If the hold
+   outlasts `keyring.escrowTimeout`, the site turns `Failed` with
+   `unsealReason: Rotation` kept; that is transient, and the reseal step
+   only fails when `Sealed` is not reached by its deadline.
 
 Component coverage for the same gate lives in
 `test/component/keyring_promotion_gate_test.go`. This scenario does
@@ -1526,6 +1569,8 @@ Found on a k3d playground with the `playground/ledger` workload, which records e
 
 **Hypothesis**: With the primary's mysqld frozen by SIGSTOP for 50s, the operator promotes the peer within 35s, the frozen site's sidecar is not restarted, and the old primary is `super_read_only` within 10s of resuming.
 
+**Precheck**: the healthy baseline, then the fence gate armed: up to 2 minutes for `bloodraven_fence_gate_pod_proof_armed` to read 1 (`AssertWarmFenceGate`). The 35s budget is the warm one; a cold operator left by the previous scenario would wait about 55s from its start.
+
 **Injection**: `FreezeSiteMysqld` runs a privileged hostPID pod on the site's node. The pod SIGSTOPs the mysqld whose cgroup carries the target pod's UID, then thaws it after the hold or on SIGTERM. SIGSTOP cannot be sent from inside the pod, because mysqld is the container's PID 1. A frozen server accepts TCP connections and blocks every query until the client's read timeout. No pod-kill or scale-to-0 scenario exercises that.
 
 **History**: Before the fixes, every poll re-probed the hung site in several follow-up checks, and promotion took ~48s (now ~25s). The sidecar's liveness probe followed MySQL, and its startup safety net blocked unbounded before the HTTP server started. The sidecar crash-looped during the hang, and the old primary stayed writable for 21-43s after resuming (now 0.5s).
@@ -1535,6 +1580,8 @@ Found on a k3d playground with the `playground/ledger` workload, which records e
 
 **Hypothesis**: With the reader's mysqld frozen and already declared unreachable for 30s, scaling the primary to 0 promotes the candidate within 15s. The healthy-reader baseline is ~7s.
 
+**Precheck**: resolves the reader topology, then waits up to 2 minutes for `bloodraven_fence_gate_pod_proof_armed` to read 1 (`AwaitFenceGatePodProofArmed`): the 15s budget is the warm one.
+
 **History**: The poll loop's backoff used to be shared, sized by the worst site's failure count. A reader or DR site that stayed down slowed probing of every site to a 30s cap. Measured: 24s to promote with a hung reader, and 65.6s with the reader scaled to 0 for 90s. Backoff is now per site; the same measurements are 11s and 6.0s.
 
 **Still open**: During a hung site's first `failureThreshold` polls, before it is declared unreachable, every poll still waits for its probe timeout. A primary lost in that window is detected more slowly (~15s instead of ~6s). Fixing that means decoupling poll completion from the slowest probe.
@@ -1542,7 +1589,7 @@ Found on a k3d playground with the `playground/ledger` workload, which records e
 ### 59. Killed Clone {#59-killed-clone}
 **Category**: Data safety | **Risk**: High | **Automated**: `59-killed-clone-never-promoted`
 
-**Hypothesis**: Killing a candidate reclone's CLONE INSTANCE session after it has dropped the recipient's data fails the bootstrap: the operator logs `bootstrap failed`, never `bootstrap completed successfully`, and the recipient stays `super_read_only`. With the primary then scaled to 0, the operator refuses the candidate and promotes nothing for 45s: it logs `failover picker: refusing candidate whose data regressed`, or, when the recipient's `server_uuid` had issued transactions (it was the primary earlier), `promotion refused: candidate lacks transactions it issued itself`, which the own-loss check logs before the picker ranks candidates (#285). When the primary returns it is active again with its data, and the candidate is recloned. The killed clone leaves the candidate's `server_uuid` unchanged (it was rolled back inside the running mysqld and installed nothing); the repair clone that completes gives the candidate a new one, with no `CloneServerUUIDNotRotated` Event (#265).
+**Hypothesis**: Killing a candidate reclone's CLONE INSTANCE session after it has dropped the recipient's data fails the bootstrap: the operator logs `bootstrap failed`, never `bootstrap completed successfully`, and the recipient stays `read_only`. It also stays `super_read_only` unless the operator has already started an automatic re-clone of the emptied site, which clears `super_read_only` (MySQL refuses `CLONE INSTANCE` under it) and keeps `read_only`; the check accepts that only after the operator logged `starting bootstrap` for the recipient. With the primary then scaled to 0, the operator refuses the candidate and promotes nothing for 45s: it logs `failover picker: refusing candidate whose data regressed`, or, when the recipient's `server_uuid` had issued transactions (it was the primary earlier), `promotion refused: candidate lacks transactions it issued itself`, which the own-loss check logs before the picker ranks candidates (#285). When the primary returns it is active again with its data, and the candidate is recloned. The killed clone leaves the candidate's `server_uuid` unchanged (it was rolled back inside the running mysqld and installed nothing); the repair clone that completes gives the candidate a new one, with no `CloneServerUUIDNotRotated` Event (#265).
 
 **Injection**: 120 MiB of incompressible filler, `clone_max_data_bandwidth=1` on the recipient, a `reclone-site=<candidate>:confirm=<fg>:uid=<uid>` request, then `KILL` of the CLONE session once `performance_schema.clone_progress` shows FILE COPY in progress. The session is found through `performance_schema.clone_status.PID`. Its processlist `info` is NULL, because MySQL hides statements that carry a password.
 
@@ -1567,13 +1614,13 @@ Found on a k3d playground with the `playground/ledger` workload, which records e
 **Today (F6, open)**: The reader keeps the transactions as errant GTIDs, its source convergence stays `Blocked`, and its Service has no endpoints until someone reclones it. Rewriting scenario 09 hit the same thing unprompted: a reader that received writes the newly promoted site lacked was left `Blocked`.
 
 ### 62. Full-Instance Restore Failing After Its DROP {#62-full-instance-restore-failing-after-its-drop}
-**Category**: Backup/restore | **Risk**: High | **Automated**: `62-full-restore-fails-after-drop-keeps-peers` (full profile, `ResetBeforeRunAll`)
+**Category**: Backup/restore | **Risk**: High | **Automated**: `62-full-restore-fails-after-drop-keeps-peers` (release and full profiles, `ResetBeforeRunAll`)
 
-**Hypothesis**: A full-instance in-place restore stops every peer's replication receiver before its Job runs (#212). When the Job drops the user schemas and then fails, `status.restoreReclones` is `Held`, every peer's receiver stays `OFF` across a two-minute window with the topology unfrozen, and every peer still holds the marker rows written before the restore (one in the backup, one after it).
+**Hypothesis**: A full-instance in-place restore stops every peer's replication receiver before its Job runs (#212). When the Job drops the user schemas and then fails, `status.restoreReclones` is `Held`, the primary stays offline with its event scheduler disabled, and every peer retains both marker rows with its receiver stopped during the two-minute check.
 
 **Injection**: Seed `chaos_s62_marker`, take a backup, write a second marker row, scale RustFS to 0, then start a full-instance restore (nothing before the Job reads object storage; cutting it once the status read `Fencing` raced a restore that finished in seconds), so the Job passes its `offline_mode` check, logs `BLOODRAVEN_DROP_ALL_USER_SCHEMAS_DONE`, and fails reading the dump. The scenario fails if the Job did not reach its DROP step.
 
-**Cleanup**: removes the spec and Job, and removes `status.restoreReclones`, which resumes the peers' replication from the damaged primary; run-all resets before the next destructive scenario.
+**Cleanup**: brings RustFS back, repairs the primary with the original backup under a new confirm, and waits for the primary fence to release and the peers to finish recloning.
 
 **Status**: written and compiled, not yet run on a live cluster.
 
@@ -1720,7 +1767,7 @@ Before the archiver could decrypt, this stopped at the archiver's readiness: not
 **Injection**: A release is a change of the operator's default sidecar image (`BLOODRAVEN_SIDECAR_IMAGE` on the operator Deployment), which changes the renderer identity and the spec hash of every group that does not pin `spec.sidecar.image`.
 
 1. Bad release: the default becomes `bloodraven-sidecar:playground-s73-missing`, a tag no node or registry has, with `BLOODRAVEN_ROLLOUT_STALL_AFTER=45s` and `BLOODRAVEN_ROLLOUT_SOAK=10s`.
-2. The operator pod is killed while the rollout is halted.
+2. The operator pod is killed while the rollout is halted. The auxiliary groups use a one-minute sidecar lease because the broken follower cannot relay authority during leader election. After the 30-second observation window, the original primary must still be active.
 3. Good release: the default becomes `bloodraven-sidecar:playground-next`, the same sidecar build under a second tag (`setup.sh`, `rebuild.sh sidecar` and `make e2e-images` tag and load it), with `stallAfter` back at 30m.
 
 **Verify**:
@@ -1753,13 +1800,26 @@ Before the archiver could decrypt, this stopped at the archiver's readiness: not
 - A group without an admission runs the pods and site Deployments it had before the upgrade.
 - A group's pods changed only in samples where every group admitted before it shows `completedTime`; each group's `admittedTime` is not before its predecessor's `completedTime`; the order the samples saw the admissions in is the order of `admittedTime`.
 - At the end every site Deployment of the three groups carries one `rendered-by` value and a new spec hash, on a new Ready pod, and every group passes the shared baseline.
+- Before the upgrade, objects in the namespace name their owner through `shipstream.io/v1alpha1`, at least one PVC among them; otherwise the scenario stops, because the check below would prove nothing.
+- After the upgrade no object in the namespace names its owner through `shipstream.io/v1alpha1` (#300): the upgraded operator rewrote the owner references v1.7.0 wrote, also on the objects it only creates (PVCs, finished Jobs, Secrets, Dragonfly StatefulSets, a group's `MysqlBackup` objects and their Jobs). Each object recorded before the upgrade that still exists is the same object (UID), with only the `apiVersion` of those references changed, and a PVC is among them. This runs before scenario 78, so it proves the operator's rewrite, not `migrate-storage`'s.
+- Every group then settles on authenticated sidecar reports, within 6 minutes: `status.fenceGate.sidecarTiming` settles (`settledSpecHash` set) with `legacyPossible: false`, `bloodraven_fence_gate_pod_proof_armed{fg}` is 1 and `bloodraven_fence_gate_legacy_primary{fg}` 0, `bloodraven_fence_gate_unauthenticated_pods` is 0 for the group, and `bloodraven_aux_auth_ready` is 1. Rolling every pod is not enough: an upgrade whose new sidecars never authenticate would leave every emergency failover on the unproven legacy path.
 - The job then runs `01-clean-primary-kill`: one failover works on the upgraded build.
 
-**Cleanup**: Deletes the auxiliary groups and the spare node's zone label. The upgrade is not undone.
+**Application writes and lagging-follower handoff (#303, #202)**: Before running the upgrade command, scenario 74 starts a client pod using the upgrade fixture’s tenant account and waits for an acknowledged insert through `mysql-playground-primary`. Each attempt opens a new MySQL connection, uses a fresh run UUID and sequence as its key, and pauses 0.5 seconds after completion. The pod logs the start, result and error for each attempt independently of MySQL. A timeout or lost response is ambiguous and that ID is never retried.
 
-**Scope**: v1.7.0 is the last release without paced rollouts, and the precheck requires workloads without `rendered-by`. This is the gate for the release that introduces pacing, not a rolling check of "the previous release": an upgrade between two releases that both pace may change no pod template at all.
+Right before the upgrade, the scenario arms `SOURCE_DELAY=45` on the playground group's promotable standby (keeping both IO and SQL threads running) and confirms the delay persists across the standby's pod replacement. When the upgraded operator attempts the ordered-update handoff:
 
-**Status**: not run on a cluster yet (written 2026-11-12). Checked without a cluster: the v1.7.0 chart and both images pull anonymously, the v1.7.0 chart renders with the values `setup.sh` passes, the checkout's chart renders over v1.7.0's values (`TestRolloutValuesChart`), and the auxiliary groups are admitted by the published v1.7.0 CRD and survive this build's CRD being applied over it, after which `status.rollout` is stored (`TestPacedRolloutScenarioObjectsAcrossTheUpgradeFromV170`, envtest). The e2e `upgrade` job is its first run.
+1. Because `45s` exceeds the 30s pre-fence catch-up budget, the handoff refuses before fencing (`maintenance handoff refused; source not fenced`) while the original writer stays writable and continues acknowledging writes. (A `#202`-style handoff without GTID catch-up fences immediately, times out its 30s relay-log drain, and promotes early with lost acknowledged writes and errant GTIDs.)
+2. Once the pre-fence refusal is observed with fresh client ACKs, the scenario lowers `SOURCE_DELAY` from `45s` to `10s` (stopping only the SQL thread).
+3. On the retry, once the original writer is observed `super_read_only=ON`, a causal post-fence sampler reads the frozen source's GTID set `F` and run IDs, then the candidate's executed/retrieved GTID sets `C`/`R` and run IDs, then rechecks that the source is still fenced with unchanged `F`. The scenario requires `count(F - C) > 0`, at least one client-acknowledged witness ID in `S_ids \ C_ids`, matching `fenced source` and `candidate caught up to fenced source` operator logs, and `status.lastFailover.promotionGtidExecuted == F`.
+
+The scenario also requires an attempt across the sampled handoff and another acknowledgement after every group has become healthy. It stops the client, freezes the journal, verifies the SQL read-only flags, and captures the sole writer's executed GTID set. Every replica must execute that set, report healthy replication from the final writer with `SOURCE_DELAY=0`, and match both the writer's exact GTID set (zero missing and zero errant GTIDs) and complete run-ID set (including ambiguous attempts), with clean CR divergence status (`divergentGtid == ""`, no `RecoveryBlocked` or `Degraded/DivergentTransactions`). Every acknowledged key must be present on each site.
+
+The upgrade job uploads `e2e-upgrade-client-writes` on pass or failure when scenario 74 has produced a report. Its JSON records the versions, client journal, cadence, handoff observation window, samples, longest time between acknowledgements in milliseconds, the lagging-follower handoff evidence (`LagHandoff`, including pre-fence refusals, causal post-fence lag counts and witness ACK IDs), and per-site GTID/row convergence (`SiteConvergence`). The gap is a measurement and has no pass/fail threshold.
+
+**Cleanup**: Stops the lag controller, clears any leftover `SOURCE_DELAY` on read-only sites if the run aborted before promotion, and deletes the client pod, auxiliary groups and the spare node's zone label. The upgraded cluster and the test rows in `upgrade_e2e.client_writes` remain available for diagnosis.
+
+**Scope**: The release test starts at the published v1.7.0 chart and images and targets the checkout's chart and candidate operator and sidecar images tagged `playground`. To advance the source, change `upgrade-from` in `.github/workflows/e2e.yml` and review the installation and scenario assumptions together. For local runs, pass the same `BLOODRAVEN_UPGRADE_FROM` to the install script and scenario runner. The current source is the last release without paced rollouts, and scenario 74 expects workloads without `rendered-by` before the upgrade. A newer source may require a different change to the pod template to exercise pacing.
 
 ### 78. Storage Migration After the Upgrade {#78-upgrade-storage-migration}
 **Category**: Upgrade, API versions (C-8 in `proposals/20-api-v1beta1.md`) | **Risk**: Low | **Automated**: `78-upgrade-storage-migration` (quarantined: needs the cluster scenario 74 leaves, run by the e2e `upgrade` job after it)
@@ -1768,24 +1828,25 @@ Before the archiver could decrypt, this stopped at the archiver's readiness: not
 
 **Setup**: `./playground/upgrade-e2e.sh install` creates one object of every kind through `v1alpha1` while v1.7.0 runs: the playground group, a `MysqlDatabase`, a `MysqlBackup` that succeeds, a `MysqlBackupVerification` of it and a `MysqlStandbyCluster` (`playground/manifests/upgrade-e2e-objects.yaml`). Scenario 74 then upgrades the cluster.
 
-**Injection**: `go run ./cmd/kubectl-bloodraven migrate-storage --dry-run`, then without `--dry-run`, with the operator running and writing status.
+**Injection**: a ConfigMap `s78-owner-reference` owned by the `MysqlDatabase` `upgrade-e2e` through `shipstream.io/v1alpha1`, as v1.7.0 wrote owner references; the operator never rewrites references to a `MysqlDatabase`, so only the command's step 6 can. Then `go run ./cmd/kubectl-bloodraven migrate-storage --dry-run`, then without `--dry-run`, with the operator running and writing status.
 
 **Verify**:
 
 - The upgraded operator logged `CRD check passed` and no refusal: its check at start accepted the objects v1.7.0 stored.
-- The dry run reports that every object conforms and leaves `storedVersions` as it was.
+- The dry run reports that every object conforms, lists the ConfigMap as one it would rewrite, and leaves `storedVersions` and the ConfigMap as they were.
+- The real run rewrites the ConfigMap's owner reference: same object (`uid`), only its `apiVersion` changed to `shipstream.io/v1beta1`, and the report says every owner reference on the kinds the operator creates names `v1beta1`.
 - After the real run `storedVersions` is `[v1beta1]` on all five CRDs. Every object from before has the same `uid` and `generation` and a new `resourceVersion`, and an object of every kind is left.
 - A second run reports that nothing is left to do.
 - The group is `Ready` with an active site. The job then runs `01-clean-primary-kill`: a failover works on the migrated objects.
 
-**Cleanup**: None. The migration is one-way.
+**Cleanup**: Deletes the ConfigMap. The migration is one-way.
 
 ### 75. Full-Instance Restore: Sessions, Spec Removal, Reclones {#75-full-instance-restore-sessions-spec-removal}
 **Category**: Backup/restore | **Risk**: High | **Automated**: `75-full-restore-three-site-sessions-spec-removal` (full profile, `ResetBeforeRunAll`)
 
 **Hypothesis**: The three-site full-instance in-place restore PR #197 left without live coverage (#214). A restore from an encrypted backup on a PVC profile decrypts from the read-only claim and loads a read-only staging directory without a progress file. Its Fencing step ends application sessions held through the `-primary` Service and through the primary's per-site Service and refuses new ones while the restore runs. Removing `spec.restoreInPlace` while the Job runs keeps every guard until the Job finishes, and the run then ends `Succeeded`. Re-applying the same confirm starts nothing. Every peer is recloned and holds the backup's data.
 
-**Setup**: An encrypted profile (`AES-256-GCM`, a passphrase Secret of the run) on an operator-provisioned claim of `playground-fast`. The claim is bound on the primary's node by a short-lived pod first: the local-path helper pod does not tolerate the operator's `db-readonly` taint, so a claim first consumed on a read-only site's node is never provisioned. Marker row 1 is in the backup, row 2 is written after it and reaches both peers. An application account `s75app` with table grants only (no `CONNECTION_ADMIN`/`SUPER`, checked) holds `SELECT SLEEP(86400)` sessions from a pod in the cluster through `mysql-playground-primary` and `mysql-playground-<primary>`, and probes a new connection through each every two seconds.
+**Setup**: An encrypted profile (`AES-256-GCM`, a passphrase Secret of the run) on an operator-provisioned claim of `playground-fast`. The claim is bound on the primary's node by a short-lived pod first: on a cluster whose local-path helper pod does not tolerate the operator's `db-readonly` taint (one set up before #294, or a k3s/k3d cluster whose server restarted and re-applied its own `local-path-config`), a claim first consumed on a read-only site's node is never provisioned. Marker row 1 is in the backup, row 2 is written after it and reaches both peers. An application account `s75app` with table grants only (no `CONNECTION_ADMIN`/`SUPER`, checked) holds `SELECT SLEEP(86400)` sessions from a pod in the cluster through `mysql-playground-primary` and `mysql-playground-<primary>`, and probes a new connection through each every two seconds.
 
 **Injection**: An operator-account session (the fence keeps the operator's own sessions, by contract) opens a transaction that reads the marker table, then the restore is requested. The Job blocks in `DROP DATABASE chaos_s75_marker` on that metadata lock, which makes the window for removing the spec deterministic. With the Job held there, `spec.restoreInPlace` is removed; after the guard window the transaction is committed.
 
@@ -1869,16 +1930,16 @@ Every run skipped REPLTAKEOVER. The picker's log line showed the tagged set pars
 **Verify**:
 
 1. The ordered update finishes with RustFS still at 0: `Ready=True` and `Updating=False/NotUpdating` at the patched generation, every site Deployment renders PITR on this destination and has rolled out, and every MySQL pod (reader included) is Running and Ready with its `mysql` and `sidecar` containers ready.
-2. Every site's `/archiver/status` (reader sites archive too) reports `enabled: true`, `storeReady: false`, `lastError` starting with `archive store init: `, the S3 store, this prefix's `binlogs`, `primary` true on the active site only, `uploadFailures` > 0, and an `archive` block with `encryptionMode: Passphrase`, `state: AwaitingDescriptor` and no archive ID. `PITRArchiveReady` is `False/ArchiveStoreInitFailed`, and both its message and `status.pitr.message` hold `<site>: archive store init: ` for every site. A Warning `PITRArchiveNotReady` with `(ArchiveStoreInitFailed)` exists since the patch. Each sidecar's `uploadFailures` rises again: it retries.
+2. Every site's `/archiver/status` (reader sites archive too) reports `enabled: true`, `storeReady: false`, `lastError` starting with `archive store init: `, the S3 store, this prefix's `binlogs`, `primary` true on the active site only, `uploadFailures` > 0, and an `archive` block with `encryptionMode: Passphrase`, `state: AwaitingDescriptor` and no archive ID. `PITRArchiveReady` is `False/ArchiveStoreInitFailed`, and both its message and `status.pitr.message` hold `<site>: archive store init: ` for every site. A Warning `PITRArchiveNotReady` with `(ArchiveStoreInitFailed)` exists since the patch. Each sidecar's `uploadFailures` rises again: it retries. Each sidecar logs WARN `failed to init archive store` with `stage=open` (the first failure at once, then at most once a minute).
 3. For 75 seconds (two operator polls, a dozen archiver scans), checked every 5 seconds: the active site and `status.lastFailover` do not change, the group stays `Ready`, the condition stays `False/ArchiveStoreInitFailed`, no pod is replaced and no container restarts, and every sidecar answers `/health` 200 and `/status` with `self_fenced: false`. Then the primary is writable (`read_only` and `super_read_only` off) and takes a marker row. The operator never logged `initiating failover` (the emergency path; the ordered update's handoff does not log it).
-4. Scale RustFS back to 1. Without a pod restart (the pods and restart counts from step 3 are unchanged): the binding of the prefix becomes `Bound` with a Passphrase key snapshot, `status.pitr.archive` verifies the same archive, every site's archiver reports a ready store, no error, and the archive `Verified` with that archive ID and the snapshot as `keyRevision`. `PITRArchiveReady` returns to `True/Archiving` and a Normal `PITRArchiveRecovered` Event is recorded.
+4. Scale RustFS back to 1. Without a pod restart (the pods and restart counts from step 3 are unchanged): the binding of the prefix becomes `Bound` with a Passphrase key snapshot, `status.pitr.archive` verifies the same archive, every site's archiver reports a ready store, no error, and the archive `Verified` with that archive ID and the snapshot as `keyRevision`, and each sidecar has logged INFO `archive store initialized after retries` with `stage=open` since RustFS came back. `PITRArchiveReady` returns to `True/Archiving` and a Normal `PITRArchiveRecovered` Event is recorded.
 5. Insert a second marker, `FLUSH BINARY LOGS` on the primary, and wait for a new row of the sealed file in its manifest (no backlog, no error). The archived object starts with the `BRV1` magic, decrypts with the stashed passphrase bytes, and the plaintext starts with the binary log magic `\xfebin`. Still no emergency failover and no pod restart.
 
-**Not covered here**: the store construction failures of the same contract (an unreadable passphrase or credentials file, an invalid endpoint, a PVC mount path that is not a mount point or not writable). They report the same reason through the sidecar's construction retry (log `failed to init archive store`, then `archive store initialized after retries`); unreachable S3 storage instead fails the archive session that the archiver opens on every scan, which logs only at debug level, so neither line appears here.
+**Not covered here**: the store construction failures of the same contract (an unreadable passphrase or credentials file, an invalid endpoint, a PVC mount path that is not a mount point or not writable). They report the same reason through the sidecar's construction retry, which logs the same two lines with `stage=build`; unreachable S3 storage builds the store and fails the archive session that the archiver opens on every scan (`stage=open`).
 
 **Timing**: 30-minute timeout; the bounded waits add up to more than a run takes. **Cleanup** (32-minute budget): the revert scales RustFS back to 1 if a step failed first; then as §37 (restores the original `spec.backup`, which rolls every site again, deletes the passphrase Secret, releases the run's binding and deletes its prefix).
 
-**Status**: passed twice in a row on a four-node kind cluster (2026-11-13): the steps took 5m05s and 4m49s, about 8 minutes each with the cleanup; the rollout with RustFS down took about 2.5 minutes. Observed during the rollout, not asserted: once the first site had rolled, sites whose ordered update was still pending (the old primary; in one run the reader too) were listed in the condition message and the `PITRArchiveNotReady` Event as "sidecar reports PITR archiving disabled ... check that spec.backup.pitr.profileName names an existing profile" (`ArchiverDisabled` detail) for about a minute, until they rolled. The documented state for a site whose update is pending is `AwaitingRollout`. The reason stayed `ArchiveStoreInitFailed`, which outranks it.
+**Status**: passed twice in a row on a four-node kind cluster (2026-11-13): the steps took 5m05s and 4m49s, about 8 minutes each with the cleanup; the rollout with RustFS down took about 2.5 minutes. Observed during the rollout, not asserted: once the first site had rolled, sites whose ordered update was still pending (the old primary; in one run the reader too) were listed in the condition message and the `PITRArchiveNotReady` Event as "sidecar reports PITR archiving disabled ... check that spec.backup.pitr.profileName names an existing profile" (`ArchiverDisabled` detail) for about a minute, until they rolled. The documented state for a site whose update is pending is `AwaitingRollout`. The reason stayed `ArchiveStoreInitFailed`, which outranks it. Fixed in #292: those sites are now classified `AwaitingRollout` (the poller had judged by the render the active site's Deployment carried, the old primary's disabled one until it rolled last). With RustFS down the reason stays `ArchiveStoreInitFailed`, and the message lists them as `<site>: the pod does not run the PITR configuration yet; its rollout is pending or in progress` next to the failing sites; an `ArchiverDisabled` detail names its actual cause.
 
 ### Recorded, not automated
 
@@ -1916,3 +1977,71 @@ Every run skipped REPLTAKEOVER. The picker's log line showed the tagged set pars
 - The operator pod and container are the same before and after.
 
 **Cleanup**: Deletes the fixture ConfigMap in the foreground, which removes the group and its claims. A run whose process has no record of the fixture deletes every labelled one, so a killed run's group does not linger.
+
+### 83. A Claim on a Read-Only Site's Node {#83-claim-on-read-only-node}
+**Category**: Playground storage (#294) | **Risk**: Low | **Automated**: `83-claim-on-read-only-node` (smoke and release profiles)
+
+**Hypothesis**: The local-path provisioner creates and deletes a volume with a helper pod on the volume's node. `setup.sh` and the reset make that pod tolerate every taint, so a claim first consumed on a node that carries the operator's `<namespace>.db-readonly.bloodraven.shipstream.io/<group>:NoExecute` taint is provisioned, and its volume deleted, with the taint in place. Nothing else in the smoke profile shows it: `setup.sh`'s PVC wait strips the taints, and the reset binds manual volumes.
+
+**Setup**: A healthy baseline. The replica's node must carry the playground group's taint (the scenario fails with that message otherwise).
+
+**Injection**: A 16 MiB `playground-fast` claim and a pod that uses it, pinned to the replica's node by `nodeSelector` (the claim is `WaitForFirstConsumer`, so it is provisioned for the scheduled pod) and tolerating the taint. The pod runs the group's MySQL image (`sleep`), which the node already has.
+
+**Verify**:
+
+- Within 90 seconds the claim is `Bound` to a volume whose node affinity names the replica's node, and the node still carries the taint.
+- The pod and the claim are deleted; within 90 seconds the volume is gone, and the node still carries the taint.
+
+A failure names the claim's last event. A helper pod evicted by the taint shows as a claim that stays `Pending`, or a volume that stays `Released`.
+
+**Cleanup**: Deletes the pod and the claim if a step failed first.
+
+### 82. Encrypted Site Data Loss {#82-encrypted-site-data-loss}
+**Category**: Encryption at rest, storage (#334) | **Risk**: High | **Automated**: `82-encrypted-site-data-loss` (quarantined from every profile; the encryption jobs in `e2e.yml` and `release.yml` run it last)
+
+**Hypothesis**: A `Sealed` primary candidate that is not the active site loses its data PVC. Its replacement pod refuses to initialize the empty data directory on the read-only keyring, the operator rolls it onto the writable keyring without a fence, auto-clones it from the unchanged active site, and the site replicates and seals again on a newer escrow version.
+
+**Setup**: The encryption baseline (`BLOODRAVEN_SETUP_TLS=1 ./playground/setup.sh`, then `./playground/enable-encryption.sh`), every site `Sealed`.
+
+**Injection**: A marker row is written on the active site and replicated, then the replica's claim is replaced (`WipeSiteData`) and the site scaled back to one pod.
+
+**Verify**:
+
+- The operator logs `ordered update: clone recipient never initialized its data directory on the sealed keyring; rolling it without a fence` for the replica, then `starting bootstrap` with `source=auto-clone`, the active site as donor and the replica as recipient.
+- The active site does not change. The replica's replication is `Healthy` and its keyring `Sealed` on a version above the one recorded before the loss; the marker row is on it.
+- A `CloneRecipientRollHeld` Event for the replica is recorded in the capture, not failed on: a crash-looping pod briefly reports its mysql container running on each restart, and a write gate that reads it then holds once, correctly, before the next attempt rolls.
+
+**Before the fix**: The first `mysqld --initialize` aborted on the read-only keyring (`InnoDB Database creation was aborted with error Generic error`) and left `ibdata1`, `auto.cnf` and the redo files without a `mysql` directory, and every later start aborted with `data directory has files in it`. The site stayed `Unreachable`: auto-clone only takes a site that answers, and a cold reclone was held by `CloneRecipientRollHeld`.
+
+**Expected duration**: about 2 minutes on kind.
+
+**Cleanup**: None: the injection scales the site back to one pod itself (it reverts the wipe right away), and the executor's revert of anything left is the fallback. The wipe removes the `db-readonly` taints, as for scenario 40.
+
+### 84. Operator Outage: a Self-Fenced Lone Primary Is Re-Asserted {#84-operator-outage-self-fenced-primary-reasserted}
+**Category**: Operator availability, self-fencing (#391) | **Risk**: Medium | **Automated**: `84-operator-outage-self-fenced-primary-reasserted` (release profile)
+
+**Hypothesis**: A group with no failover record whose follower's sidecar is down loses the operator for longer than the sidecar lease. Its primary's sidecar fences it: no operator answer renews its lease, and no peer sidecar attests the outage. The returning operator finds both sites read-only (`ALERT NO PRIMARY`). Within 30s of the operator Deployment being Available again it re-asserts the primary, the same pod it last saw writable, so one site is writable and the other read-only. An operator restarted right after it wrote the NO PRIMARY status, which blanks `status.activeSite`, finds that pod in `status.fenceGate.lastPrimary` and heals the group again. At no time are both sites writable, and no acknowledged write is lost.
+
+**Setup**: A healthy baseline. The scenario creates an auxiliary two-site group, `s84-reassert` (the paced-rollout auxiliary manifest: sites `one` and `two`, `sitePriorities: [one, two]`, sidecar lease 20s), in the zone of the playground group's active site ([§73](#73-paced-rollout-bad-build-halt) says why an auxiliary group can only run there). The group bootstraps with `one` as the primary and must have no failover record: no `status.lastFailover` and none of the `last-failover`, `last-failover-target` or `failover-sequence` annotations.
+
+**Injection**:
+
+1. An acknowledged writer inserts a row on `one` every 200ms, and a sampler reads `@@read_only` on both sites once a second for the whole run.
+2. The follower's Deployment gets the sidecar image `<image>-s84-missing`, a tag no node or registry has, on its `sidecar` container only (the init container keeps its image). The operator does not revert a template written behind its back (it judges drift on the spec hash it stamped). The new pod runs mysqld, read-only, and its sidecar stays in `ImagePullBackOff`; the operator still reads the follower through the internal Service, which publishes pods that are not Ready.
+3. The operator is scaled to 0 (a reverter scales it back) until `one` reads `super_read_only=1`, and at least the lease plus 5s.
+4. The operator is scaled back to 1.
+5. A second outage. When the returning operator writes the NO PRIMARY status (no active site, `Degraded=True/NoPrimary`), its pod is force-deleted at once. A replacement cannot act before it holds the leader lease, which the killed process did not release, so 5s after the kill a writable `one` (or a re-assert line) is the killed process's. The re-assert can land in the same poll as that status write, or before it, so when the kill came too late the scenario makes the persisted state by hand: during a third outage it reads the group and, when `status.activeSite` is present, removes it with a JSON patch of one `remove` (exactly what the merge of a NO PRIMARY snapshot writes; nothing else in the status is touched, `status.fenceGate` included). The patch carries no `test` against a value: the merge writes the field `omitempty`, so it may already be absent, and a `test` or `remove` of an absent path fails the whole patch with a 422. No process writes the status during the outage, so the read and the patch see the same object. When the field is already absent the capture notes it and nothing is patched. Then it brings the operator back.
+
+**Verify**:
+
+- After step 4, within 30s of Available: the operator logs `re-asserting fenced promoted primary: ...` with `site=one` and `podCheck=samePod`; `one` reads writable and `two` read-only; the group reports `activeSite=one` and `Degraded=False`; `bloodraven_primary_reassert_total{site="one"}` of the process that runs now is at least 1.
+- After step 5, the same checks against the replacement process: from 5s after the kill (so nothing the killed process logged counts), or from the operator's return onto the hand-written status. The capture notes which path ran.
+- No sample has both sites writable, and every acknowledged id is present on `one`.
+
+**Before the fix**: `ALERT NO PRIMARY: both sites are read-only` and no re-assert, indefinitely: the re-assert refused an observed active site that was fenced (`!named && !bootReadOnlyOnly`), and the restarted operator restored nothing (`status.activeSite` is blank after the NO PRIMARY status write). Reproduced by hand on main 85b5cb46 on 2026-12-14.
+
+**Cleanup**: Scales the operator back to 1 if a step left it at 0 and waits until it is Available (the group's finalizer needs it), then deletes the auxiliary group and waits until its pods and claims are gone, which also removes the broken follower template. On a failure the capture directory also holds the auxiliary group (`paced-rollout-groups.yaml`), its pods and the sampled writable timeline.
+
+**What it does not cover**: a different pod of the primary's site (a replacement while the old pod may still write), which waits for the pods the operator has not heard to be bounded (`podCheck=ghostFree`, or never while a sidecar without the operator lease may run); the component tests cover it.
+
+**Status**: needs the operator's re-assert of an observed site (issue #391) to pass; not run on a cluster yet. Expected runtime about 6 to 8 minutes, unmeasured.

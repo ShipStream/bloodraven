@@ -42,6 +42,22 @@ func registerCommonFlags(fs *flag.FlagSet, cf *commonFlags) {
 	fs.StringVar(&cf.output, "o", "table", "output format (short flag for --output)")
 }
 
+// clusterArgs renders the --kubeconfig and --context flags given to this
+// command, each word quoted for a shell, with a leading space: a command
+// the plugin prints for the user to run then reaches the cluster the
+// output came from, not whatever context is current when it is pasted.
+// "" when neither flag was given.
+func (cf *commonFlags) clusterArgs() string {
+	var b strings.Builder
+	if cf.kubeconfig != "" {
+		b.WriteString(" --kubeconfig " + shellWord(cf.kubeconfig))
+	}
+	if cf.context != "" {
+		b.WriteString(" --context " + shellWord(cf.context))
+	}
+	return b.String()
+}
+
 // resolve builds the rest config and namespace from common flags,
 // reading defaults from kubeconfig the same way kubectl does. We use
 // clientcmd directly rather than client-go's `InClusterConfig`

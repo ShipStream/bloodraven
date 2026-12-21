@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 
@@ -60,7 +59,7 @@ const partialRevokesQuery = "SELECT @@GLOBAL.partial_revokes"
 // requirePartialRevokes enables literal schema grants before any tenant
 // mutation or write-ahead stamp. An OFF-only escaped grant would stop
 // matching when the group's reconcile or a pod restart enables the setting.
-func requirePartialRevokes(ctx context.Context, db *sql.DB) error {
+func requirePartialRevokes(ctx context.Context, db sqlQuerier) error {
 	var partialRevokes int
 	if err := db.QueryRowContext(ctx, partialRevokesQuery).Scan(&partialRevokes); err != nil {
 		return fmt.Errorf("read partial_revokes: %w", err)

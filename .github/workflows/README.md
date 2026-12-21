@@ -19,7 +19,8 @@ Pull requests run jobs for the areas they touch: Go jobs for Go-related source a
 | `changes` | Classifies changed paths and selects the affected jobs |
 | `lint` | Runs `golangci-lint`, source-built with the repo's Go toolchain through `go install` (pinned in `Makefile`); binary cached by OS, architecture, Go version, and linter version |
 | `build` | Compiles `cmd/bloodraven` and `cmd/sidecar` |
-| `test-unit` | `make test-unit` — unit tests under `./internal/...`, `./cmd/...` and `./charts/...` (installs a pinned Helm for the chart render tests) |
+| `test-unit` | `make test-unit` — unit tests under `./internal/...` (excluding `internal/dst`), `./cmd/...` and `./charts/...` (installs a pinned Helm for the chart render tests) |
+| `test-dst` | `make test-dst-quick` — deterministic simulation tests under `./internal/dst` with `-race` |
 | `test-component` | `make test-component` — component tests under `./test/component/` |
 | `test-envtest` | `make test-envtest` — controller tests using envtest (real API server); setup-envtest and the 1.37.x assets are cached weekly from main |
 | `generate-check` | Runs `make generate && make manifests` and fails if files are stale |
@@ -81,7 +82,7 @@ repository secrets.
 
 **Permissions:** `contents: read` by default. Write scopes are granted per job: `contents: write` for the draft/publish release jobs and the Helm job (`gh-pages` push), `packages: write` for the image and Helm OCI pushes, and `id-token: write` only for the image job (cosign OIDC signing).
 
-CI and the shared E2E image build start in parallel. Both E2E gates consume those images, and the draft release waits for all three gates to pass.
+CI, the shared E2E image build and the arm64 E2E gate start in parallel. The two amd64 E2E gates consume the shared images; the arm64 gate builds its own on an arm64 runner (`e2e-arm64.yml`, below). The draft release waits for all four gates to pass: CI, smoke (amd64), smoke (arm64), and encryption.
 
 Steps:
 
@@ -156,14 +157,14 @@ The reusable workflow (`_e2e.yml`) creates a kind cluster with Calico CNI and de
 Two more targeted jobs cover paced rollouts (#244), on the same triggers:
 
 - `paced-rollout` runs `73-paced-rollout-bad-build-halt` on the normal playground. The scenario is also in the release profile; this job is what runs it on a labelled PR, where the profile job is smoke.
-- `upgrade` is the upgrade E2E. `_e2e.yml` takes `upgrade-from: "1.7.0"` and then installs the published v1.7.0 chart and images with `./playground/upgrade-e2e.sh install` instead of the build under test, on a kind cluster with a fourth worker (`kind-config: .github/kind/e2e-upgrade.yaml`). `74-upgrade-paced-rollout` creates two more groups, upgrades to the build (its CRDs first, then `helm upgrade --reuse-values` with the operator and sidecar images set to the build) and checks that every MySQL pod rolls, one group at a time. The install also creates one object of every kind through `shipstream.io/v1alpha1`; `78-upgrade-storage-migration` then runs `kubectl bloodraven migrate-storage` and requires `storedVersions == [v1beta1]` with every object intact; `01-clean-primary-kill` then runs one failover on the upgraded, migrated cluster. The chart and the images are public, so the job needs no registry login.
+- `upgrade` is the upgrade E2E. `_e2e.yml` takes `upgrade-from: "1.7.0"` and then installs the published v1.7.0 chart and images with `./playground/upgrade-e2e.sh install` instead of the build under test, on a kind cluster with a fourth worker (`kind-config: .github/kind/e2e-upgrade.yaml`). `74-upgrade-paced-rollout` creates two more groups, upgrades to the build (its CRDs first, then `helm upgrade --reuse-values` with the operator and sidecar images set to the build) and checks that every MySQL pod rolls, one group at a time. Scenario 74 also writes continuously from a client pod through the playground primary Service while holding the promotable standby behind with two-stage `SOURCE_DELAY` (`45s` to prove pre-fence refusal without fencing, then `10s` to prove post-fence GTID catch-up from a measured lag window). It verifies each acknowledged ID on the final writer and every caught-up replica, exact GTID equality with zero errant GTIDs, and identical run-ID sets across all sites. The `e2e-upgrade-client-writes` artifact is uploaded on success and on failure when the report is available. It includes the client journal, errors, longest interval between acknowledgements, handoff samples, lag-at-fence measurements, per-site GTID convergence, source chart and candidate commit and images. Advance the baseline through `upgrade-from` in `e2e.yml` and review the scenario's assumptions about the source workloads. The upgrade job also runs on PRs labeled `e2e`. The install also creates one object of every kind through `shipstream.io/v1alpha1`; `78-upgrade-storage-migration` then runs `kubectl bloodraven migrate-storage` and requires `storedVersions == [v1beta1]` with every object intact; `01-clean-primary-kill` then runs one failover on the upgraded, migrated cluster. The chart and the images are public, so the job needs no registry login.
 
 The reusable image producer (`_e2e-images.yml`) builds the five playground images once per workflow run (and tags the sidecar a second time, `bloodraven-sidecar:playground-next`, which scenario 73 uses as a new release's default sidecar image) and shares an `e2e-images` artifact retained for seven days. Both E2E jobs and all three release E2E jobs load that artifact. If it is unavailable or cannot be loaded, each consumer warns and rebuilds locally with `make e2e-images`; callers that omit `images-artifact` also build locally.
 
 Profiles:
 | Profile | Scenarios | Use case |
 |---|---|---|
-| `smoke` | 4 (~5 min) | PR label gate, release gate, fast feedback |
+| `smoke` | 4 (~5 min) | PR label gate, release gates (amd64 and arm64), fast feedback |
 | `release` | 28, one job | Nightly and post-release |
 | `full` | All registered except quarantined (63), four shard jobs | Full regression (manual dispatch only) |
 
@@ -171,7 +172,26 @@ Profiles:
 
 Every E2E job writes a per-scenario table (pass, fail, not run) to its job summary. `run-all` rewrites the JUnit report after each scenario, so a job that is cancelled at its timeout still uploads the results so far and its forensics, and the summary lists the scenarios that never ran.
 
-The release workflow (`.github/workflows/release.yml`) blocks publishing on both the smoke failover gate and the dedicated encryption adoption/rotation gate. The broader release profile still runs after publishing for extended validation.
+The release workflow (`.github/workflows/release.yml`) blocks publishing on the smoke failover gate (amd64), the same gate on arm64 (`e2e-arm64.yml`) and the dedicated encryption adoption/rotation gate. The broader release profile still runs after publishing for extended validation, on amd64.
+
+**Permissions:** `contents: read` (default)
+
+---
+
+### `e2e-arm64.yml` — arm64 Release E2E
+
+**Triggers:** Called by `release.yml` as the `E2E gate (smoke profile, arm64)` pre-publish gate, and manual dispatch (`gh workflow run e2e-arm64.yml --ref <branch>`). Never on pull requests, pushes or the nightly schedule: `TestArm64E2EOnlyOnReleases` (`internal/playground/runner`) fails if any other workflow calls it or passes `arch: arm64` to the reusable E2E workflows, or if `draft-release` stops needing it.
+
+It runs the smoke profile on GitHub's hosted arm64 runner (`ubuntu-24.04-arm`, free for public repositories):
+
+1. `_e2e-images.yml` with `arch: arm64` builds the five playground images natively on the arm64 runner (no QEMU, no cross-compile) and uploads them as `e2e-images-arm64`.
+2. `_e2e.yml` with `arch: arm64` loads them into an arm64 kind cluster (`kindest/node:v1.35.0`, Calico v3.28.0) and runs `playground-chaos run-all --profile=smoke`.
+
+Every external image the playground and the smoke scenarios pull publishes an arm64 variant (checked with `docker buildx imagetools inspect`): `mysql:9.7`, `kindest/node:v1.35.0`, the Calico v3.28.0 images, `registry.k8s.io/external-dns/external-dns:v0.15.1`, `docker.dragonflydb.io/dragonflydb/dragonfly:v1.38.0`, `rustfs/rustfs:1.0.4`, `busybox:1.36`, `gcr.io/distroless/static-debian12:nonroot` and `golang:1.27-alpine`. The one that does not is the default backup image, `container-registry.oracle.com/mysql/community-server:9.7` (Oracle publishes arm64 under a separate `-aarch64` tag), which is why this workflow runs the smoke profile only: the release profile's backup and PITR scenarios would start their Jobs from it.
+
+`.github/scripts/e2e-check-arch.sh` fails the job when the runner, or any image under test, is not the requested architecture. An image of the wrong architecture loads into kind without complaint and only fails as `exec format error` in a crash-looping pod, and a gate that silently ran amd64 images would pass without testing arm64. A prebuilt artifact of the wrong architecture is treated like an unloadable one: the job warns and rebuilds natively.
+
+In `_e2e.yml`, a non-amd64 `arch` appends to the job name (`Real-cluster E2E (smoke, arm64)`), the artifact names (`e2e-smoke-arm64-junit`, `-forensics`, `-kind-logs`, `-setup-logs`) and the concurrency group, so the amd64 and arm64 smoke gates of one release neither cancel nor overwrite each other. With the default `arch: amd64` every name is what it was before.
 
 **Permissions:** `contents: read` (default)
 

@@ -30,6 +30,13 @@ type simSession struct {
 	m      *simChecker // pinned copy
 	closed bool
 	broken bool
+
+	// For the attempt marker (emergency_attempt.go): connID is the
+	// session's CONNECTION_ID(), and resetSent records that it sent RESET
+	// REPLICA ALL, which tells an emergency promotion's clears from the
+	// re-assert's.
+	connID    uint64
+	resetSent bool
 }
 
 var _ mysql.Session = (*simSession)(nil)
@@ -43,6 +50,12 @@ func (s *simSession) open() error {
 	}
 	if s.broken {
 		return errSessionLost
+	}
+	if s.m.c.takePinBreak(s.m.s.name) {
+		// OpBreakPinnedSession: this statement finds the connection
+		// broken; the server is untouched.
+		s.broken = true
+		return errConnBroken
 	}
 	return nil
 }
@@ -61,7 +74,7 @@ func transportErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, errNotApplied) || errors.Is(err, errAmbiguous) || errors.Is(err, errSessionLost) ||
+	return errors.Is(err, errNotApplied) || errors.Is(err, errAmbiguous) || errors.Is(err, errSessionLost) || errors.Is(err, errConnBroken) ||
 		errors.Is(err, errOperatorDead) || strings.HasPrefix(err.Error(), "dial tcp ")
 }
 
@@ -76,6 +89,7 @@ func (s *simSession) ResetReplicaAll(ctx context.Context) error {
 	if err := s.open(); err != nil {
 		return err
 	}
+	s.resetSent = true // tells a promotion's clears from the re-assert's
 	return s.note(s.m.ResetReplicaAll(ctx))
 }
 
@@ -91,12 +105,18 @@ func (s *simSession) SetSuperReadOnly(ctx context.Context, on bool) error {
 	if err := s.open(); err != nil {
 		return err
 	}
+	if !on && s.promotionClear(ctx) { // an emergency promotion's clear
+		return s.clearOnPromotion(ctx, EvSetSuperRO, 0, func() error { return s.m.SetSuperReadOnly(ctx, false) })
+	}
 	return s.note(s.m.SetSuperReadOnly(ctx, on))
 }
 
 func (s *simSession) SetReadOnly(ctx context.Context, on bool) error {
 	if err := s.open(); err != nil {
 		return err
+	}
+	if !on && s.promotionClear(ctx) { // an emergency promotion's clear
+		return s.clearOnPromotion(ctx, EvSetRO, 0, func() error { return s.m.SetReadOnly(ctx, false) })
 	}
 	return s.note(s.m.SetReadOnly(ctx, on))
 }

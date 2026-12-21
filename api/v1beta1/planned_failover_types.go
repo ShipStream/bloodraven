@@ -34,10 +34,14 @@ type PlannedFailoverSpec struct {
 
 	// DrainTimeout bounds the time the source primary has to shed
 	// active application connections after super_read_only=ON is set.
-	// During this window the reconciler repeatedly calls
-	// KillAppConnections; if any connections remain after the timeout
-	// the state machine proceeds anyway so a stuck client cannot block
-	// a planned switchover indefinitely. Default: 30s. Bounds: 1s to 10m.
+	// During this window the run drains the cohort of application
+	// sessions its first drain pass found on the fenced source: each
+	// pass kills the cohort sessions still connected, and the drain ends
+	// once none remains. Sessions that connect later, Bloodraven's own
+	// and server threads are not in the cohort. If cohort sessions remain
+	// after the timeout the state machine proceeds anyway so a stuck
+	// client cannot block a planned switchover indefinitely. Default: 30s.
+	// Bounds: 1s to 10m.
 	// +kubebuilder:default="30s"
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:MaxLength=64
@@ -356,7 +360,9 @@ type PlannedFailoverStatus struct {
 	// ClaimBaseline identifies the durable failover record at the grant
 	// (the newer of status and the out-of-band record): its time, at
 	// second precision, and its target. A re-proof compares those two by
-	// value.
+	// value. Its sequence is the number of the topology manager's record
+	// at the grant: a failover numbered above it was recorded after the
+	// run started.
 	// +optional
 	ClaimBaseline *FailoverRecordRef `json:"claimBaseline,omitempty"`
 
@@ -398,6 +404,16 @@ type PlannedFailoverStatus struct {
 	// +optional
 	Result *PlannedFailoverResult `json:"result,omitempty"`
 
+	// DecidedRequestDigest is the SHA-256 (hex) of the planned-failover
+	// request annotation this terminal record decided on: the run's own
+	// request, or one the run refused, still on the group when the record
+	// was written. A later pass removes an annotation with this digest
+	// instead of admitting it as a new request, and clears the field once
+	// the annotation is gone.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	DecidedRequestDigest string `json:"decidedRequestDigest,omitempty"`
+
 	// Message is a human-readable status line suitable for kubectl
 	// describe.
 	// +optional
@@ -417,6 +433,16 @@ type FailoverRecordRef struct {
 	// Target is the site the failover promoted.
 	// +optional
 	Target string `json:"target,omitempty"`
+	// Sequence is the failover's number. Every promotion takes the next
+	// number above the highest the group's failover records have held, so
+	// two numbered records are ordered by it, not by the clocks of the
+	// operator processes that stamped them. Absent on a record an operator
+	// release from before the field wrote; such a record is ordered by
+	// time.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=9007199254740991
+	Sequence int64 `json:"sequence,omitempty"`
 }
 
 // PlannedFailoverSettings are a run's effective timing settings.
@@ -484,10 +510,19 @@ type PlannedFailoverFenceRecord struct {
 
 // PlannedFailoverDrainRecord records the source connection drain.
 type PlannedFailoverDrainRecord struct {
+	// StartTime is when the drain began. A record that has one keeps it
+	// across operator restarts; the drainTimeout budget runs from it.
 	// +required
 	StartTime metav1.Time `json:"startTime"`
+	// CompletionTime is when the drain ended, cleanly or at its budget.
 	// +optional
 	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
+	// RemainingConnections is how many sessions of the drain's cohort (the
+	// application sessions its first pass found on the fenced source) were
+	// still connected when it ended; sessions that connected later are not
+	// counted. 0 means every cohort session is gone, or the source
+	// restarted. Unset when the last pass could not tell (unknown, never
+	// 0). An operator restart takes a new cohort.
 	// +optional
 	RemainingConnections *int32 `json:"remainingConnections,omitempty"`
 }
@@ -515,6 +550,15 @@ type PlannedFailoverPromotionRecord struct {
 	TargetServerUUID string `json:"targetServerUUID"`
 	// +optional
 	ConfirmationTime *metav1.Time `json:"confirmationTime,omitempty"`
+	// FailoverSequence is the number the topology manager gave the run's
+	// failover record (status.lastFailover.sequence) when it recorded the
+	// promotion. A restart that re-applies the run orders it by this
+	// number. Absent on a run an operator release from before the field
+	// recorded.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=9007199254740991
+	FailoverSequence int64 `json:"failoverSequence,omitempty"`
 	// Warnings are the warnings the run had collected when its promotion
 	// was confirmed. The Publishing record carries them so that the
 	// terminal record keeps them when another process writes it.
@@ -660,6 +704,14 @@ type DragonflyTakeoverRecord struct {
 	// when the target gave none.
 	// +optional
 	TargetOffset *int64 `json:"targetOffset,omitempty"`
+	// PromotionBaseline is the Dragonfly promotion record
+	// (status.dragonfly.lastPromotion*) when the takeover was intended.
+	// Another record there, for a successful promotion to another site
+	// than the run's target, means Dragonfly has moved since the takeover.
+	// Absent on a record an operator release from before the field wrote;
+	// that record compares lastPromotionTime with completionTime instead.
+	// +optional
+	PromotionBaseline *DragonflyPromotionRef `json:"promotionBaseline,omitempty"`
 }
 
 // PlannedFailoverDragonflyStatus records the Dragonfly side of a planned

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -110,42 +111,136 @@ func s12ObserveUpdateStarted() runner.Step {
 	}
 }
 
-// s12ObserveUpdateComplete waits for the cluster to settle: updatePhase
-// returns to empty AND the cluster is in {1 writable, N-1 read-only}. The
-// updater clears the phase on its own when the roll lands successfully;
-// if it gets stuck in any phase past 5 minutes we want to know.
+// s12ObserveUpdateComplete waits for the ordered update to have landed:
+// updatePhase is empty, the cluster is in {1 writable, N-1 read-only}, and
+// every site's Deployment carries the patched memory request and has
+// finished rolling it out. The updater clears the phase on its own when
+// the roll lands successfully; if it gets stuck in any phase past the
+// bound we want to know.
+//
+// An empty phase alone does not mean the update finished. An update that
+// ends early (the active primary not confirmed writable for its loss
+// window, say after a DNS lookup that timed out) clears the phase, and the
+// next reconcile starts a new update for the sites still drifting about a
+// second later. Taking that gap for completion verified a half-rolled
+// group (CI run 49594287702, pdx still at the old request); the
+// Deployments are what the update exists to change, so they are part of
+// the predicate.
 func s12ObserveUpdateComplete() runner.Step {
 	return runner.Step{
 		Phase: runner.PhaseObserve,
-		Name:  "status.updatePhase returns to empty and sites are 1 writable + all followers read-only",
+		Name:  "status.updatePhase returns to empty, every site deployment is rolled out, and sites are 1 writable + all followers read-only",
 		Do: func(ctx context.Context, env *runner.Env) error {
+			want, err := resource.ParseQuantity(s12NewMemoryValue)
+			if err != nil {
+				return fmt.Errorf("parse expected memory: %w", err)
+			}
 			waitCtx, cancel := context.WithTimeout(ctx, 8*time.Minute)
 			defer cancel()
-			_, err := env.Wait.UntilCR(waitCtx, env.Namespace,
-				"updatePhase=\"\" writable=1 read-only=N-1",
+			_, err = env.Wait.UntilCR(waitCtx, env.Namespace,
+				"updatePhase=\"\" deployments rolled writable=1 read-only=N-1",
 				func(mfg *v1beta1.MysqlFailoverGroup) (bool, string, error) {
-					var writable, readOnly, other []string
-					for _, s := range mfg.Status.Sites {
-						switch s.State {
-						case v1beta1.SiteStateWritable:
-							writable = append(writable, s.Name)
-						case v1beta1.SiteStateReadOnly:
-							readOnly = append(readOnly, s.Name)
-						default:
-							other = append(other, fmt.Sprintf("%s=%s", s.Name, s.State))
-						}
+					done, msg := s12ClusterSettled(mfg)
+					if !done {
+						return false, msg, nil
 					}
-					sort.Strings(writable)
-					sort.Strings(readOnly)
-					msg := fmt.Sprintf("updatePhase=%q writable=%v read-only=%v other=%v",
-						mfg.Status.UpdatePhase, writable, readOnly, other)
-					done := mfg.Status.UpdatePhase == "" && len(writable) == 1 && len(readOnly) == len(mfg.Status.Sites)-1
-					return done, msg, nil
+					deps := make(map[string]*appsv1.Deployment, len(mfg.Spec.Sites))
+					for _, site := range mfg.Spec.Sites {
+						dep, err := env.Kube.GetDeployment(waitCtx, env.Namespace, fmt.Sprintf("mysql-%s-%s", env.FG, site.Name))
+						if err != nil {
+							// Transient: the next sample asks again.
+							return false, fmt.Sprintf("%s; get deployment %s: %v", msg, site.Name, err), nil
+						}
+						deps[site.Name] = dep
+					}
+					rolled, why := s12DeploymentsRolled(mfg, deps, want)
+					if !rolled {
+						return false, msg + "; " + why, nil
+					}
+					return true, msg, nil
 				},
 			)
 			return err
 		},
 	}
+}
+
+// s12ClusterSettled reports whether the group's status shows no ordered
+// update in progress and exactly one writable site with every other site
+// read-only.
+func s12ClusterSettled(mfg *v1beta1.MysqlFailoverGroup) (bool, string) {
+	var writable, readOnly, other []string
+	for _, s := range mfg.Status.Sites {
+		switch s.State {
+		case v1beta1.SiteStateWritable:
+			writable = append(writable, s.Name)
+		case v1beta1.SiteStateReadOnly:
+			readOnly = append(readOnly, s.Name)
+		default:
+			other = append(other, fmt.Sprintf("%s=%s", s.Name, s.State))
+		}
+	}
+	sort.Strings(writable)
+	sort.Strings(readOnly)
+	msg := fmt.Sprintf("updatePhase=%q writable=%v read-only=%v other=%v",
+		mfg.Status.UpdatePhase, writable, readOnly, other)
+	done := mfg.Status.UpdatePhase == "" && len(writable) == 1 && len(readOnly) == len(mfg.Status.Sites)-1
+	return done, msg
+}
+
+// s12DeploymentsRolled reports whether every site of the spec has a
+// Deployment whose mysql container requests want and whose rollout of
+// that template has finished: the controller observed the current
+// generation and every desired replica is updated and available, with no
+// old replica left.
+func s12DeploymentsRolled(mfg *v1beta1.MysqlFailoverGroup, deps map[string]*appsv1.Deployment, want resource.Quantity) (bool, string) {
+	var pending []string
+	for _, site := range mfg.Spec.Sites {
+		dep := deps[site.Name]
+		if dep == nil {
+			pending = append(pending, site.Name+"=no deployment")
+			continue
+		}
+		got := s12MySQLMemoryRequest(dep)
+		if got == nil {
+			pending = append(pending, site.Name+"=no memory request")
+			continue
+		}
+		if got.Cmp(want) != 0 {
+			pending = append(pending, fmt.Sprintf("%s=%s (want %s)", site.Name, got.String(), want.String()))
+			continue
+		}
+		replicas := int32(1)
+		if dep.Spec.Replicas != nil {
+			replicas = *dep.Spec.Replicas
+		}
+		st := dep.Status
+		if st.ObservedGeneration < dep.Generation || st.UpdatedReplicas != replicas ||
+			st.AvailableReplicas != replicas || st.Replicas != replicas {
+			pending = append(pending, fmt.Sprintf("%s=rolling(observed=%d/%d updated=%d available=%d replicas=%d want=%d)",
+				site.Name, st.ObservedGeneration, dep.Generation, st.UpdatedReplicas, st.AvailableReplicas, st.Replicas, replicas))
+		}
+	}
+	if len(pending) > 0 {
+		sort.Strings(pending)
+		return false, fmt.Sprintf("deployments not rolled: %v", pending)
+	}
+	return true, ""
+}
+
+// s12MySQLMemoryRequest returns the memory request of dep's mysql
+// container, or nil when it has none.
+func s12MySQLMemoryRequest(dep *appsv1.Deployment) *resource.Quantity {
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		if c.Name != "mysql" {
+			continue
+		}
+		if mem, ok := c.Resources.Requests[corev1.ResourceMemory]; ok {
+			q := mem
+			return &q
+		}
+	}
+	return nil
 }
 
 // s12VerifyDeploymentsRolled confirms every site deployment now runs
