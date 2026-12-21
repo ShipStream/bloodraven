@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 
 	pgkube "github.com/shipstream/bloodraven/internal/playground/kube"
@@ -101,6 +102,22 @@ func (c *Capture) Persist(ctx context.Context, k *pgkube.Client, namespace, oper
 		if data, err := yaml.Marshal(pods); err == nil {
 			_ = c.WriteFile("pods.yaml", data)
 		}
+		// A Job's pods (backup, restore, verification, cleanup) are gone by
+		// the time the scenario's cleanup and the harness's collect step
+		// run, and their failure is only in their containers' logs.
+		for _, pod := range pods.Items {
+			if pod.Labels[jobNameLabel] == "" {
+				continue
+			}
+			for _, name := range jobPodContainers(pod.Spec) {
+				logs, err := k.PodLogTailLines(ctx, namespace, pod.Name, name, jobLogTailLines)
+				if err != nil {
+					c.Note(fmt.Sprintf("failed to read logs of %s/%s: %v", pod.Name, name, err))
+					continue
+				}
+				_ = c.WriteFile(sanitizeLogFilename("job-"+pod.Name+"-"+name)+".log", logs)
+			}
+		}
 	} else {
 		c.Note("failed to list pods: " + err.Error())
 	}
@@ -174,6 +191,25 @@ func (c *Capture) Persist(ctx context.Context, k *pgkube.Client, namespace, oper
 }
 
 func listOpts() metav1ListOpts { return metav1ListOpts{} }
+
+// jobNameLabel marks a pod that a Job created.
+const jobNameLabel = "batch.kubernetes.io/job-name"
+
+// jobLogTailLines bounds each Job container's captured log.
+const jobLogTailLines int64 = 2000
+
+// jobPodContainers names every container of a Job pod, init containers
+// first, in the order they run.
+func jobPodContainers(spec corev1.PodSpec) []string {
+	names := make([]string, 0, len(spec.InitContainers)+len(spec.Containers))
+	for _, c := range spec.InitContainers {
+		names = append(names, c.Name)
+	}
+	for _, c := range spec.Containers {
+		names = append(names, c.Name)
+	}
+	return names
+}
 
 // sanitizeLogFilename maps a tailer component label (e.g. "sidecar:iad")
 // to a filename component that is safe on all filesystems and accepted

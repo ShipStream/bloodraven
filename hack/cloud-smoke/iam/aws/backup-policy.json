@@ -10,9 +10,15 @@
     {
       "Sid": "SmokePrefixListing",
       "Effect": "Allow",
-      "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads", "s3:GetBucketLocation"],
+      "Action": "s3:ListBucket",
       "Resource": "arn:aws:s3:::BUCKET",
       "Condition": {"StringLike": {"s3:prefix": ["cloud-smoke/*", "cloud-smoke"]}}
+    },
+    {
+      "Sid": "BucketLevelReads",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucketMultipartUploads", "s3:GetBucketLocation"],
+      "Resource": "arn:aws:s3:::BUCKET"
     }
   ]
 }
