@@ -18,9 +18,9 @@ import (
 // The object store emulator tests are opt-in
 // (BLOODRAVEN_OBJECTSTORE_NATIVE_TEST=1, docker; under a minute). They run
 // the native backends against the emulators their vendors' tools test
-// with: fake-gcs-server for GCS. The images are overridable
-// (BLOODRAVEN_FAKE_GCS_IMAGE) so a new emulator release can be tried
-// without a code change.
+// with: fake-gcs-server for GCS and Azurite for Azure Blob. The images are
+// overridable (BLOODRAVEN_FAKE_GCS_IMAGE, BLOODRAVEN_AZURITE_IMAGE) so a new
+// emulator release can be tried without a code change.
 
 func objectStoreNativeTest(t *testing.T) string {
 	t.Helper()
@@ -185,6 +185,115 @@ func TestGCSArchiveNative(t *testing.T) {
 			}
 			if len(keys) < 3 {
 				t.Fatalf("archive holds %q, want the descriptor, a manifest and the binlog", keys)
+			}
+		})
+	}
+}
+
+// azuriteAccountKey is the well-known key of Azurite's devstoreaccount1.
+const azuriteAccountKey = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+
+// startAzurite starts Azurite's blob service with containerName created,
+// and returns the store config that reaches it with the account key.
+func startAzurite(t *testing.T, containerName string) *PITRAzureConfig {
+	t.Helper()
+	docker := objectStoreNativeTest(t)
+	image := os.Getenv("BLOODRAVEN_AZURITE_IMAGE")
+	if image == "" {
+		image = "mcr.microsoft.com/azure-storage/azurite:3.35.0"
+	}
+	port := freeLocalPort(t)
+	runEmulator(t, docker, "-p", "127.0.0.1:"+strconv.Itoa(port)+":10000", image,
+		"azurite-blob", "--blobHost", "0.0.0.0", "--skipApiVersionCheck", "--loose")
+	creds := t.TempDir()
+	if err := os.WriteFile(creds+"/"+AzureStorageKeyFileName, []byte(azuriteAccountKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &PITRAzureConfig{
+		Account: "devstoreaccount1", Container: containerName,
+		EndpointURL: "http://127.0.0.1:" + strconv.Itoa(port) + "/devstoreaccount1", CredsDir: creds,
+	}
+	store, err := newAzureStore(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lastErr error
+	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+		if _, lastErr = store.c.Create(context.Background(), nil); lastErr == nil {
+			return cfg
+		}
+	}
+	t.Fatalf("create container %s on Azurite: %v", containerName, lastErr)
+	return nil
+}
+
+// TestAzureBlobStoreNative runs the ArchiveStore conformance suite against
+// Azurite through the production client and the account-key credential:
+// Put Blob and staged-block uploads with their MD5s (a 20 MiB object spans
+// three blocks), ETag-pinned reads checked against Content-MD5,
+// If-None-Match: * creates and listing.
+func TestAzureBlobStoreNative(t *testing.T) {
+	cfg := startAzurite(t, "bloodraven-test")
+	store, err := NewArchiveStore(context.Background(), &PITRConfig{StorageType: "AzureBlob", Azure: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveStoreConformance(t, store, "conformance", 20<<20+12345)
+
+	t.Run("pagination", func(t *testing.T) {
+		ctx := context.Background()
+		const n = 5003
+		for i := range n {
+			if err := store.Put(ctx, "paged/"+strconv.Itoa(100000+i), bytes.NewReader([]byte("x")), 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pages := 0
+		var all []string
+		if err := store.(*azureStore).ListPages(ctx, "paged/", func(keys []string) error {
+			pages++
+			all = append(all, keys...)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(all) != n || pages < 2 {
+			t.Fatalf("listed %d keys in %d pages, want %d keys in at least 2", len(all), pages, n)
+		}
+	})
+}
+
+// TestAzureBlobArchiveNative is TestGCSArchiveNative on Azurite.
+func TestAzureBlobArchiveNative(t *testing.T) {
+	cfg := startAzurite(t, "bloodraven-archive")
+	ctx := context.Background()
+	for _, encrypted := range []bool{false, true} {
+		t.Run(map[bool]string{false: "plaintext", true: "encrypted"}[encrypted], func(t *testing.T) {
+			var store ArchiveStore
+			store, err := newAzureStore(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prefix := "plain/binlogs"
+			if encrypted {
+				store = WrapWithEncryption(store, []byte("archive key"))
+				prefix = "enc/binlogs"
+			}
+			s, err := OpenArchiveForWrite(ctx, store, prefix, testArchiveIdentity(store), "iad", nil)
+			if !errors.Is(err, ErrDescriptorAbsent) {
+				t.Fatalf("open on an empty prefix = %v, want ErrDescriptorAbsent", err)
+			}
+			if err := s.EnsureCreated(ctx); err != nil {
+				t.Fatalf("establish the archive: %v", err)
+			}
+			a := newTestArchiver(&PITRConfig{ManifestPrefix: prefix, BinlogDir: t.TempDir()}, "iad", &stubRoleChecker{}, store, slog.Default())
+			source := "testdata/incarnation-a.bin"
+			id, err := a.localBinlogID(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.archiveOne(ctx, source, "mysql-bin.000001", id); err != nil {
+				t.Fatalf("archive a binlog: %v", err)
 			}
 		})
 	}

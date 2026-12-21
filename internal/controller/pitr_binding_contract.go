@@ -307,8 +307,8 @@ type pitrRenderInputs struct {
 	CredentialsSecret string `json:"credentialsSecret"`
 	PollInterval      string `json:"pollInterval"`
 	// ServiceAccountName is the ServiceAccount the MySQL pods run as so
-	// the archiver gets Workload Identity credentials (a GCS profile's
-	// serviceAccountName without a credentials Secret). It is the one
+	// the archiver gets workload identity credentials (a GCS or Azure Blob
+	// profile's serviceAccountName without a credentials Secret). It is the one
 	// optional key (pitrRenderOptionalKeys): omitted when empty, so the
 	// canonical form, and with it the spec hash, of every render without
 	// one is the one earlier releases wrote, and adding it rolled no pod.
@@ -414,9 +414,13 @@ func (p pitrRenderInputs) validate() error {
 		if p.Claim != d.Claim || p.Bucket != "" || p.Region != "" || p.EndpointURL != "" || p.CredentialsSecret != "" {
 			return errors.New("claim or S3 fields disagree with the destination")
 		}
-	case pitrarchive.DestinationGCS:
-		if p.StorageType != string(v1beta1.BackupStorageGCS) {
-			return fmt.Errorf("storageType %q for a gs destination", p.StorageType)
+	case pitrarchive.DestinationGCS, pitrarchive.DestinationAzureBlob:
+		want := v1beta1.BackupStorageGCS
+		if d.Kind == pitrarchive.DestinationAzureBlob {
+			want = v1beta1.BackupStorageAzureBlob
+		}
+		if p.StorageType != string(want) {
+			return fmt.Errorf("storageType %q for a %s destination", p.StorageType, d.Kind)
 		}
 		if p.Bucket != d.Bucket || p.Claim != "" || p.SubPath != "" || p.Region != "" {
 			return errors.New("bucket, claim, subPath or region disagree with the destination")
@@ -427,7 +431,7 @@ func (p pitrRenderInputs) validate() error {
 	default:
 		return fmt.Errorf("destination kind %q", d.Kind)
 	}
-	if d.Kind != pitrarchive.DestinationGCS && p.ServiceAccountName != "" {
+	if d.Kind != pitrarchive.DestinationGCS && d.Kind != pitrarchive.DestinationAzureBlob && p.ServiceAccountName != "" {
 		return fmt.Errorf("serviceAccountName for a %s destination", d.Kind)
 	}
 	if p.KeyPrefix != d.KeyPrefix {

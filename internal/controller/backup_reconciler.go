@@ -1111,7 +1111,7 @@ func (r *MysqlBackupReconciler) finalize(ctx context.Context, backup *v1beta1.My
 		switch {
 		case errors.Is(err, errOperatorImageUnset):
 			return block(v1beta1.ReasonOperatorImageUnset, err.Error(), 5*time.Minute)
-		case errors.Is(err, errCleanupCredentialsMissing), errors.Is(err, errCleanupGCSIdentityMissing):
+		case errors.Is(err, errCleanupCredentialsMissing), errors.Is(err, errCleanupObjectIdentityMissing):
 			return block(v1beta1.ReasonCredentialsUnavailable,
 				fmt.Sprintf("profile %q: %v", profile.Name, err), 5*time.Minute)
 		case err != nil:

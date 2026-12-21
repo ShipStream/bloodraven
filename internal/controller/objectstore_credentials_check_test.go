@@ -97,20 +97,20 @@ func TestReconcileGCSCredentialsCondition(t *testing.T) {
 			secret: secret(map[string][]byte{"credentials.json": []byte(
 				`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`)}),
 			wantStatus: metav1.ConditionFalse,
-			wantInMsg:  `Secret "gcs-key": credentials.json is not a service account key`,
+			wantInMsg:  `Secret "gcs-key" has a credentials.json that is not a service account key`,
 		},
 		{
 			name: "external account configuration",
 			secret: secret(map[string][]byte{"credentials.json": []byte(
 				`{"type":"external_account","audience":"a","subject_token_type":"t","token_url":"https://sts.googleapis.com/v1/token","credential_source":{"file":"/tmp/t"}}`)}),
 			wantStatus: metav1.ConditionFalse,
-			wantInMsg:  "is not a service account key",
+			wantInMsg:  "that is not a service account key",
 		},
 		{
 			name:       "not JSON",
 			secret:     secret(map[string][]byte{"credentials.json": []byte("not json")}),
 			wantStatus: metav1.ConditionFalse,
-			wantInMsg:  "is not a service account key",
+			wantInMsg:  "that is not a service account key",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -123,7 +123,7 @@ func TestReconcileGCSCredentialsCondition(t *testing.T) {
 			rec := record.NewFakeRecorder(10)
 			r.Recorder = rec
 
-			if err := r.reconcileGCSCredentialsCondition(context.Background(), fg); err != nil {
+			if err := r.reconcileObjectStoreCredentialsCondition(context.Background(), fg, v1beta1.BackupStorageGCS); err != nil {
 				t.Fatal(err)
 			}
 			cond := gcsCredsCondition(t, r, fg)
@@ -144,8 +144,8 @@ func TestReconcileGCSCredentialsCondition(t *testing.T) {
 	}
 }
 
-// A change to a Secret that S3CredentialsReady or GCSCredentialsReady
-// reads (a profile's, or a direct restore source's) reconciles the group,
+// A change to a Secret that S3CredentialsReady, GCSCredentialsReady or
+// AzureBlobCredentialsReady reads (a profile's, or a direct restore source's) reconciles the group,
 // so the condition follows the Secret being created, fixed or deleted
 // instead of waiting for an unrelated change to the group.
 func TestSecretToFailoverGroup_StorageCredentials(t *testing.T) {
@@ -154,6 +154,8 @@ func TestSecretToFailoverGroup_StorageCredentials(t *testing.T) {
 		gcsProfile("gcs", "", "gcs-key"),
 		gcsProfile("gcs-wi", "mysql-backup", ""),
 		{Name: "s3", Storage: v1beta1.BackupStorage{Type: v1beta1.BackupStorageS3, S3: &v1beta1.S3Storage{Bucket: "b", CredentialsSecretName: "s3-creds"}}},
+		azureProfile("azure", "", "azure-key"),
+		azureProfile("azure-wi", "mysql-archiver", ""),
 	}}
 	fg.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: v1beta1.RestoreSource{
 		GCS: &v1beta1.GCSStorage{Bucket: "import", Prefix: "dr/orders", CredentialsSecretName: "gcs-import-key"},
@@ -171,7 +173,9 @@ func TestSecretToFailoverGroup_StorageCredentials(t *testing.T) {
 		{"s3-creds", true},
 		{"gcs-import-key", true},
 		{"s3-import-creds", true},
+		{"azure-key", true},
 		{"mysql-backup", false},
+		{"mysql-archiver", false},
 		{"unrelated", false},
 	} {
 		t.Run(tc.secret, func(t *testing.T) {

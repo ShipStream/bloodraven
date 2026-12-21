@@ -47,14 +47,14 @@ func TestEnvtest_GCSBackupStorageAdmission(t *testing.T) {
 	})), "at most one of credentialsSecretName")
 	wantRefused(t, "type GCS without gcs", k8sClient.Create(ctx, gcs("gcs-missing", func(s *v1beta1.BackupStorage) {
 		s.GCS = nil
-	})), "exactly one of s3, pvc or gcs")
+	})), "exactly one of s3, pvc, gcs or azureBlob")
 	wantRefused(t, "type GCS with s3 too", k8sClient.Create(ctx, gcs("gcs-and-s3", func(s *v1beta1.BackupStorage) {
 		s.S3 = &v1beta1.S3Storage{Bucket: "b", CredentialsSecretName: "s3"}
-	})), "exactly one of s3, pvc or gcs")
+	})), "exactly one of s3, pvc, gcs or azureBlob")
 	wantRefused(t, "type S3 with gcs", k8sClient.Create(ctx, gcs("s3-with-gcs", func(s *v1beta1.BackupStorage) {
 		s.Type = v1beta1.BackupStorageS3
 		s.S3 = &v1beta1.S3Storage{Bucket: "b", CredentialsSecretName: "s3"}
-	})), "exactly one of s3, pvc or gcs")
+	})), "exactly one of s3, pvc, gcs or azureBlob")
 	wantRefused(t, "an uppercase bucket", k8sClient.Create(ctx, gcs("gcs-bucket", func(s *v1beta1.BackupStorage) {
 		s.GCS.Bucket = "Lion"
 	})), "bucket")
@@ -78,5 +78,51 @@ func TestEnvtest_GCSBackupStorageAdmission(t *testing.T) {
 		GCS: &v1beta1.GCSStorage{Bucket: "lion-backups", Prefix: "dr/orders-1"},
 		S3:  &v1beta1.S3Storage{Bucket: "b", Prefix: "p", CredentialsSecretName: "s3"},
 	}}
-	wantRefused(t, "two restore sources", k8sClient.Create(ctx, two), "exactly one of backupRef, s3, pvc, or gcs")
+	wantRefused(t, "two restore sources", k8sClient.Create(ctx, two), "exactly one of backupRef, s3, pvc, gcs, or azureBlob")
+}
+
+// Azure Blob storage at admission, as for GCS: one backend matching the
+// type, at most one identity, account and container grammar.
+func TestEnvtest_AzureBlobBackupStorageAdmission(t *testing.T) {
+	ns := "envtest-azure-storage"
+	ensureNamespace(t, ns)
+	az := func(name string, mutate func(*v1beta1.BackupStorage)) *v1beta1.MysqlFailoverGroup {
+		fg := newTestFG(ns)
+		fg.Name = name
+		storage := v1beta1.BackupStorage{Type: v1beta1.BackupStorageAzureBlob, AzureBlob: &v1beta1.AzureBlobStorage{
+			StorageAccount: "lionbackups", Container: "mysql", Prefix: "prod", ServiceAccountName: "mysql-backup",
+		}}
+		if mutate != nil {
+			mutate(&storage)
+		}
+		fg.Spec.Backup = &v1beta1.BackupSpec{Profiles: []v1beta1.BackupProfile{{Name: "nightly", Storage: storage}}}
+		return fg
+	}
+	if err := k8sClient.Create(ctx, az("az-wi", nil)); err != nil {
+		t.Fatalf("Azure Blob profile with Workload Identity: %v", err)
+	}
+	if err := k8sClient.Create(ctx, az("az-key", func(s *v1beta1.BackupStorage) {
+		s.AzureBlob.ServiceAccountName, s.AzureBlob.CredentialsSecretName = "", "az-key"
+	})); err != nil {
+		t.Fatalf("Azure Blob profile with a key Secret: %v", err)
+	}
+	wantRefused(t, "both a Secret and a ServiceAccount", k8sClient.Create(ctx, az("az-both", func(s *v1beta1.BackupStorage) {
+		s.AzureBlob.CredentialsSecretName = "az-key"
+	})), "at most one of credentialsSecretName")
+	wantRefused(t, "type AzureBlob without azureBlob", k8sClient.Create(ctx, az("az-missing", func(s *v1beta1.BackupStorage) {
+		s.AzureBlob = nil
+	})), "exactly one of s3, pvc, gcs or azureBlob")
+	wantRefused(t, "an uppercase account", k8sClient.Create(ctx, az("az-account", func(s *v1beta1.BackupStorage) {
+		s.AzureBlob.StorageAccount = "Lion"
+	})), "storageAccount")
+	wantRefused(t, "a container with a double hyphen", k8sClient.Create(ctx, az("az-container", func(s *v1beta1.BackupStorage) {
+		s.AzureBlob.Container = "my--sql"
+	})), "container")
+	direct := newTestFG(ns)
+	direct.Name = "az-restore"
+	direct.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: v1beta1.RestoreSource{AzureBlob: &v1beta1.AzureBlobStorage{
+		StorageAccount: "lionbackups", Container: "mysql", Prefix: "dr/orders-1"}}}
+	if err := k8sClient.Create(ctx, direct); err != nil {
+		t.Fatalf("direct Azure Blob restore source: %v", err)
+	}
 }
