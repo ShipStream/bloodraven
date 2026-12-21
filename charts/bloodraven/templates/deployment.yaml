@@ -51,7 +51,14 @@ spec:
       {{- end }}
       serviceAccountName: {{ include "bloodraven.serviceAccountName" . }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- $podSecurityContext := .Values.podSecurityContext }}
+        {{- if eq (include "bloodraven.idAssignment" .) "Platform" }}
+        # idAssignment: Platform. The platform assigns the IDs (OpenShift's
+        # restricted-v2 SCC rejects a pod that asks for any outside the
+        # namespace's range).
+        {{- $podSecurityContext = omit ($podSecurityContext | default dict) "runAsUser" "runAsGroup" "fsGroup" }}
+        {{- end }}
+        {{- toYaml $podSecurityContext | nindent 8 }}
       # The operator waits up to 10s for its leader-only work to stop, then
       # releases the leader lease (a request bounded at 10s) and exits. The
       # rest is margin, so the kubelet does not kill it mid-release.

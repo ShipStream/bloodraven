@@ -396,6 +396,12 @@ A stopping operator pod releases its leader Lease once its leader-only work has 
   - Every `SET GLOBAL` (restoring `innodb_max_dirty_pages_pct`, `innodb_io_capacity`) needs the user's approval; never `SET PERSIST`.
 - **Action**: size `terminationGracePeriodSeconds` from worst dirty bytes ÷ measured shutdown flush rate + 60 s, tune `innodb_io_capacity`/`innodb_io_capacity_max` in `spec.mysqlConf` to the storage, or lower the steady-state `innodb_max_dirty_pages_pct` (the only lever for node shutdown and preemption); each change rolls every site and needs approval. See [Measuring restart cost](./references/troubleshooting_playbooks.md#measuring-restart-cost).
 
+### 13. Pods are not created on OpenShift (or under another uid policy)
+- **Symptom**: a site Deployment, Dragonfly StatefulSet or backup, restore, verification or cleanup Job has no pod; its ReplicaSet, StatefulSet or Job reports `FailedCreate` with `unable to validate against any security context constraint`, and the `restricted-v2` part names `runAsUser` `999` or `27` (`must be in the ranges`) or the fsGroup `27`.
+- **Cause**: the group renders the operator's fixed IDs (`spec.idAssignment` unset or `Operator`): the sidecar as uid/gid 999, and Jobs as uid/gid/fsGroup 27. `restricted-v2` accepts only the namespace's range. The operator's own pod is refused the same way (`65532`) when the chart's `idAssignment` is not `Platform`.
+- **Probe** (read-only): `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.idAssignment}'`; `kubectl get events -n <ns> --field-selector reason=FailedCreate`; `kubectl api-resources --api-group=security.openshift.io` (non-empty on OpenShift).
+- **Action**: see [playbook 57](./references/troubleshooting_playbooks.md#57-pods-are-not-created-on-openshift-unable-to-validate-against-any-security-context-constraint). Do not grant `anyuid` or `privileged` to the namespace's ServiceAccounts as a fix.
+
 ## Phase 4: Standard Diagnostic Report Format
 
 When reporting findings to the operator, structure your analysis as follows:

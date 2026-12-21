@@ -1954,26 +1954,30 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// The keyring file is also mode 0600 owned by mysqld's uid, and
 		// PITR reads the binary logs. Only what the user left unset is
 		// filled in; a uid set in spec.containerSecurityContext applies to
-		// both containers.
-		if sidecarSecurityContext == nil {
-			sidecarSecurityContext = &corev1.SecurityContext{}
-		}
-		if sidecarSecurityContext.RunAsUser == nil {
-			if fg.Spec.PodSecurityContext != nil && fg.Spec.PodSecurityContext.RunAsUser != nil {
-				uid := *fg.Spec.PodSecurityContext.RunAsUser
-				sidecarSecurityContext.RunAsUser = &uid
-			} else {
-				uid := mysqlDataUID
-				sidecarSecurityContext.RunAsUser = &uid
+		// both containers. With spec.idAssignment: Platform the platform
+		// runs every container of the pod as the same uid it picks, and
+		// rejects a pod that asks for 999.
+		if sidecarDefaultsMySQLIDs(fg) {
+			if sidecarSecurityContext == nil {
+				sidecarSecurityContext = &corev1.SecurityContext{}
 			}
-		}
-		if sidecarSecurityContext.RunAsGroup == nil {
-			if fg.Spec.PodSecurityContext != nil && fg.Spec.PodSecurityContext.RunAsGroup != nil {
-				gid := *fg.Spec.PodSecurityContext.RunAsGroup
-				sidecarSecurityContext.RunAsGroup = &gid
-			} else {
-				gid := mysqlDataGID
-				sidecarSecurityContext.RunAsGroup = &gid
+			if sidecarSecurityContext.RunAsUser == nil {
+				if fg.Spec.PodSecurityContext != nil && fg.Spec.PodSecurityContext.RunAsUser != nil {
+					uid := *fg.Spec.PodSecurityContext.RunAsUser
+					sidecarSecurityContext.RunAsUser = &uid
+				} else {
+					uid := mysqlDataUID
+					sidecarSecurityContext.RunAsUser = &uid
+				}
+			}
+			if sidecarSecurityContext.RunAsGroup == nil {
+				if fg.Spec.PodSecurityContext != nil && fg.Spec.PodSecurityContext.RunAsGroup != nil {
+					gid := *fg.Spec.PodSecurityContext.RunAsGroup
+					sidecarSecurityContext.RunAsGroup = &gid
+				} else {
+					gid := mysqlDataGID
+					sidecarSecurityContext.RunAsGroup = &gid
+				}
 			}
 		}
 		sidecarPorts := []corev1.ContainerPort{
@@ -2253,6 +2257,16 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 	}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, deploy, mutate)
 	return err
+}
+
+// sidecarDefaultsMySQLIDs reports whether the sidecar's unset runAsUser
+// and runAsGroup default to the MySQL image's mysql uid/gid: it signals
+// mysqld on fence escalation (kill(2)) and reads files mysqld writes with
+// no world access (the binary logs PITR archives, the keyring it escrows).
+// Not with spec.idAssignment: Platform, where the platform picks one uid
+// for every container.
+func sidecarDefaultsMySQLIDs(fg *v1beta1.MysqlFailoverGroup) bool {
+	return !fg.Spec.PlatformAssignsIDs()
 }
 
 // guardSiteRoll decides whether writing next over running, site's
@@ -2981,6 +2995,12 @@ func ComputeSpecHash(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec, secr
 	// already relies on for resources/sidecarResources.
 	fmt.Fprintf(h, "podSC=%v\n", fg.Spec.PodSecurityContext)
 	fmt.Fprintf(h, "containerSC=%v\n", fg.Spec.ContainerSecurityContext)
+	// spec.idAssignment enters only when Platform changes the pod (omits the
+	// sidecar's default IDs, and with encryption switches to the platform
+	// launcher and its volume), so an unset field or Operator hashes as before.
+	if fg.Spec.PlatformAssignsIDs() {
+		fmt.Fprintf(h, "idAssignment=%s\n", fg.Spec.IDAssignment)
+	}
 	writeOptionalPodTemplateInputs(h, fg, site)
 	fmt.Fprintf(h, "configMapRenderVersion=%s\n", configMapRenderVersion)
 	fmt.Fprintf(h, "configMapName=%s\n", desiredSiteConfigMapName(fg, site, pitr))
