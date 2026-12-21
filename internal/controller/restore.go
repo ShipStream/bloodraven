@@ -1549,7 +1549,7 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 		podSCSrc = fg.Spec.Backup.PodSecurityContext
 		containerSCSrc = fg.Spec.Backup.ContainerSecurityContext
 	}
-	podSC, containerSC := mergeSecurityContexts(podSCSrc, containerSCSrc)
+	podSC, containerSC := mergeSecurityContexts(fg.Spec.PlatformAssignsIDs(), podSCSrc, containerSCSrc)
 
 	// Init order (§6.3): dump-meta → pitr-download → decrypt-download.
 	var initContainers []corev1.Container
@@ -1658,7 +1658,7 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 			return nil, fmt.Errorf("%s: decryption is set but source storage kind is empty", fp)
 		}
 
-		_, initSC := mergeSecurityContexts(nil, nil)
+		_, initSC := mergeSecurityContexts(false, nil, nil)
 		var initBackupSrc *backupResourcesSource
 		if fg.Spec.Backup != nil {
 			initBackupSrc = &backupResourcesSource{Resources: fg.Spec.Backup.Resources}

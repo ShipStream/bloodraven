@@ -31,6 +31,8 @@ case "$expr" in
   '{.status.plannedFailover.phase}') st phase ;;
   '{.status.plannedFailover.runID}') st pfrun ;;
   '{.status.plannedFailover.result.outcome}') st outcome ;;
+  '{.spec.idAssignment}') st idassign ;;
+  '{range .items[*]}{.involvedObject.kind}'*) st failedcreate ;;
   '{.status.plannedFailover.admission.waitReason}') st wait ;;
   '{.status.updatePhase}') st updatephase ;;
   *'bloodraven\.shipstream\.io/site}'*) st rcpods ;;
@@ -47,6 +49,7 @@ exit 0
 
 type triageCase struct {
 	marker, cond, holdRun, phase, pfRun, outcome, wait string
+	idAssignment, failedCreate                         string
 	// mysqlExits is what the pods' mysql container exit query prints.
 	mysqlExits string
 	// The restart-cost block: rcPods lists "<pod> <site>" lines, rcLast is
@@ -71,6 +74,7 @@ func runTriage(t *testing.T, c triageCase, withJQ bool) string {
 	}
 	for name, v := range map[string]string{"marker": c.marker, "cond": c.cond, "holdrun": c.holdRun,
 		"phase": c.phase, "pfrun": c.pfRun, "outcome": c.outcome, "wait": c.wait, "mysqlexits": c.mysqlExits,
+		"idassign": c.idAssignment, "failedcreate": c.failedCreate,
 		"rcpods": c.rcPods, "rclast": c.rcLast, "rcsql": c.rcSQL, "rcsqlfail": c.rcSQLFail, "updatephase": c.updatePhase} {
 		if v == "" {
 			continue
@@ -378,6 +382,30 @@ func TestTriageReportsPacedRollout(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestTriageReportsIDAssignment pins that triage.sh prints the group's
+// spec.idAssignment and the pods OpenShift's SCC admission refused, with the
+// playbook that explains them (57), and nothing about the SCC otherwise.
+func TestTriageReportsIDAssignment(t *testing.T) {
+	sccRefusal := `ReplicaSet/mysql-lion-iad-6d9f: Error creating: pods "mysql-lion-iad-6d9f-x" is forbidden: unable to validate against any security context constraint: [provider "restricted-v2": .containers[1].runAsUser: Invalid value: 999: must be in the ranges: [1000680000, 1000689999]]
+Deployment/other: some unrelated FailedCreate
+`
+	for _, withJQ := range []bool{false, true} {
+		out := runTriage(t, triageCase{}, withJQ)
+		if !strings.Contains(out, "ID assignment:       Operator (unset)") || strings.Contains(out, "playbook 57") {
+			t.Fatalf("unset idAssignment, no refusals:\n%s", out)
+		}
+		out = runTriage(t, triageCase{idAssignment: "Platform"}, withJQ)
+		if !strings.Contains(out, "ID assignment:       Platform") {
+			t.Fatalf("idAssignment Platform not reported:\n%s", out)
+		}
+		out = runTriage(t, triageCase{failedCreate: sccRefusal}, withJQ)
+		if !strings.Contains(out, "refused by SecurityContextConstraints") || !strings.Contains(out, "playbook 57") ||
+			!strings.Contains(out, "  ReplicaSet/mysql-lion-iad-6d9f: ") || strings.Contains(out, "Deployment/other") {
+			t.Fatalf("SCC refusal not reported as expected:\n%s", out)
+		}
 	}
 }
 

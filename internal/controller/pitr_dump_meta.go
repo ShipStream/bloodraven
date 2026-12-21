@@ -185,7 +185,7 @@ func buildDumpMetaInitContainer(fg *v1beta1.MysqlFailoverGroup, src pitrDumpSour
 		env = append(env, corev1.EnvVar{Name: "BLOODRAVEN_DUMP_EXPECTED_GTID_EXECUTED", Value: src.ExpectedGtidExecuted})
 	}
 
-	_, sc := mergeSecurityContexts(nil, nil)
+	_, sc := mergeSecurityContexts(false, nil, nil)
 	var resourcesSrc *backupResourcesSource
 	if fg.Spec.Backup != nil {
 		resourcesSrc = &backupResourcesSource{Resources: fg.Spec.Backup.Resources}

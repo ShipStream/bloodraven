@@ -783,7 +783,7 @@ func buildRestorePITRFragmentsFor(fg *v1beta1.MysqlFailoverGroup, req *pitrRepla
 	// Init container shares the main container's hardened security
 	// context — same UID/GID so the emptyDir is readable, same
 	// seccomp/capability profile.
-	_, initSC := mergeSecurityContexts(nil, nil)
+	_, initSC := mergeSecurityContexts(false, nil, nil)
 	// Resources flow through from spec.backup.resources when set;
 	// otherwise default to 100m/128Mi so the init container is admitted
 	// on LimitRange-gated clusters.
