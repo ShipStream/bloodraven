@@ -7680,6 +7680,36 @@ spec:
                     - Recreate
                     type: string
                 type: object
+              workloadRouting:
+                description: |-
+                  WorkloadRouting configures opt-in active-site role labeling on
+                  warm-standby application pods (Strategy 3) so shared cross-site
+                  application Services follow the active writable site without failing
+                  standby Deployment readiness probes.
+                properties:
+                  enabled:
+                    description: |-
+                      Enabled turns on active-site pod label syncing for opt-in application
+                      pods carrying bloodraven.shipstream.io/workload-group,
+                      bloodraven.shipstream.io/workload-group-namespace, and
+                      bloodraven.shipstream.io/site.
+                    type: boolean
+                  namespaces:
+                    description: |-
+                      Namespaces optionally restricts which namespaces are searched for
+                      opt-in workload pods. When omitted or empty, all namespaces are
+                      searched. Each entry must be a valid DNS-1123 Kubernetes namespace name.
+                    items:
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    maxItems: 256
+                    type: array
+                    x-kubernetes-list-type: set
+                required:
+                - enabled
+                type: object
             required:
             - credentials
             - dns
@@ -18776,6 +18806,36 @@ spec:
                     - OrderedUpdate
                     - Recreate
                     type: string
+                type: object
+              workloadRouting:
+                description: |-
+                  WorkloadRouting configures opt-in active-site role labeling on
+                  warm-standby application pods (Strategy 3) so shared cross-site
+                  application Services follow the active writable site without failing
+                  standby Deployment readiness probes.
+                properties:
+                  enabled:
+                    description: |-
+                      Enabled turns on active-site pod label syncing for opt-in application
+                      pods carrying bloodraven.shipstream.io/workload-group,
+                      bloodraven.shipstream.io/workload-group-namespace, and
+                      bloodraven.shipstream.io/site.
+                    type: boolean
+                  namespaces:
+                    description: |-
+                      Namespaces optionally restricts which namespaces are searched for
+                      opt-in workload pods. When omitted or empty, all namespaces are
+                      searched. Each entry must be a valid DNS-1123 Kubernetes namespace name.
+                    items:
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    maxItems: 256
+                    type: array
+                    x-kubernetes-list-type: set
+                required:
+                - enabled
                 type: object
             required:
             - credentials

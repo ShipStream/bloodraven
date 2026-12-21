@@ -344,6 +344,24 @@ func (r *TopologyManagerRunner) ActiveSite(nn types.NamespacedName) (site string
 	return r.PlannedTopology().ActiveSite(nn)
 }
 
+// CloningReaderSite returns the site name of a read-only reader that the
+// active TopologyManager is currently cloning into, or "" when no reader
+// clone is in flight. Mirrors activeSiteLocked's cloning-reader exemption so
+// Pod label routing does not treat an expected CLONE restart writable window
+// on a non-promotable reader as a second primary writer.
+func (r *TopologyManagerRunner) CloningReaderSite(nn types.NamespacedName) string {
+	if r == nil {
+		return ""
+	}
+	r.mu.RLock()
+	mt := r.managers[nn]
+	r.mu.RUnlock()
+	if mt == nil || mt.tm == nil {
+		return ""
+	}
+	return mt.tm.cloningReaderSite()
+}
+
 // EnqueueDragonflyFollowUp hands an emergency follow-up to the group's
 // Dragonfly manager, which revalidates it under the gate against the
 // uncached state; false when no Dragonfly manager runs.

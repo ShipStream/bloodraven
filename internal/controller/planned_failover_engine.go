@@ -107,9 +107,11 @@ const (
 	plannedWriteConflictRetries = 3
 
 	// Requeue intervals.
-	plannedRequeueNext    = 200 * time.Millisecond // a durable transition; the next step is due now
-	plannedRequeuePoll    = 1 * time.Second        // waiting, polling, conflict
-	plannedRequeueBackoff = 2 * time.Second        // manager absent, unknown write, transient facade error
+	plannedRequeueNext     = 50 * time.Millisecond  // a durable transition; the next step is due now
+	plannedRequeueFastPoll = 100 * time.Millisecond // active write-pause polling (drain, lag catch-up)
+	plannedFastPollWindow  = 2 * time.Second        // switch from fast poll to 1s poll after this elapsed time
+	plannedRequeuePoll     = 1 * time.Second        // waiting, polling, conflict
+	plannedRequeueBackoff  = 2 * time.Second        // manager absent, unknown write, transient facade error
 )
 
 // Engine yield points (§15.1). Production leaves SimHooks.Yield nil.
@@ -222,6 +224,16 @@ type plannedRunMemo struct {
 	// drainSeenAt is this process's first Draining pass of the run, the
 	// drain budget's start when the record has none (plannedDrainStart).
 	drainSeenAt time.Time
+	// drainStartPrecise holds the sub-second transition timestamp when this
+	// process entered Draining so RFC3339 second truncation on status round
+	// trips does not prematurely exhaust short budgets under 100ms polling.
+	drainStartPrecise time.Time
+	// lagSeenAt is this process's first WaitingForLag pass of the run when
+	// the persisted LagWait record is absent or has a zero StartTime.
+	lagSeenAt time.Time
+	// lagStartPrecise holds the sub-second transition timestamp when this
+	// process entered WaitingForLag.
+	lagStartPrecise time.Time
 	// targetIdentityLossSince times failed pinned identity reads before
 	// Promoting on its own: the pooled lag probe that reaches the target
 	// resets targetLossSince every pass, so sharing it would never let a
@@ -2107,7 +2119,8 @@ func (e *PlannedFailoverEngine) fencingStep(ctx context.Context, fg *v1beta1.Mys
 	switch proof.Kind {
 	case FenceApplied:
 		m.fence = pfFenceMemo{sent: true, setSent: m.fence.setSent, sentAt: m.fence.sentAt, applied: true}
-		now := metav1.NewTime(e.clk.Now())
+		startNow := e.clk.Now()
+		now := metav1.NewTime(startNow)
 		gtid := proof.GtidSet
 		out, werr := e.advance(ctx, fg, pf, func(next *v1beta1.PlannedFailoverStatus) {
 			next.Phase = v1beta1.PlannedFailoverPhaseDraining
@@ -2122,6 +2135,7 @@ func (e *PlannedFailoverEngine) fencingStep(ctx context.Context, fg *v1beta1.Mys
 			}
 		})
 		if out == WriteCommitted {
+			m.drainStartPrecise = startNow
 			e.sink.Event(fg, corev1.EventTypeNormal, v1beta1.EventPlannedFailoverDrainStarted,
 				fmt.Sprintf("fenced source primary %q; draining application connections (timeout %s)",
 					pf.SourceSite, plannedSettings(pf).DrainTimeout.Duration))
@@ -2190,12 +2204,33 @@ func plannedGtidHint(gtid string) string {
 // does the drain end at once nor does it never end.
 func plannedDrainStart(pf *v1beta1.PlannedFailoverStatus, m *plannedRunMemo, now time.Time) time.Time {
 	if pf.Drain != nil && !pf.Drain.StartTime.IsZero() {
+		if !m.drainStartPrecise.IsZero() && pf.Drain.StartTime.Truncate(time.Second).Equal(m.drainStartPrecise.Truncate(time.Second)) {
+			return m.drainStartPrecise
+		}
 		return pf.Drain.StartTime.Time
 	}
 	if m.drainSeenAt.IsZero() {
 		m.drainSeenAt = now
 	}
 	return m.drainSeenAt
+}
+
+// plannedLagStart mirrors plannedDrainStart for WaitingForLag: it preserves
+// the sub-second transition timestamp when this process entered WaitingForLag,
+// otherwise uses the persisted LagWait.StartTime, and memoizes a fallback
+// start per run if an incomplete status record lacks LagWait so both the fast
+// polling window and maxLagWait still terminate.
+func plannedLagStart(pf *v1beta1.PlannedFailoverStatus, m *plannedRunMemo, now time.Time) time.Time {
+	if pf.LagWait != nil && !pf.LagWait.StartTime.IsZero() {
+		if !m.lagStartPrecise.IsZero() && pf.LagWait.StartTime.Truncate(time.Second).Equal(m.lagStartPrecise.Truncate(time.Second)) {
+			return m.lagStartPrecise
+		}
+		return pf.LagWait.StartTime.Time
+	}
+	if m.lagSeenAt.IsZero() {
+		m.lagSeenAt = now
+	}
+	return m.lagSeenAt
 }
 
 // drainingStep kills application connections on the fenced source until it
@@ -2226,9 +2261,13 @@ func (e *PlannedFailoverEngine) drainingStep(ctx context.Context, fg *v1beta1.My
 	elapsed := e.clk.Now().Sub(start)
 	budget := elapsed >= plannedSettings(pf).DrainTimeout.Duration
 	if !(err == nil && remaining == 0) && !budget {
-		return plannedRequeuePoll, nil
+		if err != nil {
+			return plannedRequeuePoll, nil
+		}
+		return plannedActiveWaitRequeue(elapsed), nil
 	}
-	now := metav1.NewTime(e.clk.Now())
+	startNow := e.clk.Now()
+	now := metav1.NewTime(startNow)
 	msg := fmt.Sprintf("source %q drained cleanly in %s", pf.SourceSite, truncateDur(elapsed))
 	switch {
 	case err != nil:
@@ -2260,6 +2299,9 @@ func (e *PlannedFailoverEngine) drainingStep(ctx context.Context, fg *v1beta1.My
 		next.LagWait = &v1beta1.PlannedFailoverLagWaitRecord{StartTime: now}
 		next.Message = fmt.Sprintf("%s; waiting for target %q to catch up", msg, pf.TargetSite)
 	})
+	if out == WriteCommitted {
+		m.lagStartPrecise = startNow
+	}
 	return e.afterAdvance(ctx, fg, pf, out, werr)
 }
 
@@ -2298,10 +2340,7 @@ func (e *PlannedFailoverEngine) lagStep(ctx context.Context, fg *v1beta1.MysqlFa
 	if done {
 		return d, err
 	}
-	start := e.clk.Now()
-	if pf.LagWait != nil {
-		start = pf.LagWait.StartTime.Time
-	}
+	start := plannedLagStart(pf, m, e.clk.Now())
 	elapsed := e.clk.Now().Sub(start)
 	settings := plannedSettings(pf)
 	observe := func(committed bool) {
@@ -2345,7 +2384,21 @@ func (e *PlannedFailoverEngine) lagStep(ctx context.Context, fg *v1beta1.MysqlFa
 		observe(d == plannedRequeueNext && err == nil)
 		return d, err
 	}
-	return plannedRequeuePoll, nil
+	if !probe.SourceReachable || !probe.TargetReachable {
+		return plannedRequeuePoll, nil
+	}
+	return plannedActiveWaitRequeue(elapsed), nil
+}
+
+// plannedActiveWaitRequeue polls faster during the first plannedFastPollWindow
+// of an active write-pause wait (Draining and WaitingForLag) so short drains
+// and millisecond replication catch-ups finish in ~100ms instead of sleeping a
+// full second, then falls back to plannedRequeuePoll for longer waits.
+func plannedActiveWaitRequeue(elapsed time.Duration) time.Duration {
+	if elapsed >= 0 && elapsed < plannedFastPollWindow {
+		return plannedRequeueFastPoll
+	}
+	return plannedRequeuePoll
 }
 
 // lossCheck probes the target against the fenced set and applies what the

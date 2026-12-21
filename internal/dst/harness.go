@@ -832,6 +832,7 @@ func (r *trialRunner) run() {
 				r.pl.pollActors(ctx)
 			} else {
 				r.tm.Poll(ctx)
+				r.servePromotionWake(ctx)
 			}
 		}
 		r.checkFollowerKeys(p)

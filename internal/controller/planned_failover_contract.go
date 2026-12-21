@@ -503,6 +503,41 @@ func plannedFailoverFencedSite(fg *v1beta1.MysqlFailoverGroup) string {
 	return fg.Status.PlannedFailover.SourceSite
 }
 
+// plannedFailoverRoutingFencedSite returns the run's source site whenever
+// routing labels (mysql-<group>-primary and workload-role) must keep that
+// source excluded from active traffic: while the run owns the sites, while
+// Publishing waits for status.activeSite to catch up to the promoted target,
+// or after a stalled run ended via a terminal marker whose outcome left the
+// source fenced while status still reads stale.
+func plannedFailoverRoutingFencedSite(fg *v1beta1.MysqlFailoverGroup) string {
+	if fenced := plannedFailoverFencedSite(fg); fenced != "" {
+		return fenced
+	}
+	pf, marked := plannedFailoverRun(fg)
+	if pf == nil || pf.SourceSite == "" {
+		return ""
+	}
+	if !marked {
+		if pf.Phase == v1beta1.PlannedFailoverPhasePublishing {
+			return pf.SourceSite
+		}
+		return ""
+	}
+	m, ok := ParseTerminalMarker(fg.GetAnnotations()[v1beta1.PlannedFailoverTerminalAnnotation])
+	if !ok || m.RunID != pf.RunID {
+		return ""
+	}
+	switch m.Outcome {
+	case v1beta1.PlannedFailoverOutcomeSourceLeftFenced:
+		return pf.SourceSite
+	case v1beta1.PlannedFailoverOutcomeManualRecoveryRequired:
+		if pf.Fence != nil && pf.Fence.State == v1beta1.PlannedFailoverFenceApplied {
+			return pf.SourceSite
+		}
+	}
+	return ""
+}
+
 // PlannedHoldFrom returns the durable evidence of an automation hold, or nil.
 // Either record holds on its own: status.plannedFailoverHold, or a terminal
 // marker with outcome ManualRecoveryRequired. A True AutomaticFailoverHeld

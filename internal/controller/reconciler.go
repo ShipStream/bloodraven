@@ -235,6 +235,13 @@ type MysqlFailoverGroupReconciler struct {
 	// (noteDragonflyUpgradeAmbiguity). Guarded by dragonflyUpgradeDeferMu.
 	dragonflyUpgradeAmbiguityNote map[types.NamespacedName]string
 
+	// workloadRoutingState memoizes the last synced opt-in workload routing
+	// state per group so 100ms planned-failover passes and unrelated early
+	// returns skip redundant pod scans while still labeling newly created
+	// active-site pods when the Pod watch marks the group dirty.
+	workloadRoutingMu    sync.Mutex
+	workloadRoutingState map[types.NamespacedName]workloadRoutingMemo
+
 	// Logger is the operational slog stream. Nil is treated as discard
 	// so existing tests that construct the reconciler without a logger
 	// do not panic when license observation runs.
@@ -429,6 +436,20 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 		}
 	}()
 
+	// Keep opt-in Strategy 3 application pod labels converging even when
+	// Reconcile returns early (credential/encryption/PITR requeues or a
+	// Dragonfly snapshot-upgrade hold) so rolling updates on the active site
+	// never drop the shared Service to zero endpoints. Best-effort: never
+	// overrides retErr or turns a scheduled requeue into error backoff.
+	workloadSynced := false
+	defer func() {
+		if !workloadSynced {
+			if wReq := r.syncWorkloadPodLabelsBestEffort(ctx, &fg, true); wReq > 0 && retErr == nil {
+				result.RequeueAfter = minPositiveDuration(result.RequeueAfter, wReq)
+			}
+		}
+	}()
+
 	// Owner references that still name the group through v1alpha1
 	// (owner_refs.go). After the planned-failover defer, so the early
 	// return of a sweep that patched still drives an in-flight run.
@@ -467,6 +488,34 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// and must not change the rest of reconcile.
 	r.observeLicense(&fg)
 	r.noteNewerCRDs(&fg)
+
+	// Fast path for high-frequency active write-pause polling (Draining and
+	// WaitingForLag poll at 100ms for the first 2s): when the spec has not
+	// changed since ObservedGeneration and no restore is active, drive the
+	// planned-failover step directly instead of repeating Deployment,
+	// Service, encryption, Dragonfly, and credential reconciliation 20x.
+	if pf, marked := plannedFailoverRun(&fg); pf != nil && !marked &&
+		(pf.Phase == v1beta1.PlannedFailoverPhaseDraining || pf.Phase == v1beta1.PlannedFailoverPhaseWaitingForLag) &&
+		fg.Generation > 0 && fg.Status.ObservedGeneration == fg.Generation &&
+		!restoreInFlight(&fg) && !inPlaceRestoreInFlight(&fg) {
+		pfDriven = true
+		pfRan := r.plannedFailoverPassRuns(&fg)
+		if pfRequeue, err := r.reconcilePlannedFailover(ctx, &fg); err != nil {
+			return ctrl.Result{}, fmt.Errorf("reconcile planned failover: %w", err)
+		} else if pfRequeue > 0 && r.plannedFailoverHoldsReconcile(&fg) {
+			postPassFG := r.plannedPostPassView(ctx, &fg, pfRan)
+			if err := r.syncPodLabels(ctx, postPassFG); err != nil {
+				return ctrl.Result{}, fmt.Errorf("sync pod labels during planned failover: %w", err)
+			}
+			workloadSynced = true
+			if wReq := r.syncWorkloadPodLabelsBestEffort(ctx, postPassFG, true); wReq > 0 {
+				pfRequeue = minPositiveDuration(pfRequeue, wReq)
+			}
+			return ctrl.Result{RequeueAfter: pfRequeue}, nil
+		}
+		// Phase transitioned out of Draining/WaitingForLag or no longer
+		// holds reconcile: continue the full pass (without double-driving).
+	}
 
 	image := fg.Spec.Image
 	if image == "" {
@@ -807,21 +856,30 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// a marker retry) only contributes a requeue and does not hold up the
 	// rest of the reconcile, so backups, keyring and label work keep
 	// running for as long as it waits.
-	pfDriven = true
-	pfRan := r.plannedFailoverPassRuns(&fg)
-	if pfRequeue, err := r.reconcilePlannedFailover(ctx, &fg); err != nil {
-		return ctrl.Result{}, fmt.Errorf("reconcile planned failover: %w", err)
-	} else if pfRequeue > 0 && r.plannedFailoverHoldsReconcile(&fg) {
-		if err := r.syncPodLabels(ctx, r.plannedPostPassView(ctx, &fg, pfRan)); err != nil {
-			return ctrl.Result{}, fmt.Errorf("sync pod labels during planned failover: %w", err)
+	pfRan := false
+	if !pfDriven {
+		pfDriven = true
+		pfRan = r.plannedFailoverPassRuns(&fg)
+		if pfRequeue, err := r.reconcilePlannedFailover(ctx, &fg); err != nil {
+			return ctrl.Result{}, fmt.Errorf("reconcile planned failover: %w", err)
+		} else if pfRequeue > 0 && r.plannedFailoverHoldsReconcile(&fg) {
+			postPassFG := r.plannedPostPassView(ctx, &fg, pfRan)
+			if err := r.syncPodLabels(ctx, postPassFG); err != nil {
+				return ctrl.Result{}, fmt.Errorf("sync pod labels during planned failover: %w", err)
+			}
+			workloadSynced = true
+			if wReq := r.syncWorkloadPodLabelsBestEffort(ctx, postPassFG, true); wReq > 0 {
+				pfRequeue = minPositiveDuration(pfRequeue, wReq)
+			}
+			return ctrl.Result{RequeueAfter: pfRequeue}, nil
+		} else {
+			deferredRequeue = minPositiveDuration(deferredRequeue, pfRequeue)
 		}
-		return ctrl.Result{RequeueAfter: pfRequeue}, nil
-	} else {
-		deferredRequeue = minPositiveDuration(deferredRequeue, pfRequeue)
 	}
 
 	// Sync pod labels based on status
-	if err := r.syncPodLabels(ctx, r.plannedPostPassView(ctx, &fg, pfRan)); err != nil {
+	postPassFG := r.plannedPostPassView(ctx, &fg, pfRan)
+	if err := r.syncPodLabels(ctx, postPassFG); err != nil {
 		return ctrl.Result{}, fmt.Errorf("sync pod labels: %w", err)
 	}
 
@@ -833,6 +891,14 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, fmt.Errorf("sync dragonfly pod labels: %w", err)
 	}
 	deferredRequeue = minPositiveDuration(deferredRequeue, dragonflyLabelRequeue)
+
+	// Sync opt-in Strategy 3 application pod workload-role labels after
+	// database and Dragonfly routing, best-effort so a failing tenant
+	// namespace never aborts database reconciliation.
+	workloadSynced = true
+	if wReq := r.syncWorkloadPodLabelsBestEffort(ctx, postPassFG, false); wReq > 0 {
+		deferredRequeue = minPositiveDuration(deferredRequeue, wReq)
+	}
 
 	// Backup work runs after the label syncs above: those labels route the
 	// primary and replica Services, so a failing backup step must not
@@ -933,6 +999,8 @@ func (r *MysqlFailoverGroupReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		Watches(&v1beta1.MysqlBackupVerification{}, handler.EnqueueRequestsFromMapFunc(r.mapVerificationToGroup)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapPITRKeySnapshotToGroup),
 			builder.WithPredicates(pitrKeySnapshotPredicate())).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapWorkloadPodToGroup),
+			builder.WithPredicates(workloadPodPredicate())).
 		Complete(r)
 }
 
@@ -1042,6 +1110,10 @@ func (r *MysqlFailoverGroupReconciler) handleDeletion(ctx context.Context, fg *v
 			}
 		}
 	}
+
+	// Strip operator-owned workload-role=active labels from opted-in
+	// application pods so deleted groups never leave stale active endpoints.
+	r.cleanupWorkloadPodLabelsOnDelete(ctx, fg)
 
 	// DNSEndpoint has an owner reference and will be garbage-collected automatically.
 	logger.Info("CR deleted — DNSEndpoint will be garbage-collected",
@@ -2763,22 +2835,6 @@ func podsNotLabelled(pods []corev1.Pod, key, value string) bool {
 func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) error {
 	logger := log.FromContext(ctx)
 
-	statusByName := make(map[string]v1beta1.SiteStatus, len(fg.Status.Sites))
-	for _, siteStatus := range fg.Status.Sites {
-		statusByName[siteStatus.Name] = siteStatus
-	}
-	statusComplete := len(statusByName) >= len(fg.Spec.Sites)
-	writableSites := 0
-	for _, site := range fg.Spec.Sites {
-		status, found := statusByName[site.Name]
-		if !found {
-			statusComplete = false
-			continue
-		}
-		if status.State == v1beta1.SiteStateWritable {
-			writableSites++
-		}
-	}
 	// While an initFromBackup restore has not succeeded the seed is
 	// writable and published active so the restore Job can load into it,
 	// but it is not the application's database yet (a load in progress,
@@ -2787,15 +2843,7 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 	// without endpoints. The restore Job reaches the seed through its
 	// internal Service, which selects on the site alone.
 	restoreWithheld := restoreInFlight(fg)
-	authorityValid := false
-	if !restoreWithheld && statusComplete && fg.Status.ActiveSite != "" && writableSites == 1 {
-		for _, site := range fg.Spec.Sites {
-			if site.Name == fg.Status.ActiveSite && site.IsPromotable() && statusByName[site.Name].State == v1beta1.SiteStateWritable {
-				authorityValid = true
-				break
-			}
-		}
-	}
+	authorityValid, primarySite, statusByName := primaryRoutingAuthority(fg, r.cloningReaderSiteFor(fg))
 
 	// Determine which site is primary, which is replica. Invalid or incomplete
 	// authority deliberately leaves every site non-primary and every reader
@@ -2835,19 +2883,19 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 	}
 
 	// While a planned-failover run owns the sites (Fencing through
-	// Promoting, and RollingBack until it ends) the -primary Service must
-	// not send writes to the run's source, so its primary label is
-	// stripped. The source is matched by name (the run records it), not by
-	// "whichever site status calls primary": once the promotion has moved
-	// status.activeSite to the target, the target keeps its primary label.
-	// A run that is terminal or marked fences nothing.
-	if fenced := plannedFailoverFencedSite(fg); fenced != "" {
+	// Promoting, and RollingBack until it ends), while Publishing awaits
+	// status.activeSite catch-up, or after a stalled run ended with a
+	// SourceLeftFenced marker, the -primary Service must not send writes to
+	// the run's source, so its primary label is stripped. Once status
+	// moves activeSite to the target, primarySite names the target.
+	if fenced := plannedFailoverRoutingFencedSite(fg); fenced != "" {
 		for i := range sites {
 			if sites[i].spec.Name == fenced && sites[i].role == "primary" {
 				sites[i].role = "fenced"
 			}
 		}
 	}
+	_ = primarySite
 
 	// Sort: replicas first, then primary
 	sort.Slice(sites, func(i, j int) bool {

@@ -1353,6 +1353,11 @@ type TopologyManager struct {
 	// proven the fence of an old primary the emergency path waits for
 	// (old_primary_fence.go: decideOnFenceWake).
 	fenceWake chan struct{}
+	// promotionWake (capacity 1) wakes Run right after a confirmed
+	// promotion or primary re-assert sets promotionAwaitingPoll so
+	// status.sites[] and mysql-<group>-primary pod labels switch
+	// immediately instead of waiting for the next pollInterval tick.
+	promotionWake chan struct{}
 	// onCrossSiteRetry, when set (DST/tests), observes every attributed
 	// cross-site retry decision (K177), called outside tm.mu.
 	onCrossSiteRetry func(CrossSiteRetryReason)
@@ -1691,6 +1696,7 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 		gtidAudit:           make(map[string]*gtidAuditSchedule),
 		gtidAuditSourceUUID: make(map[string]string),
 		fenceWake:           make(chan struct{}, 1),
+		promotionWake:       make(chan struct{}, 1),
 	}
 	tm.followerMutationGate.clock = clk
 	// Coverage start C of the fence gate (plans/final.md §1): pods of a
@@ -2163,6 +2169,9 @@ func (tm *TopologyManager) recordPromotionAt(ctx context.Context, now, installAt
 	// promotion lapses unobserved (operator_fence_hold.go): the operation
 	// that fenced it no longer ends it when it returns.
 	tm.recordPromotionHolds(installAt, target, fencedSource)
+	// Always wake the poll loop when authorityEpoch and promotionAwaitingPoll
+	// were updated, even if the local anti-flap record was out of order.
+	tm.wakePollAfterPromotion()
 	if !accepted {
 		tm.logger.Warn("ignored out-of-order local failover record",
 			"target", target, "lastFailover", now,
@@ -2211,9 +2220,9 @@ func (tm *TopologyManager) adoptRecordedPromotion(p pendingPromotionRecord) {
 		return
 	}
 	tm.mu.Lock()
-	defer tm.mu.Unlock()
 	t := tm.getSite(p.target)
 	if t == nil || (tm.promotedSite != "" && tm.promotedAt.After(p.at)) {
+		tm.mu.Unlock()
 		return
 	}
 	tm.authorityEpoch++
@@ -2231,6 +2240,8 @@ func (tm *TopologyManager) adoptRecordedPromotion(p pendingPromotionRecord) {
 	tm.lastRecordedPromotion = p
 	tm.logger.Info("took over a promotion a retired topology manager recorded",
 		"target", p.target, "fencedSource", p.fencedSource, "promotedAt", p.at)
+	tm.mu.Unlock()
+	tm.wakePollAfterPromotion()
 }
 
 // flushFailoverState writes the newest anti-flap record through the
@@ -2643,7 +2654,55 @@ func (tm *TopologyManager) Run(ctx context.Context) {
 			// path waits for. The poll timer keeps running: wakes, which
 			// come with every proving report, never hold polls back.
 			tm.decideOnFenceWake(ctx)
+		case <-tm.promotionWake:
+			// A confirmed promotion or primary re-assert awaits its first
+			// live read so status.sites[] and mysql-<group>-primary pod
+			// labels switch immediately instead of waiting for base.
+			tm.pollOnPromotionWake(ctx)
 		}
+	}
+}
+
+// wakePollAfterPromotion signals Run to poll immediately for a pending
+// promotionAwaitingPoll. Non-blocking and safe when Run is not started.
+func (tm *TopologyManager) wakePollAfterPromotion() {
+	if tm.promotionWake == nil {
+		return
+	}
+	select {
+	case tm.promotionWake <- struct{}{}:
+	default:
+	}
+}
+
+// pollOnPromotionWake runs an immediate poll while promotionAwaitingPoll is
+// set so status.sites[] and Service role labels reflect the new primary
+// without waiting for the next pollInterval tick. Unreachable sites (such as
+// a dead old primary or an unrelated unreachable third site) are skipped so
+// dial timeouts do not stall publishing the new primary, while the awaited
+// promotion target itself is always probed regardless of probe backoff or
+// prior Unreachable state. Returns whether a poll ran.
+func (tm *TopologyManager) pollOnPromotionWake(ctx context.Context) bool {
+	tm.mu.RLock()
+	awaiting := tm.promotionAwaitingPoll
+	tm.mu.RUnlock()
+	if awaiting == "" {
+		return false
+	}
+	tm.pollWith(ctx, pollOptions{backoff: true, skipUnreachable: true, alwaysProbe: awaiting})
+	return true
+}
+
+// ServePromotionWakeForSim drains a pending promotionWake signal, if any, and
+// runs pollOnPromotionWake as TopologyManager.Run does. The deterministic
+// simulation drives Poll itself instead of Run and calls this at a fixed point
+// after each poll step. It reports whether a wake poll ran.
+func (tm *TopologyManager) ServePromotionWakeForSim(ctx context.Context) bool {
+	select {
+	case <-tm.promotionWake:
+		return tm.pollOnPromotionWake(ctx)
+	default:
+		return false
 	}
 }
 
@@ -2700,6 +2759,14 @@ type pollOptions struct {
 	// probe backoff: a fence-gate wake skips the Unreachable old primary
 	// (decideOnFenceWake).
 	skipProbe string
+	// skipUnreachable skips every site currently classified Unreachable,
+	// used by an immediate post-promotion wake so dead sites do not delay
+	// observing the newly promoted primary.
+	skipUnreachable bool
+	// alwaysProbe names a site that must be probed on this poll even if it
+	// is in probe backoff or currently classified Unreachable (used by
+	// pollOnPromotionWake for promotionAwaitingPoll).
+	alwaysProbe string
 	// retryNow runs an armed cross-site retry whose guards are released
 	// without waiting for its time bound (crossSiteRetryNotBefore).
 	retryNow bool
@@ -2773,7 +2840,10 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	results := make([]pollResult, len(tm.sites))
 	var wg sync.WaitGroup
 	for i := range tm.sites {
-		if next := tm.sites[i].nextProbe; (backoff && !next.IsZero() && probeStart.Before(next)) || tm.sites[i].name == opts.skipProbe {
+		mustProbe := opts.alwaysProbe != "" && tm.sites[i].name == opts.alwaysProbe
+		if !mustProbe && ((backoff && !tm.sites[i].nextProbe.IsZero() && probeStart.Before(tm.sites[i].nextProbe)) ||
+			tm.sites[i].name == opts.skipProbe ||
+			(opts.skipUnreachable && tm.sites[i].state == state.StateUnreachable)) {
 			results[i] = pollResult{deferred: true, err: errProbeDeferred}
 			continue
 		}
@@ -2867,6 +2937,8 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 				continue
 			}
 			switch {
+			case results[i].deferred:
+				keep = true
 			case results[i].err != nil:
 				keep = newStates[i] != state.StateUnreachable
 			case !results[i].readOnly:
@@ -8367,6 +8439,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	tm.nameActiveSiteLocked(target, true)
 	tm.promotionAwaitingPoll = target
 	tm.mu.Unlock()
+	tm.wakePollAfterPromotion()
 
 	// Best-effort DNS flip: idempotent when DNS already points at the
 	// target, and heals the case where the original promotion recorded
