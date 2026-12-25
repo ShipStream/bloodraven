@@ -126,7 +126,6 @@ func newRecloneTailManager(primary, recipient *mockMySQL) (*TopologyManager, *cl
 	fc, logs := rotationController(clk)
 	tm.failover = fc
 	tm.logger = fc.logger
-	tm.autoBootstrapSuppressed = true
 	tm.recloneTailRun = func(step func()) { step() }
 	return tm, clk, logs
 }
@@ -1179,7 +1178,6 @@ func recloneUnderClaimFixture(t *testing.T, src *tailSourceScript, run func(step
 	t.Helper()
 	f := newOpsFixture(t, "")
 	f.tm.bootstrap = NewBootstrapController(testLogger())
-	f.tm.autoBootstrapSuppressed = true
 	f.tm.ArchiveTail = src
 	f.tm.recloneTailRun = run
 	f.tm.SetRecloneSite("dc2")

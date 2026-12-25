@@ -18,10 +18,16 @@ the replay at a known transaction, so nothing depends on timing. In order:
   returns every one to the configured value.
 - `mysqld` is killed in the middle of the replay and started again at once.
   The restore must fail.
+- `mysqld` is killed after the replay's client ended without an error, and is
+  back before the script goes on. A stand-in for `mysql` in the Job's container
+  runs the real client and then waits, so the moment is exact. Nothing is lost
+  here, and the replayed `gtid_executed` is right, so only the check for a
+  restart can fail the restore. Without that check the restore succeeds.
 - A restore succeeds. The settings are back, and the server's own record of
   its binlog file IO (`performance_schema.events_waits_history_long`) shows
   that every write to every binlog file of the relaxed window, rotated files
-  included, was followed by a sync of that file. The control is that the
+  included, was followed by a sync of that file. The binlog index was replaced
+  once for each new file and synced each time. The control is that the
   replay itself hardly synced. The target must have the source's rows, indexes
   and constraints, and enforce them, although the load built the indexes last.
 - The script's flush statements move InnoDB's flushed position past commits
@@ -40,8 +46,20 @@ backup lock as soon as the log reads off, which holds the load's DDL. In order:
 - `mysqld` is killed in the load. It refuses to start again, and the operator
   recognises that from its log.
 
-Both rest on MySQL syncing a binlog file when it closes it at rotation, on
-`FLUSH NO_WRITE_TO_BINLOG ENGINE LOGS` syncing the redo log, and on the
+`TestPITRNativeRestoreWithoutPerformanceSchema` runs the redo-log part against
+a server with `performance_schema=OFF`: a Job killed in its load, the
+operator's put-back, and a restore that succeeds.
+
+`TestPITRNativeConfiguredSettings` starts no server. It renders about 260
+`my.cnf` files as the operator does and compares the values the operator would
+put back after a restore with what `mysqld --verbose --help` makes of each file:
+an option against its `loose-` form, and every spelling of `local-infile` and
+`innodb-dedicated-server`. A `maximum-` cap on
+`innodb-flush-log-at-trx-commit` lowers the value `mysqld` starts with but not
+what `SET GLOBAL` sets, so the operator must refuse to put that one back.
+
+The first three rest on MySQL syncing a binlog file when it closes it at rotation, on
+`FLUSH NO_WRITE_TO_BINLOG ENGINE LOGS` syncing the redo log, on the
 performance schema counting both kinds of binlog file IO, on
 `Innodb_redo_log_enabled` being current right after `ALTER INSTANCE`, on `ENABLE`
 making everything loaded before it survive a crash, and on `MY-013598` being

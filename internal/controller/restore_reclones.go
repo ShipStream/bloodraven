@@ -486,6 +486,11 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreReclones(ctx context.Cont
 		// before the run's promotion moves status.activeSite.
 		return restoreRecloneWaitRequeue, nil
 	}
+	if restoreInFlight(fg) {
+		// Nothing is cloned before the group's initFromBackup restore has
+		// succeeded (validateRecloneRequest).
+		return restoreRecloneWaitRequeue, nil
+	}
 	head, wait := nextRestoreReclone(q, known, time.Now())
 	if head == "" {
 		return wait, nil

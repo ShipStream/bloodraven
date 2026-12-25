@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
 // RestoreSettings are the server settings a restore Job changes for its own
@@ -16,12 +18,6 @@ type RestoreSettings struct {
 	SyncBinlog          *uint32 // sync_binlog
 	FlushLogAtTrxCommit *uint8  // innodb_flush_log_at_trx_commit: 0, 1 or 2
 	LocalInfile         *bool   // local_infile
-	// ResetRedoLogCapacity puts innodb_redo_log_capacity back to the
-	// server's compiled-in default, which is what a my.cnf that does not
-	// size the redo log gives mysqld, unless it is above this many bytes:
-	// the largest capacity a restore sets, so a larger one is not its
-	// doing. 0 leaves the capacity alone.
-	ResetRedoLogCapacity uint64
 }
 
 // IsZero reports whether s names no setting.
@@ -35,11 +31,17 @@ type RestoreSettingsKeeper interface {
 	// EnsureRestoreSettings sets every setting of want that differs, reads
 	// them back, and returns an error naming the ones that did not take.
 	// changed describes the settings that had other values before. Nothing
-	// is persisted (never SET PERSIST) or binary logged, and the redo log is
-	// not waited for: InnoDB shrinks it in the background.
+	// is persisted (never SET PERSIST) or binary logged.
 	EnsureRestoreSettings(ctx context.Context, want RestoreSettings) (changed []string, err error)
+	// ResetRedoLogCapacity puts innodb_redo_log_capacity back to the server's
+	// compiled-in default, which is what a my.cnf that does not size the redo
+	// log gives mysqld, and reports whether it did. It does so only where the
+	// capacity is raised, the value a restore set: any other one is not the
+	// restore's doing. InnoDB shrinks the log in the background.
+	ResetRedoLogCapacity(ctx context.Context, raised uint64) (bool, error)
 	// RedoLogEnabled reports whether InnoDB writes its redo log. A restore
-	// Job turns it off for the load of a new server.
+	// Job turns it off for the load of a new server. The error is
+	// ErrRedoLogUnreported when the server answered and did not say.
 	RedoLogEnabled(ctx context.Context) (bool, error)
 	// EnableRedoLog turns InnoDB's redo log back on and reads it back. The
 	// server first writes out what it holds in memory, which can take
@@ -55,28 +57,42 @@ var _ RestoreSettingsKeeper = (*checker)(nil)
 // log on or off.
 var ErrRedoLogSwitching = errors.New("another session is switching the InnoDB redo log")
 
+// ErrRestoreSettingsUnread means the settings could not be read, so the
+// server was not reached or answers nothing.
+var ErrRestoreSettingsUnread = errors.New("read the restore settings")
+
+// ErrRedoLogUnreported means the server answers, but does not report whether
+// its redo log is enabled.
+var ErrRedoLogUnreported = errors.New("the server does not report whether the InnoDB redo log is enabled")
+
 const (
-	redoLogEnabledQuery = "SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_redo_log_enabled'"
+	// SHOW needs no privilege on performance_schema, and answers with
+	// performance_schema=OFF.
+	redoLogEnabledQuery = "SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_enabled'"
 	redoLogSwitchQuery  = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() " +
 		"AND REGEXP_LIKE(INFO, '^[[:space:]]*ALTER[[:space:]]+INSTANCE[[:space:]]+(ENABLE|DISABLE)[[:space:]]+INNODB[[:space:]]+REDO_LOG', 'i')"
 	enableRedoLogStatement = "ALTER INSTANCE ENABLE INNODB REDO_LOG"
 )
 
 const restoreSettingsQuery = "SELECT @@GLOBAL.sync_binlog, @@GLOBAL.innodb_flush_log_at_trx_commit, " +
-	"@@GLOBAL.local_infile, @@GLOBAL.innodb_redo_log_capacity"
+	"@@GLOBAL.local_infile"
+
+const (
+	redoLogCapacityQuery          = "SELECT @@GLOBAL.innodb_redo_log_capacity"
+	resetRedoLogCapacityStatement = "SET GLOBAL innodb_redo_log_capacity = DEFAULT"
+)
 
 type liveRestoreSettings struct {
 	syncBinlog          uint32
 	flushLogAtTrxCommit uint8
 	localInfile         bool
-	redoLogCapacity     uint64
 }
 
 func (m *checker) readRestoreSettings(ctx context.Context) (liveRestoreSettings, error) {
 	var got liveRestoreSettings
 	if err := m.db.QueryRowContext(ctx, restoreSettingsQuery).Scan(
-		&got.syncBinlog, &got.flushLogAtTrxCommit, &got.localInfile, &got.redoLogCapacity); err != nil {
-		return liveRestoreSettings{}, fmt.Errorf("read the restore settings: %w", err)
+		&got.syncBinlog, &got.flushLogAtTrxCommit, &got.localInfile); err != nil {
+		return liveRestoreSettings{}, fmt.Errorf("%w: %w", ErrRestoreSettingsUnread, err)
 	}
 	return got, nil
 }
@@ -105,9 +121,24 @@ func (m *checker) EnsureRestoreSettings(ctx context.Context, want RestoreSetting
 	return restoreSettingsChanges(before, after), errors.Join(errs...)
 }
 
-// restoreSettingsStatements are the SET GLOBALs that take got to want. The
-// server's own default is not known here, so the redo log capacity is set
-// even where it already is the default, which resizes nothing.
+func (m *checker) ResetRedoLogCapacity(ctx context.Context, raised uint64) (bool, error) {
+	if raised == 0 {
+		return false, nil
+	}
+	var got uint64
+	if err := m.db.QueryRowContext(ctx, redoLogCapacityQuery).Scan(&got); err != nil {
+		return false, fmt.Errorf("read the redo log capacity: %w", err)
+	}
+	if got != raised {
+		return false, nil
+	}
+	if _, err := m.db.ExecContext(ctx, resetRedoLogCapacityStatement); err != nil {
+		return false, fmt.Errorf("%s: %w", resetRedoLogCapacityStatement, err)
+	}
+	return true, nil
+}
+
+// restoreSettingsStatements are the SET GLOBALs that take got to want.
 func restoreSettingsStatements(got liveRestoreSettings, want RestoreSettings) []string {
 	var out []string
 	if want.SyncBinlog != nil && got.syncBinlog != *want.SyncBinlog {
@@ -119,14 +150,11 @@ func restoreSettingsStatements(got liveRestoreSettings, want RestoreSettings) []
 	if want.LocalInfile != nil && got.localInfile != *want.LocalInfile {
 		out = append(out, "SET GLOBAL local_infile = "+onOff(*want.LocalInfile))
 	}
-	if got.redoLogCapacity <= want.ResetRedoLogCapacity {
-		out = append(out, "SET GLOBAL innodb_redo_log_capacity = DEFAULT")
-	}
 	return out
 }
 
 // restoreSettingsMismatch names every setting of want that reads back
-// different. A redo log capacity put back to DEFAULT is not compared.
+// different.
 func restoreSettingsMismatch(got liveRestoreSettings, want RestoreSettings) error {
 	var diffs []string
 	if want.SyncBinlog != nil && got.syncBinlog != *want.SyncBinlog {
@@ -155,9 +183,6 @@ func restoreSettingsChanges(before, after liveRestoreSettings) []string {
 	if before.localInfile != after.localInfile {
 		out = append(out, fmt.Sprintf("local_infile %s to %s", onOff(before.localInfile), onOff(after.localInfile)))
 	}
-	if before.redoLogCapacity != after.redoLogCapacity {
-		out = append(out, fmt.Sprintf("innodb_redo_log_capacity %d to %d", before.redoLogCapacity, after.redoLogCapacity))
-	}
 	return out
 }
 
@@ -166,8 +191,12 @@ func (m *checker) RedoLogEnabled(ctx context.Context) (bool, error) {
 }
 
 func redoLogEnabled(ctx context.Context, db *sql.DB) (bool, error) {
-	var value string
-	if err := db.QueryRowContext(ctx, redoLogEnabledQuery).Scan(&value); err != nil {
+	var name, value string
+	if err := db.QueryRowContext(ctx, redoLogEnabledQuery).Scan(&name, &value); err != nil {
+		var refused *mysqldriver.MySQLError
+		if errors.Is(err, sql.ErrNoRows) || errors.As(err, &refused) {
+			return false, fmt.Errorf("%w: %w", ErrRedoLogUnreported, err)
+		}
 		return false, fmt.Errorf("read whether the InnoDB redo log is enabled: %w", err)
 	}
 	switch value {
@@ -176,7 +205,7 @@ func redoLogEnabled(ctx context.Context, db *sql.DB) (bool, error) {
 	case "OFF":
 		return false, nil
 	}
-	return false, fmt.Errorf("Innodb_redo_log_enabled reads %q", value)
+	return false, fmt.Errorf("%w: Innodb_redo_log_enabled reads %q", ErrRedoLogUnreported, value)
 }
 
 // EnableRedoLog runs on the clone pool, which has no read deadline. The

@@ -900,15 +900,15 @@ const (
 	// only this load: delete the group's MySQL pods and PVCs, wait until they
 	// are back, then delete the restore Job. The message has the command.
 	EventRestoreTargetLost = "RestoreTargetLost"
-	// The operator could not put the MySQL settings a restore changes for
-	// its own run (`sync_binlog`, `innodb_flush_log_at_trx_commit`,
-	// `innodb_redo_log_capacity`, `local_infile`) back to the configured
-	// values, or could not turn InnoDB's redo log back on, which an
-	// `initFromBackup` restore disables for its load. After an
-	// `initFromBackup` restore it retries, and the group stays out of service
-	// until it succeeds. After an in-place restore, which only changes the
-	// last two settings, applications are let in regardless and the message
-	// has the statements to run.
+	// The operator could not confirm that a MySQL setting a restore changes
+	// for its own run is back at the configured value. After an
+	// `initFromBackup` restore, `sync_binlog`, `innodb_flush_log_at_trx_commit`,
+	// `local_infile` and InnoDB's redo log, which its load turns off, must be
+	// back first: the operator retries, and the group stays out of service
+	// until they are. `innodb_redo_log_capacity`, and after an in-place
+	// restore `local_infile`, hold nothing up: the message has the statements
+	// to run, and a restart of `mysqld` puts them back too. The operator log
+	// has the error.
 	EventRestoreSettingsNotRestored = "RestoreSettingsNotRestored"
 	// Failed to build restore Job spec, or the `backupRef` backup could
 	// not be held for the restore (it is being deleted, or was replaced by

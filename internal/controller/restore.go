@@ -629,9 +629,10 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	if previous != nil && previous.Phase == v1beta1.BackupPhaseFailed && sameRestoreJob(previous, &job) {
 		return r.noteLostSeedAfterFailure(ctx, fg, &job, targetSite), nil
 	}
+	loaded := initRestoreLoaded(previous, &job)
 	pitr := jobHasPITR(&job)
 	var pod *corev1.Pod
-	if pitr {
+	if pitr && !loaded {
 		var err error
 		if pod, err = latestJobPod(ctx, r.Client, &job); err != nil {
 			return 0, fmt.Errorf("list restore Job pods: %w", err)
@@ -644,8 +645,13 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	}
 
 	now := metav1.Now()
-	meta := r.restoreSourceMetadata(ctx, fg, fg.Spec.InitFromBackup.Source)
-	if phase == v1beta1.BackupPhaseSucceeded {
+	var meta restoreCompletionMetadata
+	if loaded {
+		meta, now = restoreMetadataFromProvenance(previous.Provenance), *previous.CompletionTime
+	} else {
+		meta = r.restoreSourceMetadata(ctx, fg, fg.Spec.InitFromBackup.Source)
+	}
+	if phase == v1beta1.BackupPhaseSucceeded && !loaded {
 		// GTID coordinates stay best-effort log metadata and never decide
 		// the outcome; a PITR Job is certified only by its verdict.
 		if parsed, ok := r.tailRestoreCompletion(ctx, &job); ok {
@@ -663,8 +669,16 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 		}
 	}
 	if phase == v1beta1.BackupPhaseSucceeded {
-		if wait, err := r.settleInitRestoreSettings(ctx, fg, &job, targetSite); wait > 0 || err != nil {
+		if !loaded && !r.recordInitRestoreLoaded(ctx, fg, &job, targetSite, meta, now) {
+			return restoreSettingsRetry, nil
+		}
+		wait, lost, err := r.settleInitRestoreSettings(ctx, fg, &job, targetSite)
+		if wait > 0 || err != nil {
 			return wait, err
+		}
+		if lost != "" {
+			phase, message = v1beta1.BackupPhaseFailed, lost
+			meta = r.restoreSourceMetadata(ctx, fg, fg.Spec.InitFromBackup.Source)
 		}
 	}
 
@@ -723,6 +737,36 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	}
 	// No automatic retry. Operator must delete the Job to re-trigger.
 	return r.noteLostSeedAfterFailure(ctx, fg, &job, targetSite), nil
+}
+
+// recordInitRestoreLoaded records that job succeeded and what it certified,
+// before anything waits: the Job's pod holds the only copy of the verdict,
+// and can be gone by the time the settings are back. The phase stays Running,
+// which keeps the group out of service. It reports whether it is stored.
+func (r *MysqlFailoverGroupReconciler) recordInitRestoreLoaded(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site string, meta restoreCompletionMetadata, at metav1.Time) bool {
+	next := &v1beta1.RestoreStatus{
+		Phase:          v1beta1.BackupPhaseRunning,
+		JobName:        job.Name,
+		JobUID:         string(job.UID),
+		TargetSite:     site,
+		StartTime:      job.Status.StartTime,
+		CompletionTime: &at,
+		Message:        "the restore Job succeeded; checking its target",
+	}
+	if prev := fg.Status.Restore; next.StartTime == nil && prev != nil {
+		next.StartTime = prev.StartTime
+	}
+	if next.StartTime == nil {
+		next.StartTime = &at
+	}
+	applyRestoreMetadataToStatus(next, meta)
+	return r.setRestoreStatus(ctx, fg, next)
+}
+
+// initRestoreLoaded reports whether rs is recordInitRestoreLoaded's record of
+// job.
+func initRestoreLoaded(rs *v1beta1.RestoreStatus, job *batchv1.Job) bool {
+	return rs != nil && rs.Phase == v1beta1.BackupPhaseRunning && rs.CompletionTime != nil && sameRestoreJob(rs, job)
 }
 
 // createRestoreJob creates the restore Job against targetSite once

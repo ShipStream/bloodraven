@@ -102,6 +102,10 @@ type mockMySQL struct {
 	redoLogOff        bool
 	redoLogErr        error
 	redoLogEnables    int
+	// redoCapacityResets are the raised values ResetRedoLogCapacity was
+	// asked to undo.
+	redoCapacityResets []uint64
+	redoCapacityErr    error
 	// onEnableRedoLog, when set, runs during EnableRedoLog without m.mu held.
 	onEnableRedoLog func(context.Context) error
 }
@@ -110,6 +114,13 @@ func (m *mockMySQL) RedoLogEnabled(context.Context) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return !m.redoLogOff, m.redoLogErr
+}
+
+func (m *mockMySQL) ResetRedoLogCapacity(_ context.Context, raised uint64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.redoCapacityResets = append(m.redoCapacityResets, raised)
+	return m.redoCapacityErr == nil, m.redoCapacityErr
 }
 
 func (m *mockMySQL) EnableRedoLog(ctx context.Context) error {
@@ -778,6 +789,14 @@ func pollN(tm *TopologyManager, n int) {
 	for i := 0; i < n; i++ {
 		tm.Poll(ctx)
 	}
+}
+
+// pollNoAutoClone polls n times without letting the automatic clones start,
+// for a test that asks for its clone itself.
+func pollNoAutoClone(tm *TopologyManager, n int) {
+	tm.SetAutoBootstrapSuppressed(true)
+	pollN(tm, n)
+	tm.SetAutoBootstrapSuppressed(false)
 }
 
 // --- Tests ---
@@ -1846,10 +1865,9 @@ func TestReclone_HappyPath(t *testing.T) {
 	site0 := &mockMySQL{readOnly: false}
 	site1 := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(site0, site1)
-	tm.autoBootstrapSuppressed = true
 
 	// Establish normal state.
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 
 	tm.SetRecloneSite("dc2")
 
@@ -1873,8 +1891,7 @@ func TestReclone_PreservesPendingRequestUntilKeyringUnsealed(t *testing.T) {
 	primary := &mockMySQL{readOnly: false}
 	replica := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(primary, replica)
-	tm.autoBootstrapSuppressed = true
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 	gate := &testKeyringGate{}
 	tm.SetKeyringGate(gate)
 	var consumed atomic.Int32
@@ -1920,8 +1937,7 @@ func TestReclone_AnnotationCleanupFailureDoesNotRepeatSuccessfulClone(t *testing
 	primary := &mockMySQL{readOnly: false}
 	replica := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(primary, replica)
-	tm.autoBootstrapSuppressed = true
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 	var cleanupCalls atomic.Int32
 	tm.RecloneCompleteCallback = func(context.Context, string, RecloneOutcome) error {
 		if cleanupCalls.Add(1) == 1 {
@@ -1959,8 +1975,7 @@ func TestReleaseCloneHold_RetriesNotifyWithoutCloning(t *testing.T) {
 	primary := &mockMySQL{readOnly: false}
 	replica := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(primary, replica)
-	tm.autoBootstrapSuppressed = true
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 	gate := &testKeyringGate{ready: true, notifyErr: errors.New("status conflict")}
 	tm.SetKeyringGate(gate)
 	tm.SetRecloneSite("dc2")
@@ -2003,8 +2018,7 @@ func TestStartBootstrap_ClearsStaleCloneHoldRelease(t *testing.T) {
 	primary := &mockMySQL{readOnly: false}
 	replica := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(primary, replica)
-	tm.autoBootstrapSuppressed = true
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 	gate := &testKeyringGate{ready: true}
 	tm.SetKeyringGate(gate)
 	tm.mu.Lock()
@@ -2026,10 +2040,9 @@ func TestReclone_ReadOnlyRecipientUsesActivePrimary(t *testing.T) {
 	primary := &mockMySQL{readOnly: false}
 	reader := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(primary, reader)
-	tm.autoBootstrapSuppressed = true
 	tm.sites[1].role = state.SiteRoleReadOnly
 	tm.cfg.Sites[1].Role = state.SiteRoleReadOnly
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 
 	tm.SetRecloneSite("dc2")
 	if !tm.checkReclone(context.Background()) {
@@ -2055,9 +2068,8 @@ func TestReclone_CannotReclonePrimary(t *testing.T) {
 	site0 := &mockMySQL{readOnly: false}
 	site1 := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(site0, site1)
-	tm.autoBootstrapSuppressed = true
 
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 
 	tm.SetRecloneSite("dc1") // dc1 is the writable primary
 
@@ -2079,9 +2091,8 @@ func TestReclone_PreservesRecoveryStateUntilReplicationHealthy(t *testing.T) {
 	site0 := &mockMySQL{readOnly: false}
 	site1 := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(site0, site1)
-	tm.autoBootstrapSuppressed = true
 
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 
 	// Simulate RecoveryBlocked state on dc2.
 	tm.mu.Lock()
@@ -2110,9 +2121,8 @@ func TestCheckRecovery_ClearsHealthyRecoverySiteWithoutLastFailoverTarget(t *tes
 	site0 := &mockMySQL{readOnly: false}
 	site1 := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(site0, site1)
-	tm.autoBootstrapSuppressed = true
 
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 
 	tm.mu.Lock()
 	tm.recovery["dc2"] = &siteRecovery{state: v1beta1.RecoveryStateInProgress}
@@ -2143,9 +2153,8 @@ func TestCheckRecovery_HealthyReplicationDoesNotClearDivergenceBlock(t *testing.
 	site0 := &mockMySQL{readOnly: false}
 	site1 := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(site0, site1)
-	tm.autoBootstrapSuppressed = true
 
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 
 	tm.mu.Lock()
 	tm.recovery["dc2"] = &siteRecovery{state: v1beta1.RecoveryStateBlocked, divergentGtid: "aaaa:50-55", divergentCount: 6}
@@ -2732,9 +2741,8 @@ func TestReclone_BlockedDuringBootstrap(t *testing.T) {
 	site0 := &mockMySQL{readOnly: false}
 	site1 := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(site0, site1)
-	tm.autoBootstrapSuppressed = true
 
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 
 	// Simulate an in-progress bootstrap.
 	tm.mu.Lock()
@@ -2761,9 +2769,8 @@ func TestReclone_UnknownSite(t *testing.T) {
 	site0 := &mockMySQL{readOnly: false}
 	site1 := &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManagerWithBootstrap(site0, site1)
-	tm.autoBootstrapSuppressed = true
 
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 
 	tm.SetRecloneSite("nonexistent")
 

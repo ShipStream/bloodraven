@@ -659,6 +659,23 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 					return ctrl.Result{}, fmt.Errorf("get deployment %s: %w", site.Name, err)
 				}
 			}
+			if !deferDeployment {
+				held, err := r.redoLogOffLoadRunning(ctx, &fg, site.Name)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				if held {
+					err = deploymentReader.Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: resourceName(fg.Name, site.Name)}, &existing)
+					if client.IgnoreNotFound(err) != nil {
+						return ctrl.Result{}, fmt.Errorf("get deployment %s: %w", site.Name, err)
+					}
+					deferDeployment = err == nil
+				}
+				if deferDeployment {
+					logger.Info("site deployment held; its restore is loading without InnoDB's redo log", "site", site.Name)
+					keyringRollRequeue = minPositiveDuration(keyringRollRequeue, restoreSettingsRetry)
+				}
+			}
 			deployName := resourceName(fg.Name, site.Name)
 			if deferDeployment {
 				r.noteWorkloadSelector(&fg, "Deployment", deployName, deploymentSelectorMismatch(&existing, &fg, site.Name))
@@ -672,7 +689,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 					// requeues this reconcile while the site is unsealed.
 					logger.Info("site deployment held; replacing its pod would lose keyring keys",
 						"site", site.Name, "reason", keyringHeld.Reason)
-					keyringRollRequeue = encryptionRequeue
+					keyringRollRequeue = minPositiveDuration(keyringRollRequeue, encryptionRequeue)
 				} else if stderrors.As(err, &mismatch) {
 					// Refused, not retried: the next reconcile checks again
 					// without writing.

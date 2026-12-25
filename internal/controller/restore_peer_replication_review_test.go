@@ -504,10 +504,9 @@ func TestDrainingReclone_StartsOnlyItsOwnSite(t *testing.T) {
 		NewBootstrapController(testLogger()), BootstrapConfig{ReplUser: "repl", ReplPassword: "pw", CloneTimeout: 10 * time.Second},
 		newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger())
 	tm.failoverCooldown = 0
-	tm.autoBootstrapSuppressed = true
 	tm.SetRestorePeerHold([]string{"dc2", "dc3"}, nil, true)
 	tm.SetRestoreReclonePending([]string{"dc2", "dc3"})
-	pollN(tm, 2)
+	pollNoAutoClone(tm, 2)
 
 	done := make(chan RecloneOutcome, 1)
 	tm.RecloneCompleteCallback = func(_ context.Context, site string, outcome RecloneOutcome) error {

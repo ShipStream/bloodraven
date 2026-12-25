@@ -9,7 +9,7 @@ import (
 )
 
 // pythonSettingsRun runs restore.py's main() against one modelled server:
-// its settings, its boot and its GTID set are shared by every session, and
+// its settings, its start time and its GTID set are shared by every session, and
 // log records the order of what changes or proves something. PITR=0 loads
 // the dump only. HOOKS (Python) may change the model before main() runs.
 const pythonSettingsRun = `
@@ -22,7 +22,9 @@ if not PITR:
 MIB = 1048576
 class Server:
     vars = {'sync_binlog': 1, 'innodb_flush_log_at_trx_commit': 1, 'innodb_redo_log_capacity': 100 * MIB, 'local_infile': 1}
+    now = 5000   # the server's clock
     boot = 1000
+    tick = 5000  # the script's monotonic clock
     redo = 'ON'
     schemas = []
     uuid = TARGET
@@ -53,17 +55,21 @@ class ServerSession(Session):
         if sql.startswith('FLUSH '):
             log.append(sql)
             return Result(None)
-        if sql.startswith('SELECT @@server_uuid, ('):
+        if sql == 'SELECT @@server_uuid, UNIX_TIMESTAMP()':
             log.append('boot')
             r = Result(None)
-            r.fetch_one = lambda: (S.uuid, S.boot)
+            r.fetch_one = lambda: (S.uuid, S.now)
             return r
         if sql == 'SHOW DATABASES':
             r = Result(None)
             r.fetch_all = lambda: [(x,) for x in ['mysql', 'sys', 'information_schema', 'performance_schema'] + S.schemas]
             return r
-        if 'Innodb_redo_log_enabled' in sql:
-            return Result(S.redo)
+        m = re.match(r"^SHOW GLOBAL STATUS LIKE '(\w+)'$", sql)
+        if m:
+            value = {'Uptime': None if S.boot is None else S.now - S.boot, 'Innodb_redo_log_enabled': S.redo}[m.group(1)]
+            r = Result(None)
+            r.fetch_one = lambda: None if value is None else (m.group(1), str(value))
+            return r
         m = re.match(r'^ALTER INSTANCE (ENABLE|DISABLE) INNODB REDO_LOG$', sql)
         if m:
             log.append('redo ' + m.group(1))
@@ -91,7 +97,9 @@ def run(*a):
     log.append('replay@%d/%d' % (S.vars['sync_binlog'], S.vars['innodb_flush_log_at_trx_commit']))
     orig_run(*a)
     S.executed = cov['lineage']
+    S.now += 600; S.tick += 600
 g['_run_pitr_segments'] = run
+g['time'].monotonic = lambda: S.tick
 g['_verify_pitr_result'] = lambda *a: (log.append('R6'), orig_r6(*a))[1]
 orig_verdict = g['_write_pitr_verdict']
 g['_write_pitr_verdict'] = lambda *a: (log.append('verdict'), orig_verdict(*a))
@@ -169,6 +177,17 @@ func TestRestoreScriptSettings(t *testing.T) {
 		{name: "clock rounding is no restart", settings: syncOnly, hooks: `S.on_sql = lambda sql: setattr(S, 'boot', 1002) if sql == 'SET GLOBAL sync_binlog=1' else None; S.vars['innodb_flush_log_at_trx_commit']=2`,
 			log:  settingsLog("load@100", "boot", flushEngine, flushBinlog, "sync_binlog=0", "replay@0/2", "sync_binlog=1", flushEngine, flushBinlog, "R6", "boot", "verdict"),
 			vars: "1/2/100"},
+		{name: "a restart a clock step hides fails", settings: syncOnly, hooks: `S.vars['innodb_flush_log_at_trx_commit']=2
+def on_sql(sql):
+    if sql == 'SET GLOBAL sync_binlog=1': S.now, S.boot = 1008, 1001
+S.on_sql = on_sql`,
+			vars: "1/2/100", term: "BLOODRAVEN_PITR_FAILED: the server restarted during the replay"},
+		{name: "clocks that run at slightly different speeds are no restart", settings: syncOnly, hooks: `S.vars['innodb_flush_log_at_trx_commit']=2
+def on_sql(sql):
+    if sql == 'SET GLOBAL sync_binlog=1': S.tick += 36000 + 18; S.now += 36000
+S.on_sql = on_sql`, vars: "1/2/100"},
+		{name: "a server that just started is not relaxed", settings: syncOnly, hooks: `S.boot = S.now - 2; S.vars['innodb_flush_log_at_trx_commit']=2`,
+			log: settingsLog("load@100", "boot", "replay@1/2", "R6", "verdict"), vars: "1/2/100", out: "cannot prove a relaxed replay"},
 		{name: "a failed barrier fails", settings: syncOnly, hooks: `S.vars['innodb_flush_log_at_trx_commit']=2
 def on_sql(sql):
     if sql == 'SET GLOBAL sync_binlog=1': S.refuse['FLUSH']=-1
@@ -183,6 +202,9 @@ S.on_sql = on_sql`,
 			log: settingsLog("innodb_redo_log_capacity=4294967296", "load@4096", "boot", flushEngine, flushBinlog, "sync_binlog=0", "innodb_flush_log_at_trx_commit=2",
 				"replay@0/2", "sync_binlog=1", "innodb_flush_log_at_trx_commit=1", flushEngine, flushBinlog, "R6", "boot", "verdict"),
 			vars: "1/1/4096", redoLeft: true, out: "cannot put the redo log capacity back"},
+		{name: "a raise a killed attempt left is not claimed to be put back", settings: redoOnly, dumpOnly: true,
+			hooks: `S.vars['innodb_redo_log_capacity']=4096*MIB; S.ignore.add('innodb_redo_log_capacity')`,
+			vars:  "1/1/4096", redoLeft: true, out: "cannot put the redo log capacity back; the operator does: innodb_redo_log_capacity reads 4294967296"},
 		{name: "a redo log put back at the second try", settings: redoOnly, dumpOnly: true, hooks: `S.refuse['SET GLOBAL innodb_redo_log_capacity=DEFAULT']=1`,
 			log: settingsLog("innodb_redo_log_capacity=4294967296", "load@4096", "innodb_redo_log_capacity=DEFAULT"), vars: "1/1/100", out: "BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK\n"},
 		{name: "no session for the redo log alone is a warning", settings: redoOnly, dumpOnly: true, hooks: `S.open_fails={1, 2}`,
@@ -211,6 +233,9 @@ S.refuse['ALTER INSTANCE DISABLE']=0`,
 			log: settingsLog("load@100"), vars: "1/1/100", out: "BLOODRAVEN_RESTORE_REDO_LOG_KEPT schemas=1"},
 		{name: "a killed attempt left it off on a server with schemas", settings: noRedo, dumpOnly: true, hooks: `S.schemas=['orders']; S.redo='OFF'`,
 			log: settingsLog("redo ENABLE", "load@100"), vars: "1/1/100"},
+		{name: "a redo log that stays off on a server with schemas fails before the load", settings: noRedo, dumpOnly: true,
+			hooks: `S.schemas=['orders']; S.redo='OFF'; S.refuse['ALTER INSTANCE ENABLE']=-1`,
+			log:   settingsLog(), vars: "1/1/100", redo: "OFF", term: "BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK_FAILED: cannot turn the InnoDB redo log back on: Access denied"},
 		{name: "a killed attempt left it off on an empty server", settings: noRedo, dumpOnly: true, hooks: `S.redo='OFF'`,
 			log: settingsLog("redo DISABLE", "load@100 without redo", "redo ENABLE"), vars: "1/1/100"},
 		{name: "a refused enable fails before the replay", settings: strings.Replace(settingsAll, `"disableRedoLog":false`, `"disableRedoLog":true`, 1), hooks: `S.refuse['ALTER INSTANCE ENABLE']=-1`,

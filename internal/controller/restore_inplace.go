@@ -910,8 +910,7 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 	if !jobExists && (cur.JobName != "" || cur.JobCreating) {
 		// This run created its Job (or recorded that it was about to)
 		// and the Job is gone. It may have run: never build a second one.
-		r.stampInPlaceJobLost(ctx, fg, "")
-		return 0, nil
+		return r.stampInPlaceJobLost(ctx, fg, "")
 	}
 	if !jobExists {
 		if ended, err := r.endOnScopeChange(ctx, fg); ended || err != nil {
@@ -1202,13 +1201,19 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 	// is not silently re-armed on the same confirm; the user must bump confirm
 	// to a strictly newer timestamp to retry. stampTerminalFailure emits
 	// the RestoreInPlaceFailed Event.
+	warning := ""
 	if !isFullInstance {
-		// Applications use this server throughout, and no fence release
-		// follows, so this is the one attempt.
-		r.putBackInPlaceRestoreSettings(ctx, fg, target, false)
+		var wait time.Duration
+		var err error
+		if warning, wait, err = r.settleSchemaRestoreSettings(ctx, fg, target); wait > 0 || err != nil {
+			return wait, err
+		}
 	}
-	if r.stampTerminalFailure(ctx, fg, target, cur.Scope, acceptedConfirm, message, v1beta1.EventRestoreInPlaceFailed) &&
-		fg.Status.RestoreDamage != nil && fg.Status.RestoreOfflineFence != nil {
+	if !r.stampTerminalFailure(ctx, fg, target, cur.Scope, acceptedConfirm, message, v1beta1.EventRestoreInPlaceFailed) {
+		return 0, nil
+	}
+	r.warnRestoreSettings(fg, warning)
+	if fg.Status.RestoreDamage != nil && fg.Status.RestoreOfflineFence != nil {
 		return 0, r.writeRestoreDamageMarker(ctx, fg, false)
 	}
 	return 0, nil
@@ -1239,8 +1244,16 @@ func (r *MysqlFailoverGroupReconciler) inPlaceResuming(ctx context.Context, fg *
 	// The peers still hold pre-restore data. Release the queue before
 	// Succeeded is written, so a restart between the two cannot leave a
 	// succeeded restore whose queue is discarded as failed.
+	warning := ""
 	if isFullInstance {
-		r.putBackInPlaceRestoreSettings(ctx, fg, target, true)
+		if fg.Status.RestoreOfflineFence == nil {
+			// The release of the fence puts the settings back. A restore
+			// that an operator without the fence started has none.
+			var err error
+			if warning, err = r.putBackInPlaceRestoreSettings(ctx, fg, target, true); err != nil {
+				return restoreSettingsRetry, nil
+			}
+		}
 		if err := r.releaseRestoreReclones(ctx, fg, target, confirmUsed); err != nil {
 			return 0, fmt.Errorf("release in-place restore reclone queue: %w", err)
 		}
@@ -1263,6 +1276,7 @@ func (r *MysqlFailoverGroupReconciler) inPlaceResuming(ctx context.Context, fg *
 	}
 	r.Recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventRestoreInPlaceSucceeded,
 		"in-place restore complete (scope=%s, site=%s)", restoreScopeString(cur.Scope), target)
+	r.warnRestoreSettings(fg, warning)
 	return 0, nil
 }
 
@@ -1631,8 +1645,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestoreWithoutSpec(ctx co
 			// The run created a Job (or was about to, and may have: the
 			// write-ahead JobCreating) that is now gone. Its outcome is
 			// unknown; do not report success and never load again.
-			r.stampInPlaceJobLost(ctx, fg, "spec.restoreInPlace was removed and ")
-			return 0, nil
+			return r.stampInPlaceJobLost(ctx, fg, "spec.restoreInPlace was removed and ")
 		}
 	}
 	// Preflight, Fencing, or Restoring before the Job was created.
@@ -1697,8 +1710,9 @@ func (r *MysqlFailoverGroupReconciler) endOnScopeChange(ctx context.Context, fg 
 // outcome was seen. The Job may have run, so the confirm it was bound to
 // is consumed: re-applying its manifest must not run the restore again.
 // The terminal status keeps JobName/JobCreating, which tells the reclone
-// queue settlement that the primary may have changed.
-func (r *MysqlFailoverGroupReconciler) stampInPlaceJobLost(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, why string) {
+// queue settlement that the primary may have changed. The duration is how
+// long to wait before the run can end: a deleted Job's pod may still run.
+func (r *MysqlFailoverGroupReconciler) stampInPlaceJobLost(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, why string) (time.Duration, error) {
 	cur := fg.Status.RestoreInPlace
 	confirm := cur.RunConfirm
 	switch {
@@ -1714,12 +1728,20 @@ func (r *MysqlFailoverGroupReconciler) stampInPlaceJobLost(ctx context.Context, 
 	if jobName == "" {
 		jobName = inPlaceRestoreJobName(fg.Name, cur.TargetSite)
 	}
+	warning := ""
 	if _, schema := inPlaceRunScope(fg); schema != "" {
-		r.putBackInPlaceRestoreSettings(ctx, fg, cur.TargetSite, false)
+		var wait time.Duration
+		var err error
+		if warning, wait, err = r.settleSchemaRestoreSettings(ctx, fg, cur.TargetSite); wait > 0 || err != nil {
+			return wait, err
+		}
 	}
-	r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, confirm,
+	if r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, confirm,
 		fmt.Sprintf("%srestore Job %s no longer exists; the restore outcome is unknown. Check the target's data before using it", why, jobName),
-		v1beta1.EventRestoreInPlaceJobLost)
+		v1beta1.EventRestoreInPlaceJobLost) {
+		r.warnRestoreSettings(fg, warning)
+	}
+	return 0, nil
 }
 
 // inPlaceRunJob returns the Job under the run's fixed name (nil when there

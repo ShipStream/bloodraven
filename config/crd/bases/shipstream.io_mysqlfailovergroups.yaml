@@ -9698,8 +9698,10 @@ spec:
                     - name
                     type: object
                   completionTime:
-                    description: CompletionTime is when the restore Job reached a
-                      terminal state.
+                    description: |-
+                      CompletionTime is when the restore Job reached a terminal state.
+                      With phase Running it means that the Job succeeded and the operator
+                      has not finished checking the target yet.
                     format: date-time
                     type: string
                   jobName:
@@ -20870,8 +20872,10 @@ spec:
                     - name
                     type: object
                   completionTime:
-                    description: CompletionTime is when the restore Job reached a
-                      terminal state.
+                    description: |-
+                      CompletionTime is when the restore Job reached a terminal state.
+                      With phase Running it means that the Job succeeded and the operator
+                      has not finished checking the target yet.
                     format: date-time
                     type: string
                   jobName:

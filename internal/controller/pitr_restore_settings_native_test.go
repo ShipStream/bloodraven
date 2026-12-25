@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
 const (
@@ -53,10 +54,14 @@ const (
 //     checker, returns every one to the configured value;
 //   - a mysqld killed in the middle of the replay and started again at once:
 //     the restore fails, whatever the server recovered;
+//   - a mysqld killed right after the replay's client ended without an error,
+//     and started again before anything is proven: it lost nothing here, so
+//     only the check for a restart can fail the restore, and it does;
 //   - a restore that succeeds, after which the settings are back, every write
 //     to every binlog file of the relaxed window was followed by a sync of
-//     that file (rotated files included), and the target has the source's
-//     rows, indexes and constraints although the load built the indexes last;
+//     that file (rotated files and the binlog index included), and the target
+//     has the source's rows, indexes and constraints although the load built
+//     the indexes last;
 //   - the script's flush statements, which sync the redo log and add no GTID.
 //
 // The replay is stopped at a known transaction by a row lock the test holds
@@ -67,6 +72,7 @@ func TestPITRNativeRestoreSettings(t *testing.T) {
 		"--innodb-flush-log-at-timeout=2700",
 		// Other events would push the binlog file IO out of the history.
 		"--performance-schema-instrument=wait/%=OFF", "--performance-schema-instrument=idle=OFF", "--performance-schema-instrument="+settingsNativeBinlogIO+"=ON",
+		"--performance-schema-instrument="+settingsNativeIndexIO+"=ON",
 		"--performance-schema-consumer-events-waits-current=ON", "--performance-schema-consumer-events-waits-history-long=ON",
 		fmt.Sprintf("--performance-schema-events-waits-history-long-size=%d", settingsNativeEvents))
 	docker, target := n.env.docker, n.target
@@ -116,11 +122,23 @@ func TestPITRNativeRestoreSettings(t *testing.T) {
 		strings.Contains(out, "BLOODRAVEN_PITR_RESULT") {
 		t.Fatalf("a restore whose server was killed: %v\n%s", err, out)
 	}
-	_ = target.db.Close()
-	_ = target.checker.Close()
-	target.waitUp()
+	n.reconnect()
 	if got := n.values(); got != configured {
 		t.Fatalf("after its restart the server has %+v, want %+v", got, configured)
+	}
+
+	// mysqld killed once the replay's client is done, and back before the
+	// script goes on.
+	lagNativeWait(t, "the server to be up long enough for a relaxed replay", time.Minute, func() bool { return n.uptime() > 4 })
+	n.freshTarget()
+	job, replayed, goOn := n.startJobHeldAfterReplay("restart")
+	replayed()
+	n.dockerRun("kill", "-s", "KILL", target.name)
+	n.restartTarget()
+	goOn()
+	if out, err := job.wait(); err == nil || !strings.Contains(out, "BLOODRAVEN_RESTORE_SYNC_RELAXED") || !strings.Contains(out, "BLOODRAVEN_PITR_COMPLETE") ||
+		!strings.Contains(out, "BLOODRAVEN_PITR_FAILED: the server restarted during the replay") || strings.Contains(out, "BLOODRAVEN_RESTORE_COMPLETE") {
+		t.Fatalf("a restore whose server restarted after the replay's client ended: %v\n%s", err, out)
 	}
 
 	// A restore that succeeds.
@@ -164,11 +182,7 @@ func TestPITRNativeRestoreRedoLogOff(t *testing.T) {
 	n.dockerRun("stop", "-t", "120", target.name)
 	n.restartTarget()
 	n.wantRedoLog("OFF")
-	err := n.operatorPutsBack()
-	for deadline := time.Now().Add(time.Minute); errors.Is(err, errRedoLogEnabling) && time.Now().Before(deadline); err = n.operatorPutsBack() {
-		time.Sleep(time.Second)
-	}
-	if err != nil {
+	if err := n.waitOperatorPutsBack(); err != nil {
 		t.Fatalf("the operator's put-back: %v", err)
 	}
 	n.wantRedoLog("ON")
@@ -243,6 +257,142 @@ func TestPITRNativeRestoreRedoLogOff(t *testing.T) {
 	}
 }
 
+// TestPITRNativeRestoreWithoutPerformanceSchema is opt-in like the others. It
+// runs the rendered Job against a server with performance_schema=OFF: the
+// load still runs without the redo log, the operator still sees that a killed
+// Job left it off and turns it back on, and the next restore succeeds. An
+// account without any privilege reads the same.
+func TestPITRNativeRestoreWithoutPerformanceSchema(t *testing.T) {
+	n := newSettingsNative(t, "--performance-schema=OFF")
+	target := n.target
+	if got := target.query("SELECT @@GLOBAL.performance_schema"); got != "0" {
+		t.Fatalf("performance_schema = %s", got)
+	}
+	if on, err := target.checker.(mysql.RestoreSettingsKeeper).RedoLogEnabled(context.Background()); err != nil || !on {
+		t.Fatalf("redo log enabled = %v, %v", on, err)
+	}
+	target.exec("CREATE USER plain IDENTIFIED BY 'plain'")
+	if out := n.dockerRun("exec", target.name, "mysql", "-h127.0.0.1", "-uplain", "-pplain", "-Ne", "SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_enabled'"); !strings.Contains(out, "ON") {
+		t.Fatalf("without a privilege the server reports %q", out)
+	}
+
+	n.emptyTarget()
+	release := n.holdLoad(n.startJob("load-killed"), func(j *settingsNativeJob) { j.kill() })
+	release()
+	n.wantRedoLog("OFF")
+	if err := n.waitOperatorPutsBack(); err != nil {
+		t.Fatalf("the operator's put-back: %v", err)
+	}
+	n.wantRedoLog("ON")
+
+	n.emptyTarget()
+	job := n.startJob("load-succeeds")
+	lagNativeWait(t, "the load without the redo log", time.Minute, func() bool { return n.redoLog() == "OFF" })
+	target.session("SET sql_log_bin = 0", "CREATE DATABASE gate", "CREATE TABLE gate.g (id INT PRIMARY KEY)", "SET sql_log_bin = 1")
+	if out, err := job.wait(); err != nil || !strings.Contains(out, "BLOODRAVEN_RESTORE_REDO_LOG_DISABLED") || !strings.Contains(out, "BLOODRAVEN_RESTORE_REDO_LOG_ENABLED") ||
+		!strings.Contains(out, "BLOODRAVEN_PITR_RESULT") {
+		t.Fatalf("the restore: %v\n%s", err, out)
+	}
+	if err := n.operatorPutsBack(); err != nil {
+		t.Fatalf("the operator's put-back after the restore: %v", err)
+	}
+	if want, got := n.content(n.source), n.content(target); !slices.Equal(want, got) {
+		t.Errorf("the target differs from the source.\nsource:\n%s\ntarget:\n%s", strings.Join(want, "\n"), strings.Join(got, "\n"))
+	}
+}
+
+// TestPITRNativeConfiguredSettings is opt-in like the others. It compares
+// what the operator reads from the my.cnf it renders, the values it puts back
+// after a restore, with what mysqld makes of the same file: which of an
+// option and its loose- form wins, and every way to write a boolean one.
+func TestPITRNativeConfiguredSettings(t *testing.T) {
+	docker, image := settingsNativeDocker(t)
+	cases := []mysqlConf{
+		{},
+		{"loose_sync_binlog": "0"},
+		{"loose_sync_binlog": "7", "sync_binlog": "3"},
+		{"sync_binlog": "1K"},
+		{"loose_innodb_flush_log_at_trx_commit": "0"},
+		{"loose_innodb_flush_log_at_trx_commit": "0", "innodb_flush_log_at_trx_commit": "1"},
+		{"innodb_redo_log_capacity": "2G"},
+		{"loose_innodb_redo_log_capacity": "4G", "innodb_redo_log_capacity": "2G"},
+	}
+	for _, opt := range []string{"local_infile", "innodb_dedicated_server"} {
+		for _, prefix := range []string{"", "enable_", "disable_", "skip_"} {
+			for _, value := range []string{"", "0", "1", "2", "ON", "off", "TRUE", "false", "yes"} {
+				if opt == "innodb_dedicated_server" && prefix == "" && value == "" {
+					continue // mysqld requires a value here
+				}
+				cases = append(cases, mysqlConf{prefix + opt: v1beta1.MysqlConfValue(value)}, mysqlConf{"loose_" + prefix + opt: v1beta1.MysqlConfValue(value)})
+				if prefix != "" {
+					cases = append(cases, mysqlConf{prefix + opt: v1beta1.MysqlConfValue(value), opt: "1"}, mysqlConf{"loose_" + prefix + opt: v1beta1.MysqlConfValue(value), opt: "0"})
+				}
+			}
+		}
+	}
+	// A cap applies to the value mysqld starts with, so there is no
+	// configured value that SET GLOBAL could put back.
+	uncapped := len(cases)
+	cases = append(cases, mysqlConf{"maximum_innodb_flush_log_at_trx_commit": "1"}, mysqlConf{"loose_maximum_innodb_flush_log_at_trx_commit": "1"})
+	dir := t.TempDir()
+	groups := make([]*v1beta1.MysqlFailoverGroup, len(cases))
+	for i, conf := range cases {
+		groups[i] = fgWithBackup()
+		groups[i].Spec.MysqlConf = conf
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%03d.cnf", i)), []byte(generateMyCnf(groups[i], false, groups[i].Spec.Sites[0])), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(docker, "run", "--rm", "-v", dir+":/cnf:ro", "--entrypoint", "bash", image, "-c",
+		`for f in /cnf/*.cnf; do echo "file $f"; mysqld --defaults-file=$f --verbose --help 2>&1; done`).Output()
+	if err != nil {
+		t.Fatalf("mysqld --help: %v\n%s", err, out)
+	}
+	files := strings.Split(string(out), "file /cnf/")[1:]
+	if len(files) != len(cases) {
+		t.Fatalf("mysqld read %d of %d files", len(files), len(cases))
+	}
+	for i, fg := range groups {
+		effective := map[string]string{}
+		for _, line := range strings.Split(files[i], "\n") {
+			if f := strings.Fields(line); len(f) == 2 {
+				effective[f[0]] = f[1]
+			}
+		}
+		cfg, err := restoreSettingsForSite(fg, fg.Spec.Sites[0].Name)
+		if i >= uncapped {
+			if err == nil || cfg.flushLogAtTrxCommit != nil || effective[optFlushLogAtTrxCommit] != "1" {
+				t.Errorf("%v: err = %v, mysqld has %q", cases[i], err, effective[optFlushLogAtTrxCommit])
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%v: %v", cases[i], err)
+			continue
+		}
+		got := map[string]string{
+			optSyncBinlog:          fmt.Sprint(*cfg.syncBinlog),
+			optFlushLogAtTrxCommit: fmt.Sprint(*cfg.flushLogAtTrxCommit),
+			optLocalInfile:         strings.ToUpper(fmt.Sprint(cfg.localInfile)),
+			optRedoLogCapacity:     fmt.Sprint(defaultRedoLogCapacity),
+			optDedicatedServer:     strings.ToUpper(fmt.Sprint(cfg.redoLogSized)),
+		}
+		if cfg.redoLogCapacity > 0 {
+			got[optRedoLogCapacity] = fmt.Sprint(cfg.redoLogCapacity)
+			got[optDedicatedServer] = "FALSE" // sized by its capacity
+		}
+		for opt, value := range got {
+			if effective[opt] != value {
+				t.Errorf("%v: %s is read as %s, but mysqld has %q", cases[i], opt, value, effective[opt])
+			}
+		}
+	}
+	t.Logf("%d my.cnf files", len(cases))
+}
+
 type settingsNative struct {
 	t *testing.T
 	// The group, its reconciler and the restore Job it renders.
@@ -257,9 +407,9 @@ type settingsNative struct {
 	work string
 }
 
-// newSettingsNative starts the two servers, the target with flags, and stages
-// the source's dump and binlog.
-func newSettingsNative(t *testing.T, flags ...string) *settingsNative {
+// settingsNativeDocker skips a test that was not asked for, and returns docker
+// and the MySQL image otherwise.
+func settingsNativeDocker(t *testing.T) (docker, image string) {
 	t.Helper()
 	if os.Getenv("BLOODRAVEN_PITR_NATIVE_TEST") != "1" {
 		t.Skip("opt-in native replay (BLOODRAVEN_PITR_NATIVE_TEST=1, docker)")
@@ -268,10 +418,17 @@ func newSettingsNative(t *testing.T, flags ...string) *settingsNative {
 	if err != nil {
 		t.Fatal("docker is required")
 	}
-	image := os.Getenv("BLOODRAVEN_PITR_NATIVE_MYSQL_IMAGE")
-	if image == "" {
+	if image = os.Getenv("BLOODRAVEN_PITR_NATIVE_MYSQL_IMAGE"); image == "" {
 		image = "mysql:9.7"
 	}
+	return docker, image
+}
+
+// newSettingsNative starts the two servers, the target with flags, and stages
+// the source's dump and binlog.
+func newSettingsNative(t *testing.T, flags ...string) *settingsNative {
+	t.Helper()
+	docker, image := settingsNativeDocker(t)
 	SetOperatorImageDefaults("bloodraven:test", "bloodraven")
 	t.Cleanup(func() { SetOperatorImageDefaults("", "") })
 
@@ -305,7 +462,21 @@ func newSettingsNative(t *testing.T, flags ...string) *settingsNative {
 
 // operatorPutsBack is the operator's part, through the real checker.
 func (n *settingsNative) operatorPutsBack() error {
-	return n.r.ensureInitRestoreSettings(context.Background(), n.fg, "iad", n.job)
+	ctx := context.Background()
+	if err := n.r.ensureInitRestoreSettings(ctx, n.fg, "iad", n.job); err != nil {
+		return err
+	}
+	return n.r.Runner.ResetRedoLogCapacity(ctx, client.ObjectKeyFromObject(n.fg), "iad", raisedRedoLogCapacity(n.fg, "iad", n.job))
+}
+
+// waitOperatorPutsBack is operatorPutsBack, repeated while the server turns
+// its redo log back on.
+func (n *settingsNative) waitOperatorPutsBack() error {
+	err := n.operatorPutsBack()
+	for deadline := time.Now().Add(time.Minute); errors.Is(err, errRedoLogEnabling) && time.Now().Before(deadline); err = n.operatorPutsBack() {
+		time.Sleep(time.Second)
+	}
+	return err
 }
 
 type settingsNativeValues struct{ syncBinlog, flush, localInfile, redo string }
@@ -473,7 +644,21 @@ func (n *settingsNative) emptyTarget() {
 
 func (n *settingsNative) redoLog() string {
 	n.t.Helper()
-	return n.target.query("SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_redo_log_enabled'")
+	var name, value string
+	if err := n.target.db.QueryRow("SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_enabled'").Scan(&name, &value); err != nil {
+		n.t.Fatal(err)
+	}
+	return value
+}
+
+func (n *settingsNative) uptime() int {
+	n.t.Helper()
+	var name string
+	var seconds int
+	if err := n.target.db.QueryRow("SHOW GLOBAL STATUS LIKE 'Uptime'").Scan(&name, &seconds); err != nil {
+		n.t.Fatal(err)
+	}
+	return seconds
 }
 
 func (n *settingsNative) wantRedoLog(want string) {
@@ -487,6 +672,13 @@ func (n *settingsNative) wantRedoLog(want string) {
 func (n *settingsNative) restartTarget() {
 	n.t.Helper()
 	n.dockerRun("start", n.target.name)
+	n.reconnect()
+}
+
+// reconnect replaces the connections to a target that was started again, the
+// operator's too.
+func (n *settingsNative) reconnect() {
+	n.t.Helper()
 	_ = n.target.db.Close()
 	_ = n.target.checker.Close()
 	n.target.waitUp()
@@ -519,7 +711,7 @@ func (n *settingsNative) holdLoad(j *settingsNativeJob, during func(*settingsNat
 			}
 			locked = true
 		}
-		if locked && n.target.query("SELECT COUNT(*) FROM performance_schema.processlist WHERE STATE = 'Waiting for backup lock'") != "0" {
+		if locked && n.target.query("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE = 'Waiting for backup lock'") != "0" {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -575,8 +767,65 @@ type settingsNativeJob struct {
 	done chan error
 }
 
-// startJob runs restore.py against the target in a container of its own.
-func (n *settingsNative) startJob(label string) *settingsNativeJob {
+// startJobHeldAfterReplay is startJob with a mysql client that, after a replay
+// it finished without an error, waits before it exits. replayed returns when
+// it does, and goOn ends its wait.
+func (n *settingsNative) startJobHeldAfterReplay(label string) (j *settingsNativeJob, replayed, goOn func()) {
+	n.t.Helper()
+	dir := n.t.TempDir()
+	const wrapper = `#!/bin/bash
+/usr/bin/mysql "$@" || exit $?
+touch /hold/replayed
+for i in {1..1800}; do
+  [ -e /hold/go ] && exit 0
+  sleep 0.1
+done
+exit 97
+`
+	if err := os.WriteFile(filepath.Join(dir, "mysql"), []byte(wrapper), 0o755); err != nil {
+		n.t.Fatal(err)
+	}
+	// Written to by the container's root, which a remapped docker daemon maps
+	// to another user.
+	hold := filepath.Join(dir, "hold")
+	if err := os.Mkdir(hold, 0o777); err != nil {
+		n.t.Fatal(err)
+	}
+	for path, mode := range map[string]os.FileMode{dir: 0o755, hold: 0o777, filepath.Join(dir, "mysql"): 0o755} {
+		if err := os.Chmod(path, mode); err != nil {
+			n.t.Fatal(err)
+		}
+	}
+	j = n.startJob(label, "-v", filepath.Join(dir, "mysql")+":/usr/local/bin/mysql:ro", "-v", hold+":/hold")
+	replayed = func() {
+		n.t.Helper()
+		for deadline := time.Now().Add(3 * time.Minute); ; time.Sleep(100 * time.Millisecond) {
+			if _, err := os.Stat(filepath.Join(hold, "replayed")); err == nil {
+				return
+			}
+			select {
+			case err := <-j.done:
+				n.t.Fatalf("the restore ended before its replay was held: %v\n%s", err, j.out.String())
+			default:
+			}
+			if time.Now().After(deadline) {
+				j.kill()
+				n.t.Fatalf("the replay did not end:\n%s", j.out.String())
+			}
+		}
+	}
+	goOn = func() {
+		n.t.Helper()
+		if err := os.WriteFile(filepath.Join(hold, "go"), nil, 0o644); err != nil {
+			n.t.Fatal(err)
+		}
+	}
+	return j, replayed, goOn
+}
+
+// startJob runs restore.py against the target in a container of its own,
+// with more docker run arguments.
+func (n *settingsNative) startJob(label string, more ...string) *settingsNativeJob {
 	n.t.Helper()
 	j := &settingsNativeJob{n: n, name: n.env.network + "-job-" + label, done: make(chan error, 1)}
 	args := []string{"run", "--name", j.name, "--network", n.env.network, "-v", n.work + ":/work:ro",
@@ -585,7 +834,7 @@ func (n *settingsNative) startJob(label string) *settingsNativeJob {
 		"-e", "BLOODRAVEN_MYSQL_HOST=" + n.target.alias + ":3306", "-e", "BLOODRAVEN_INPUT_URL=/work/dump", "-e", "BLOODRAVEN_LOAD_PROGRESS_FILE=",
 		"-e", "BLOODRAVEN_PITR_MODE=latest", "-e", "BLOODRAVEN_PITR_LOCAL_DIR=/work/pitr", "-e", "BLOODRAVEN_TERMINATION_LOG=/tmp/termination-log"}
 	command := mysqlshScriptCommand("restore.py")
-	args = append(args, "--entrypoint", command[0], n.env.image)
+	args = append(append(args, more...), "--entrypoint", command[0], n.env.image)
 	j.cmd = exec.Command(n.env.docker, append(args, command[1:]...)...)
 	j.cmd.Env = append(os.Environ(), restoreSettingsEnvName+"="+n.jobEnv[restoreSettingsEnvName], "BLOODRAVEN_LOAD_OPTIONS="+n.jobEnv["BLOODRAVEN_LOAD_OPTIONS"])
 	j.cmd.Stdout, j.cmd.Stderr = &j.out, &j.out
@@ -634,7 +883,10 @@ func (n *settingsNative) waitReplayBlocked(j *settingsNativeJob) {
 	}
 }
 
-const settingsNativeBinlogIO = "wait/io/file/sql/binlog"
+const (
+	settingsNativeBinlogIO = "wait/io/file/sql/binlog"
+	settingsNativeIndexIO  = "wait/io/file/sql/binlog_index"
+)
 
 // recordBinlogIO starts an empty history of the server's binlog file IO.
 func (n *settingsNative) recordBinlogIO() {
@@ -742,11 +994,54 @@ func (n *settingsNative) checkBinlogSynced() {
 	if syncs*10 > writes {
 		t.Errorf("%d syncs for %d writes: the replay synced its commits", syncs, writes)
 	}
+	n.checkBinlogIndexSynced(len(written) - 1)
 	// Rotation alone writes the rotate event and the in-use flag.
 	active := written[len(written)-2]
 	if f := files[active]; f.beforeLast <= 2 {
 		t.Errorf("%s, active at the end of the replay, had %d writes left to sync; the control needs some of the replay's", active, f.beforeLast)
 	}
+}
+
+// checkBinlogIndexSynced proves the same for the binlog index, without which
+// a synced file is not found again: the server replaced the index for each of
+// the created files, and synced every index it put in place, the last one
+// included. It writes the new index under another name first, which the
+// performance schema does not record; the sync is on the final file.
+func (n *settingsNative) checkBinlogIndexSynced(created int) {
+	t := n.t
+	t.Helper()
+	rows, err := n.target.db.Query("SELECT OPERATION FROM performance_schema.events_waits_history_long "+
+		"WHERE EVENT_NAME = ? AND SUBSTRING_INDEX(OBJECT_NAME, '/', -1) = 'mysql-bin.index' ORDER BY TIMER_START", settingsNativeIndexIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	replaced, unsynced := 0, 0
+	for rows.Next() {
+		var op string
+		if err := rows.Scan(&op); err != nil {
+			t.Fatal(err)
+		}
+		switch op {
+		case "delete":
+			replaced++
+			unsynced++
+		case "write":
+			unsynced++
+		case "sync":
+			unsynced = 0
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if replaced < created || created < 1 {
+		t.Errorf("the binlog index was replaced %d times for %d new files", replaced, created)
+	}
+	if unsynced != 0 {
+		t.Errorf("the binlog index was not synced after its last change")
+	}
+	t.Logf("the binlog index was replaced %d times for %d new files", replaced, created)
 }
 
 // content is what s holds in app: definitions, indexes, constraints and rows.

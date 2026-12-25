@@ -1704,6 +1704,8 @@ type RestoreStatus struct {
 	StartTime *metav1.Time `json:"startTime,omitempty"`
 
 	// CompletionTime is when the restore Job reached a terminal state.
+	// With phase Running it means that the Job succeeded and the operator
+	// has not finished checking the target yet.
 	// +optional
 	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
 

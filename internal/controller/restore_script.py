@@ -93,6 +93,7 @@ import signal
 import ssl
 import subprocess
 import sys
+import time
 import urllib.parse
 
 import mysqlsh  # type: ignore
@@ -1323,15 +1324,12 @@ _SETTINGS_CONFIGURED = {
 _SYNC_SETTINGS = ("sync_binlog", "innodb_flush_log_at_trx_commit")
 _REDO_SETTING = "innodb_redo_log_capacity"
 _REDO_LEFT = "cannot put the redo log capacity back; the operator does"
-_REDO_ENABLED_SQL = "SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_redo_log_enabled'"
 # The server rounds the redo log capacity down to whole MiB.
 _REDO_UNIT = 1024 * 1024
-# The server's start time in Unix seconds, as internal/mysql/promotion_identity.go
-# reads it. The two clocks are read apart, so it can differ by a second or two
-# within one boot (bootTimeTolerance there).
-_BOOT_SQL = ("SELECT @@server_uuid, (SELECT CAST(UNIX_TIMESTAMP() - CAST(VARIABLE_VALUE AS UNSIGNED) AS SIGNED) "
-             "FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Uptime')")
+# The server's start time is its clock less Uptime, read apart, so it can
+# differ by a second or two within one boot.
 _BOOT_TOLERANCE = 2
+_CLOCK_DRIFT = 0.001
 
 
 def _restore_settings():
@@ -1368,17 +1366,23 @@ def _read_global(session, name):
     return int(row[0])
 
 
+def _global_status(session, name):
+    """A status variable, or None. SHOW needs no performance_schema grant."""
+    row = session.run_sql("SHOW GLOBAL STATUS LIKE '{}'".format(name)).fetch_one()
+    return None if row is None or row[1] is None else str(row[1]).strip()
+
+
 def _server_boot(session):
-    """(server_uuid, start time) of the server."""
-    row = session.run_sql(_BOOT_SQL).fetch_one()
-    if row is None or not row[0] or row[1] is None or int(row[1]) <= 0:
-        raise RuntimeError("the server does not report its server_uuid and start time")
-    return str(row[0]).strip().lower(), int(row[1])
+    """(server_uuid, start time in Unix seconds, uptime) of the server."""
+    uptime = _global_status(session, "Uptime")
+    row = session.run_sql("SELECT @@server_uuid, UNIX_TIMESTAMP()").fetch_one()
+    if not uptime or row is None or not row[0] or row[1] is None:
+        raise RuntimeError("the server does not report its server_uuid and uptime")
+    return str(row[0]).strip().lower(), int(row[1]) - int(uptime), int(uptime)
 
 
 def _redo_log_enabled(session):
-    row = session.run_sql(_REDO_ENABLED_SQL).fetch_one()
-    value = "" if row is None or row[0] is None else str(row[0]).strip().upper()
+    value = (_global_status(session, "Innodb_redo_log_enabled") or "").upper()
     if value not in ("ON", "OFF"):
         raise RuntimeError("the server does not report whether its InnoDB redo log is enabled")
     return value == "ON"
@@ -1404,6 +1408,7 @@ class _ServerSettings:
         self.conn = conn
         self.redo_before = None  # the capacity before the raise; None = never touch it
         self.boot = None  # set while a relaxed replay needs its proof
+        self.boot_read = 0.0  # when boot was read, on this process's clock
         self.sync_pending = False  # a sync setting may be left to put back
         self.redo_off = False  # the redo log may be left disabled
 
@@ -1423,7 +1428,8 @@ class _ServerSettings:
 
     def disable_redo_log(self, session):
         """Only on a server without user schemas. A server that refuses
-        loads with its redo log on."""
+        loads with its redo log on. One that holds schemas never loads with
+        it off: a crash would cost those too."""
         if not self.doc or not self.doc["disableRedoLog"]:
             return
         try:
@@ -1431,7 +1437,7 @@ class _ServerSettings:
             # OFF already: an earlier attempt was killed.
             self.redo_off = not _redo_log_enabled(session)
             if schemas:
-                self._enable_redo_log(session)
+                self._require_redo_log(session)
                 print("BLOODRAVEN_RESTORE_REDO_LOG_KEPT schemas={}".format(len(schemas)), flush=True)
                 return
             self.redo_off = True
@@ -1458,10 +1464,11 @@ class _ServerSettings:
         session, as the load may have outlasted the main one."""
         if not self.redo_off:
             return
+        self._require_redo_log()
+
+    def _require_redo_log(self, session=None):
         try:
-            session = mysqlsh.globals.shell.open_session(self.conn)
-            self._enable_redo_log(session)
-            session.close()
+            self._enable_redo_log(session or mysqlsh.globals.shell.open_session(self.conn))
         except Exception as e:  # noqa: BLE001
             _fail("BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK_FAILED: cannot turn the InnoDB redo log back on: {}".format(e))
 
@@ -1471,6 +1478,9 @@ class _ServerSettings:
         self.sync_pending = True
         try:
             boot = _server_boot(session)
+            since = time.monotonic()
+            # verify_same_boot could miss a restart this soon after a start.
+            _require(boot[2] > _BOOT_TOLERANCE, "the server started only {}s ago".format(boot[2]))
             # Also proves, before anything depends on it, that this account
             # may flush.
             _flush_logs(session)
@@ -1479,7 +1489,7 @@ class _ServerSettings:
             return
         # From here on the replay needs the proof, even if a SET fails: it
         # may have taken effect.
-        self.boot = boot
+        self.boot, self.boot_read = boot, since
         try:
             session.run_sql("SET GLOBAL sync_binlog=0")
             if _read_global(session, "innodb_flush_log_at_trx_commit") == 1:
@@ -1508,7 +1518,7 @@ class _ServerSettings:
         session.run_sql("SET GLOBAL {}={}".format(_REDO_SETTING, want))
         have = _read_global(session, _REDO_SETTING)
         if want == "DEFAULT":
-            ok = self.redo_before >= raised or have < raised
+            ok = self.redo_before > raised or have < raised
         else:
             ok = have in (int(want), int(want) // _REDO_UNIT * _REDO_UNIT)
         if not ok:
@@ -1567,17 +1577,23 @@ class _ServerSettings:
 
     def verify_same_boot(self, session):
         """After R6: the server that proved the replay is the one that ran
-        all of it, so no crash lost part of it meanwhile."""
+        all of it, so no crash lost part of it meanwhile. Its start time must
+        be the same, and its uptime must have grown by the time that passed
+        here: a clock step could make the start time of another boot match."""
         if self.boot is None:
             return
+        elapsed = time.monotonic() - self.boot_read
         try:
-            uuid, started = _server_boot(session)
+            uuid, started, uptime = _server_boot(session)
         except Exception as e:  # noqa: BLE001
             _fail("BLOODRAVEN_PITR_FAILED: cannot read the server's start time to prove the replay: {}".format(e))
-        if uuid != self.boot[0] or abs(started - self.boot[1]) > _BOOT_TOLERANCE:
-            _fail("BLOODRAVEN_PITR_FAILED: the server restarted during the replay (server_uuid {} started at {}, before the replay {} at {}); "
+        # The script and the server may run on nodes whose clocks drift apart.
+        grown = uptime - self.boot[2] >= elapsed - _BOOT_TOLERANCE - elapsed * _CLOCK_DRIFT
+        if uuid != self.boot[0] or abs(started - self.boot[1]) > _BOOT_TOLERANCE or not grown:
+            _fail("BLOODRAVEN_PITR_FAILED: the server restarted during the replay, or its clock was set back (server_uuid {} started at {} with uptime {}s, "
+                  "before the replay {} at {} with uptime {}s, {:.0f}s earlier); "
                   "a crash while commit syncing was relaxed can lose replayed rows: empty the target and retry".format(
-                      uuid, started, self.boot[0], self.boot[1]))
+                      uuid, started, uptime, *self.boot, elapsed))
 
     def abandon(self):
         """One more try, best effort, at whatever is still left when the

@@ -11,6 +11,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,11 +32,13 @@ import (
 //   - initFromBackup: before the restore counts as Succeeded, and before a
 //     new Job is created. Until then the group stays out of service. InnoDB's
 //     redo log, which only this restore turns off, is part of it.
-//   - full-instance restoreInPlace: in Resuming and before the offline_mode
-//     fence is released. Only the redo log size and local_infile can be
-//     left over, neither of which risks data, so a failure is reported and
-//     does not keep applications out.
-//   - single-schema restoreInPlace: local_infile, after a failed Job.
+//   - full-instance restoreInPlace: before the offline_mode fence is
+//     released. Only the redo log size and local_infile can be left over,
+//     neither of which risks data, so a failure is reported and does not keep
+//     applications out.
+//   - single-schema restoreInPlace: local_infile, after a failed or lost Job.
+//
+// The redo log size never holds anything up.
 
 // restoreSettingsEnvName carries restoreSettingsDocument to restore.py.
 // Without it the script tunes nothing.
@@ -57,6 +60,7 @@ const (
 	optFlushLogAtTrxCommit = "innodb-flush-log-at-trx-commit"
 	optRedoLogCapacity     = "innodb-redo-log-capacity"
 	optLocalInfile         = "local-infile"
+	optDedicatedServer     = "innodb-dedicated-server"
 
 	// restoreSettingsRetry is how soon a restore that waits for its
 	// settings to be put back tries again.
@@ -110,12 +114,16 @@ func restoreSettingsForSite(fg *v1beta1.MysqlFailoverGroup, site string) (config
 		return out, fmt.Errorf("site %q is not in the group's spec", site)
 	}
 	settings := map[string]string{}
+	dedicated := false
 	for _, line := range strings.Split(generateMyCnf(fg, false, *spec), "\n") {
 		key, value, _ := strings.Cut(line, "=")
 		settings[key] = strings.TrimSpace(value)
-		if on, ok := localInfileOption(key, settings[key]); ok {
-			// The lines are sorted and MySQL honours the last occurrence.
+		// The lines are sorted and MySQL honours the last occurrence.
+		if on, ok := mysqlBoolOption(optLocalInfile, key, settings[key]); ok {
 			out.localInfile = on
+		}
+		if on, ok := mysqlBoolOption(optDedicatedServer, key, settings[key]); ok {
+			dedicated = on
 		}
 	}
 
@@ -126,7 +134,7 @@ func restoreSettingsForSite(fg *v1beta1.MysqlFailoverGroup, site string) (config
 			}
 		}
 	}
-	if _, v, ok := effectiveMySQLOption(settings, "innodb-dedicated-server"); ok && mysqlOptionOn(v) {
+	if dedicated {
 		out.redoLogSized = true
 	}
 	if _, v, ok := effectiveMySQLOption(settings, optRedoLogCapacity); ok {
@@ -136,7 +144,18 @@ func restoreSettingsForSite(fg *v1beta1.MysqlFailoverGroup, site string) (config
 	}
 
 	var errs []error
-	if key, v, ok := effectiveMySQLOption(settings, optSyncBinlog); ok {
+	// A cap sorts after the option, so mysqld starts with the lower of the
+	// two values, but SET GLOBAL does not apply it.
+	capped := func(opt string) bool {
+		for _, key := range []string{"maximum-" + opt, "loose-maximum-" + opt} {
+			if _, ok := settings[key]; ok {
+				errs = append(errs, fmt.Errorf("spec.mysqlConf %s limits the value mysqld starts with", key))
+				return true
+			}
+		}
+		return false
+	}
+	if key, v, ok := effectiveMySQLOption(settings, optSyncBinlog); ok && !capped(optSyncBinlog) {
 		if n, err := parseMySQLSize(v); err != nil || n > 1<<32-1 {
 			errs = append(errs, fmt.Errorf("spec.mysqlConf %s=%q is not a whole number from 0 to %d", key, v, uint32(1<<32-1)))
 		} else {
@@ -144,7 +163,7 @@ func restoreSettingsForSite(fg *v1beta1.MysqlFailoverGroup, site string) (config
 			out.syncBinlog = &value
 		}
 	}
-	if key, v, ok := effectiveMySQLOption(settings, optFlushLogAtTrxCommit); ok {
+	if key, v, ok := effectiveMySQLOption(settings, optFlushLogAtTrxCommit); ok && !capped(optFlushLogAtTrxCommit) {
 		if n, err := parseMySQLSize(v); err != nil || n > 2 {
 			errs = append(errs, fmt.Errorf("spec.mysqlConf %s=%q is not 0, 1 or 2", key, v))
 		} else {
@@ -164,15 +183,21 @@ func siteSpecNamed(fg *v1beta1.MysqlFailoverGroup, site string) *v1beta1.SiteSpe
 	return nil
 }
 
-// localInfileOption reports whether a my.cnf line sets local_infile, and to
-// what. skip- and disable- turn a boolean option off.
-func localInfileOption(key, value string) (on, ok bool) {
-	key = strings.TrimPrefix(key, "loose-")
-	switch key {
-	case optLocalInfile, "enable-" + optLocalInfile:
+// mysqlBoolOption reports whether the my.cnf line key=value sets the boolean
+// option opt, and to what. After a prefix that already says on or off, mysqld
+// reads any value but 0 as agreeing with the prefix, and 0 as the opposite.
+func mysqlBoolOption(opt, key, value string) (on, ok bool) {
+	prefix, ok := strings.CutSuffix(strings.TrimPrefix(key, "loose-"), opt)
+	if !ok {
+		return false, false
+	}
+	switch prefix {
+	case "":
 		return mysqlOptionOn(value), true
-	case "skip-" + optLocalInfile, "disable-" + optLocalInfile:
-		return false, true
+	case "enable-":
+		return value != "0", true
+	case "skip-", "disable-":
+		return value == "0", true
 	}
 	return false, false
 }
@@ -237,7 +262,11 @@ func restoreRedoCapacity(fg *v1beta1.MysqlFailoverGroup, site string) int64 {
 // initRestoreDisablesRedoLog reports whether the load of fg's initFromBackup
 // restore into site runs without InnoDB's redo log. A mysqld that dies
 // meanwhile never starts again on its data directory (MY-013598), so nothing
-// the operator does by itself may stop the seed during the load.
+// the operator does by itself may stop the seed during the load. What is left
+// is a fault and what others do: a crash or an OOM kill, a lost node, a drain
+// or an eviction that outlasts the pod's termination grace period, and the
+// seed's own sidecar, which kills a mysqld it cannot fence while the operator
+// is out of reach.
 //
 // Under OrderedUpdate nothing does. Every change of an existing Deployment
 // (a spec change, a rotated Secret or certificate, the keyring seal roll of
@@ -246,7 +275,8 @@ func restoreRedoCapacity(fg *v1beta1.MysqlFailoverGroup, site string) int64 {
 // that already replicates from it, and no site does before the restore has
 // succeeded: nothing is cloned until then, and no other site is promoted.
 // Under Recreate the same changes replace the seed's pod at once, so the
-// redo log stays on.
+// redo log stays on. A strategy that becomes Recreate during a load reaches
+// the seed's Deployment only after it (redoLogOffLoadRunning).
 func initRestoreDisablesRedoLog(fg *v1beta1.MysqlFailoverGroup, site string) bool {
 	if fg.Spec.InitFromBackup == nil || fg.Spec.UpdateStrategy.EffectiveType() != v1beta1.UpdateStrategyOrderedUpdate {
 		return false
@@ -303,22 +333,13 @@ func restoreSettingsEnv(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, sit
 
 // bootstrap is what an initFromBackup restore may have changed.
 func (c configuredRestoreSettings) bootstrap() mysql.RestoreSettings {
-	want := c.fullLoad()
+	want := c.inPlace()
 	want.SyncBinlog, want.FlushLogAtTrxCommit = c.syncBinlog, c.flushLogAtTrxCommit
 	return want
 }
 
-// fullLoad is what the load of a whole instance may have changed.
-func (c configuredRestoreSettings) fullLoad() mysql.RestoreSettings {
-	want := c.schemaLoad()
-	if !c.redoLogSized {
-		want.ResetRedoLogCapacity = uint64(maxRestoreRedoLogCapacity)
-	}
-	return want
-}
-
-// schemaLoad is what the load of one schema may have changed.
-func (c configuredRestoreSettings) schemaLoad() mysql.RestoreSettings {
+// inPlace is what an in-place restore may have changed.
+func (c configuredRestoreSettings) inPlace() mysql.RestoreSettings {
 	return mysql.RestoreSettings{LocalInfile: &c.localInfile}
 }
 
@@ -359,6 +380,31 @@ func (r *TopologyManagerRunner) EnsureRestoreSettings(ctx context.Context, nn ty
 		return err
 	}
 	return tm.EnsureRestoreSettings(ctx, site, want)
+}
+
+// ResetRedoLogCapacity puts site's redo log capacity back to the server's
+// default where it is raised, the value a restore set.
+func (r *TopologyManagerRunner) ResetRedoLogCapacity(ctx context.Context, nn types.NamespacedName, site string, raised uint64) error {
+	if raised == 0 {
+		return nil
+	}
+	tm, err := r.restoreFenceManager(nn)
+	if err != nil {
+		return err
+	}
+	s := tm.getSite(site)
+	if s == nil {
+		return fmt.Errorf("unknown site %q", site)
+	}
+	k, ok := s.mysql.(mysql.RestoreSettingsKeeper)
+	if !ok {
+		return errRestoreSettingsUnsupported
+	}
+	reset, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (bool, error) { return k.ResetRedoLogCapacity(c, raised) })
+	if reset {
+		tm.logger.Warn("put the redo log capacity a restore left raised back to the server's default", "site", site, "raised", raised)
+	}
+	return err
 }
 
 const (
@@ -469,25 +515,95 @@ func (r *TopologyManagerRunner) EnsureRedoLogEnabled(ctx context.Context, nn typ
 	return tm.EnsureRedoLogEnabled(ctx, site, grace)
 }
 
+// restoreSettingsNotBack is why the settings a restore changed are not back.
+// reason is one of a few fixed texts, so a status message built from it does
+// not change with every retry; err has the details, for the log.
+type restoreSettingsNotBack struct {
+	reason string
+	err    error
+}
+
+func (e *restoreSettingsNotBack) Error() string { return e.reason + ": " + e.err.Error() }
+func (e *restoreSettingsNotBack) Unwrap() error { return e.err }
+
+const (
+	reasonNoManager     = "the operator does not manage the group's MySQL servers yet"
+	reasonNoAnswer      = "the MySQL server did not answer"
+	reasonNotTaken      = "the server did not take a setting"
+	reasonRedoLogNotOn  = "InnoDB's redo log is not confirmed to be back on"
+	seeOperatorLogError = "the operator log has the error"
+)
+
+// restoreSettingsReason is the fixed text for an EnsureRestoreSettings error.
+func restoreSettingsReason(err error) string {
+	switch {
+	case errors.Is(err, errNoTopologyManager):
+		return reasonNoManager
+	case errors.Is(err, mysql.ErrRestoreSettingsUnread):
+		return reasonNoAnswer
+	}
+	return reasonNotTaken
+}
+
 // ensureInitRestoreSettings puts back what an initFromBackup restore of site
-// may have changed. A my.cnf value that cannot be put back is an error only
-// when job was tuned: a Job built under such a value never is. The error is
-// errRedoLogEnabling when that is all there is left to wait for.
+// may have changed. job is the Job that ran, nil when none is known. The
+// error is errRedoLogEnabling when that is all there is left to wait for, and
+// a *restoreSettingsNotBack otherwise.
+//
+// A my.cnf value that cannot be put back is an error only after a tuned Job:
+// a Job built under such a value never is. A server that answers but does not
+// report the state of its redo log is an error only after a Job that may have
+// turned it off. Without one the restore goes on: a Job that turns it off
+// settles that itself.
 func (r *MysqlFailoverGroupReconciler) ensureInitRestoreSettings(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string, job *batchv1.Job) error {
 	if r.Runner == nil {
 		return nil
 	}
 	cfg, cfgErr := restoreSettingsForSite(fg, site)
-	if cfgErr != nil && !jobTunesServer(job) {
+	if job == nil || !jobTunesServer(job) {
 		cfgErr = nil
 	}
 	nn := client.ObjectKeyFromObject(fg)
-	err := errors.Join(cfgErr, r.Runner.EnsureRestoreSettings(ctx, nn, site, cfg.bootstrap()))
-	redoErr := r.Runner.EnsureRedoLogEnabled(ctx, nn, site, redoLogEnableGrace)
-	if err != nil && errors.Is(redoErr, errRedoLogEnabling) {
-		return err
+	err := r.Runner.EnsureRestoreSettings(ctx, nn, site, cfg.bootstrap())
+	if errors.Is(err, errNoTopologyManager) || errors.Is(err, mysql.ErrRestoreSettingsUnread) {
+		return &restoreSettingsNotBack{restoreSettingsReason(err), err}
 	}
-	return errors.Join(err, redoErr)
+	redoErr := r.Runner.EnsureRedoLogEnabled(ctx, nn, site, redoLogEnableGrace)
+	if errors.Is(redoErr, mysql.ErrRedoLogUnreported) && (job == nil || !jobDisablesRedoLog(job)) {
+		log.FromContext(ctx).Info("cannot tell whether InnoDB's redo log is on; no restore Job known to the operator turned it off", "site", site, "reason", redoErr.Error())
+		redoErr = nil
+	}
+	if errors.Is(redoErr, errRedoLogEnabling) {
+		if cfgErr == nil && err == nil {
+			return errRedoLogEnabling
+		}
+		redoErr = nil // reported once the rest is back
+	}
+	switch {
+	case cfgErr != nil:
+		return &restoreSettingsNotBack{cfgErr.Error(), errors.Join(err, redoErr, cfgErr)}
+	case err != nil:
+		return &restoreSettingsNotBack{restoreSettingsReason(err), errors.Join(err, redoErr)}
+	case redoErr != nil:
+		return &restoreSettingsNotBack{reasonRedoLogNotOn, redoErr}
+	}
+	return nil
+}
+
+// raisedRedoLogCapacity is the redo log capacity the full load of job set on
+// site, or, when job is gone (nil), the one it would set now. 0 is none.
+func raisedRedoLogCapacity(fg *v1beta1.MysqlFailoverGroup, site string, job *batchv1.Job) uint64 {
+	if cfg, _ := restoreSettingsForSite(fg, site); cfg.redoLogSized {
+		return 0
+	}
+	if job == nil {
+		return uint64(restoreRedoCapacity(fg, site))
+	}
+	var doc restoreSettingsDocument
+	if json.Unmarshal([]byte(jobRestoreSettings(job)), &doc) != nil || doc.RedoCapacityBytes < 0 {
+		return 0
+	}
+	return uint64(doc.RedoCapacityBytes)
 }
 
 func jobTunesServer(job *batchv1.Job) bool { return jobRestoreSettings(job) != "" }
@@ -495,13 +611,54 @@ func jobTunesServer(job *batchv1.Job) bool { return jobRestoreSettings(job) != "
 // jobDisablesRedoLog reports whether the load of job may run without the redo
 // log.
 func jobDisablesRedoLog(job *batchv1.Job) bool {
+	return podDisablesRedoLog(job.Spec.Template.Spec)
+}
+
+func podDisablesRedoLog(pod corev1.PodSpec) bool {
 	var doc restoreSettingsDocument
-	return json.Unmarshal([]byte(jobRestoreSettings(job)), &doc) == nil && doc.DisableRedoLog
+	return json.Unmarshal([]byte(podRestoreSettings(pod)), &doc) == nil && doc.DisableRedoLog
+}
+
+// redoLogOffLoadRunning reports whether an initFromBackup restore may be
+// loading into site without InnoDB's redo log: a Job that turns it off has
+// not finished, or a pod of one still runs. Replacing the mysqld now can cost
+// the data directory. A Job is only created so under OrderedUpdate, which
+// leaves the seed alone by itself, but the strategy can change during the
+// load.
+func (r *MysqlFailoverGroupReconciler) redoLogOffLoadRunning(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string) (bool, error) {
+	if !restoreInFlight(fg) {
+		return false, nil
+	}
+	reader := r.restoreHoldReader()
+	selector := client.MatchingLabels{labelAppName: restoreJobAppName, v1beta1.FailoverGroupLabel: fg.Name, v1beta1.SiteLabel: site}
+	var jobs batchv1.JobList
+	if err := reader.List(ctx, &jobs, client.InNamespace(fg.Namespace), selector); err != nil {
+		return false, fmt.Errorf("list the restore jobs of site %s: %w", site, err)
+	}
+	for i := range jobs.Items {
+		if !jobFinished(&jobs.Items[i]) && jobDisablesRedoLog(&jobs.Items[i]) {
+			return true, nil
+		}
+	}
+	var pods corev1.PodList
+	if err := reader.List(ctx, &pods, client.InNamespace(fg.Namespace), selector); err != nil {
+		return false, fmt.Errorf("list the restore pods of site %s: %w", site, err)
+	}
+	for i := range pods.Items {
+		if phase := pods.Items[i].Status.Phase; phase != corev1.PodSucceeded && phase != corev1.PodFailed && podDisablesRedoLog(pods.Items[i].Spec) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // jobRestoreSettings returns the settings document job carries, or "".
 func jobRestoreSettings(job *batchv1.Job) string {
-	for _, c := range job.Spec.Template.Spec.Containers {
+	return podRestoreSettings(job.Spec.Template.Spec)
+}
+
+func podRestoreSettings(pod corev1.PodSpec) string {
+	for _, c := range pod.Containers {
 		for _, e := range c.Env {
 			if e.Name == restoreSettingsEnvName {
 				return e.Value
@@ -515,33 +672,93 @@ func jobRestoreSettings(job *batchv1.Job) string {
 // initFromBackup restore may be recorded as Succeeded, after which
 // applications reach the server and the replicas are cloned from it. It
 // returns how long to wait otherwise: for the Job's pods to stop, so nothing
-// changes the settings again, and for the settings to be put back.
-func (r *MysqlFailoverGroupReconciler) settleInitRestoreSettings(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site string) (time.Duration, error) {
+// changes the settings again, and for the settings to be put back. lost says
+// that the server on site is not the one the Job loaded.
+func (r *MysqlFailoverGroupReconciler) settleInitRestoreSettings(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site string) (wait time.Duration, lost string, err error) {
 	if r.Runner == nil {
-		return 0, nil
+		return 0, "", nil
 	}
 	stopped, err := restoreExecutionStopped(ctx, r.restoreHoldReader(), fg.Namespace, fg.Name)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if !stopped {
 		r.noteInitRestoreWaiting(ctx, fg, job, site, "the restore Job succeeded; waiting for its pods to stop")
-		return restorePodStopRetry, nil
+		return restorePodStopRetry, "", nil
 	}
-	err = r.ensureInitRestoreSettings(ctx, fg, site, job)
+	// Another server is not changed. The check after the settings read back
+	// covers one that replaced the target meanwhile.
+	lost, err = r.restoreTargetReplaced(ctx, fg, job, site)
+	if err == nil && lost == "" {
+		err = r.ensureInitRestoreSettings(ctx, fg, site, job)
+	}
+	if err == nil && lost == "" {
+		lost, err = r.restoreTargetReplaced(ctx, fg, job, site)
+	}
+	if lost != "" {
+		return 0, lost, nil
+	}
 	if errors.Is(err, errRedoLogEnabling) {
-		r.noteInitRestoreWaiting(ctx, fg, job, site, fmt.Sprintf("the restore Job succeeded; waiting for site %s: %v", site, err))
-		return restoreSettingsRetry, nil
+		r.noteInitRestoreWaiting(ctx, fg, job, site, fmt.Sprintf("the restore Job succeeded; waiting for site %s: %v", site, errRedoLogEnabling))
+		return restoreSettingsRetry, "", nil
 	}
 	if err != nil {
-		msg := fmt.Sprintf("the restore Job succeeded, but the MySQL settings it changed on site %s could not be put back to the configured values: %v; retrying. "+
-			"The group stays out of service until they are", site, err)
-		if r.noteInitRestoreWaiting(ctx, fg, job, site, msg) {
+		reason := restoreSettingsReason(err)
+		if nb := (*restoreSettingsNotBack)(nil); errors.As(err, &nb) {
+			reason = nb.reason
+		}
+		log.FromContext(ctx).Error(err, "the MySQL settings a restore changed are not back; retrying", "site", site)
+		msg := fmt.Sprintf("the restore Job succeeded, but the MySQL settings it changed on site %s are not confirmed to be back at the configured values: %s; retrying. "+
+			"The group stays out of service until they are (%s)", site, reason, seeOperatorLogError)
+		if r.noteInitRestoreWaiting(ctx, fg, job, site, msg) && !errors.Is(err, errNoTopologyManager) {
 			r.Recorder.Event(fg, corev1.EventTypeWarning, v1beta1.EventRestoreSettingsNotRestored, msg)
 		}
-		return restoreSettingsRetry, nil
+		return restoreSettingsRetry, "", nil
 	}
-	return 0, nil
+	if err := r.Runner.ResetRedoLogCapacity(ctx, client.ObjectKeyFromObject(fg), site, raisedRedoLogCapacity(fg, site, job)); err != nil {
+		log.FromContext(ctx).Error(err, "the redo log capacity a restore raised is not back", "site", site)
+		r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreSettingsNotRestored,
+			"the restore raised innodb_redo_log_capacity on %s and it could not be put back (%s). "+
+				"It lasts until mysqld restarts; to put it back now, run on that site: SET GLOBAL innodb_redo_log_capacity = DEFAULT", site, seeOperatorLogError)
+	}
+	return 0, "", nil
+}
+
+// restoreTargetServerUUID reads @@server_uuid of a restore's target. It is ""
+// for a checker that cannot read it (test doubles).
+func (r *TopologyManagerRunner) restoreTargetServerUUID(ctx context.Context, nn types.NamespacedName, site string) (string, error) {
+	tm, err := r.restoreFenceManager(nn)
+	if err != nil {
+		return "", err
+	}
+	s := tm.getSite(site)
+	if s == nil {
+		return "", fmt.Errorf("unknown site %q", site)
+	}
+	if _, ok := s.mysql.(gtidSnapshotReader); !ok {
+		return "", nil
+	}
+	uuid, err := readServerUUID(ctx, s.mysql)
+	if err != nil {
+		return "", &restoreSettingsNotBack{reasonNoAnswer, fmt.Errorf("read the server_uuid: %w", err)}
+	}
+	return uuid, nil
+}
+
+// restoreTargetReplaced says that site now runs another server than the one
+// job was created to load, "" when it is the same one. A new data directory
+// comes with a new server_uuid, so the certified load is not in it. A Job
+// that records no server_uuid is not checked.
+func (r *MysqlFailoverGroupReconciler) restoreTargetReplaced(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site string) (string, error) {
+	loaded := job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation]
+	if loaded == "" {
+		return "", nil
+	}
+	live, err := r.Runner.restoreTargetServerUUID(ctx, client.ObjectKeyFromObject(fg), site)
+	if err != nil || live == "" || live == loaded {
+		return "", err
+	}
+	return fmt.Sprintf("the restore Job loaded the MySQL server with server_uuid %s, but site %s now runs another one (server_uuid %s): its data directory was replaced, and what was restored is not in it", loaded, site, live), nil
 }
 
 // redoLogLostCode is mysqld's error when it refuses to start because it was
@@ -621,10 +838,11 @@ func (r *MysqlFailoverGroupReconciler) noteLostSeedAfterFailure(ctx context.Cont
 }
 
 // noteInitRestoreWaiting records msg on the Running restore of job, and
-// reports whether it is new.
+// reports whether it is new. A Job whose success is already recorded
+// (initRestoreLoaded) keeps that record.
 func (r *MysqlFailoverGroupReconciler) noteInitRestoreWaiting(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site, msg string) bool {
 	next := &v1beta1.RestoreStatus{StartTime: job.Status.StartTime}
-	if prev := fg.Status.Restore; prev != nil && prev.JobName == job.Name {
+	if prev := fg.Status.Restore; sameRestoreJob(prev, job) {
 		if prev.Phase == v1beta1.BackupPhaseRunning && prev.Message == msg {
 			return false
 		}
@@ -641,8 +859,9 @@ func (r *MysqlFailoverGroupReconciler) noteInitRestoreWaiting(ctx context.Contex
 
 // prepareInitRestoreSettings runs before the restore Job built is created
 // against site: an earlier attempt's pod must not run beside the new one,
-// and what that attempt changed is put back first. It returns how long the
-// Job has to wait, 0 when it may be created now.
+// and what that attempt changed is put back first. It records on built which
+// server it is about to load. It returns how long the Job has to wait, 0 when
+// it may be created now.
 func (r *MysqlFailoverGroupReconciler) prepareInitRestoreSettings(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string, built *batchv1.Job) (time.Duration, error) {
 	if r.Runner == nil {
 		return 0, nil
@@ -664,44 +883,114 @@ func (r *MysqlFailoverGroupReconciler) prepareInitRestoreSettings(ctx context.Co
 		r.setRestorePending(ctx, fg, site, "waiting for an earlier restore Job and its pods to stop")
 		return restorePodStopRetry, nil
 	}
-	if err := r.ensureInitRestoreSettings(ctx, fg, site, built); err != nil {
+	nn := client.ObjectKeyFromObject(fg)
+	err = r.ensureInitRestoreSettings(ctx, fg, site, nil)
+	if err == nil {
+		if err := r.Runner.ResetRedoLogCapacity(ctx, nn, site, raisedRedoLogCapacity(fg, site, nil)); err != nil {
+			log.FromContext(ctx).Error(err, "the redo log capacity an earlier restore raised is not back; the restore goes on", "site", site)
+		}
+		var uuid string
+		if uuid, err = r.Runner.restoreTargetServerUUID(ctx, nn, site); uuid != "" {
+			metav1.SetMetaDataAnnotation(&built.ObjectMeta, v1beta1.RestoreTargetServerUUIDAnnotation, uuid)
+		}
+	}
+	if err != nil {
+		reason := err.Error()
+		if nb := (*restoreSettingsNotBack)(nil); errors.As(err, &nb) {
+			log.FromContext(ctx).Error(err, "the restore Job waits for the target's MySQL settings", "site", site)
+			reason = nb.reason + " (" + seeOperatorLogError + ")"
+		}
 		r.setRestorePending(ctx, fg, site, fmt.Sprintf(
-			"waiting to put the MySQL settings a restore changes on site %s to the configured values: %v", site, err))
+			"waiting to put the MySQL settings a restore changes on site %s to the configured values: %s", site, reason))
 		return restoreSettingsRetry, nil
 	}
 	return 0, nil
 }
 
 // putBackInPlaceRestoreSettings puts back what an in-place restore of site
-// may have left changed. Neither setting risks data, so a failure is
-// reported with the remedy and holds nothing up.
-func (r *MysqlFailoverGroupReconciler) putBackInPlaceRestoreSettings(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string, fullInstance bool) {
+// may have left changed. Neither setting risks data, so a failure holds
+// nothing up: warning is what to tell the administrator once the caller's
+// outcome is stored, "" for nothing. The one error is errNoTopologyManager,
+// for which the caller waits.
+func (r *MysqlFailoverGroupReconciler) putBackInPlaceRestoreSettings(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string, fullInstance bool) (warning string, err error) {
 	if r.Runner == nil {
-		return
+		return "", nil
 	}
 	// The error can only be about the commit-sync settings, which an
 	// in-place restore never changes, or a site that is gone.
 	cfg, _ := restoreSettingsForSite(fg, site)
-	want := cfg.schemaLoad()
+	nn := client.ObjectKeyFromObject(fg)
+	var reason string
+	var remedy []string
+	if err := r.Runner.EnsureRestoreSettings(ctx, nn, site, cfg.inPlace()); errors.Is(err, errNoTopologyManager) {
+		return "", err
+	} else if err != nil {
+		log.FromContext(ctx).Error(err, "local_infile, which the in-place restore may have changed, is not back", "site", site)
+		reason = restoreSettingsReason(err)
+		value := "OFF"
+		if cfg.localInfile {
+			value = "ON"
+		}
+		remedy = append(remedy, "SET GLOBAL local_infile = "+value)
+	}
 	if fullInstance {
-		want = cfg.fullLoad()
+		raised := raisedRedoLogCapacity(fg, site, r.inPlaceRestoreJob(ctx, fg, site))
+		switch {
+		case raised == 0:
+		case reason == reasonNoAnswer:
+			remedy = append(remedy, resetRedoLogCapacityRemedy)
+		default:
+			if err := r.Runner.ResetRedoLogCapacity(ctx, nn, site, raised); err != nil {
+				log.FromContext(ctx).Error(err, "the redo log capacity the in-place restore raised is not back", "site", site)
+				reason = reasonNotTaken
+				remedy = append(remedy, resetRedoLogCapacityRemedy)
+			}
+		}
 	}
-	err := r.Runner.EnsureRestoreSettings(ctx, client.ObjectKeyFromObject(fg), site, want)
-	if err == nil {
-		return
+	if len(remedy) == 0 {
+		return "", nil
 	}
-	remedy := "SET GLOBAL local_infile = "
-	if cfg.localInfile {
-		remedy += "ON"
-	} else {
-		remedy += "OFF"
+	return fmt.Sprintf("could not put the MySQL settings the in-place restore may have changed on %s back to the configured values: %s (%s). "+
+		"They last until mysqld restarts; to put them back now, run on that site: %s", site, reason, seeOperatorLogError, strings.Join(remedy, "; ")), nil
+}
+
+const resetRedoLogCapacityRemedy = "SET GLOBAL innodb_redo_log_capacity = DEFAULT"
+
+// inPlaceRestoreJob returns the group's in-place restore Job on site, or nil.
+func (r *MysqlFailoverGroupReconciler) inPlaceRestoreJob(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string) *batchv1.Job {
+	var job batchv1.Job
+	if err := r.inPlaceJobReader().Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: inPlaceRestoreJobName(fg.Name, site)}, &job); err != nil {
+		return nil
 	}
-	if want.ResetRedoLogCapacity > 0 {
-		remedy += "; SET GLOBAL innodb_redo_log_capacity = DEFAULT"
+	return &job
+}
+
+// settleSchemaRestoreSettings puts back what a single-schema restore that did
+// not succeed left changed. Applications use this server throughout and no
+// fence release follows, so this is the one attempt: it waits until nothing
+// can change the settings again. warning is as in
+// putBackInPlaceRestoreSettings.
+func (r *MysqlFailoverGroupReconciler) settleSchemaRestoreSettings(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string) (warning string, wait time.Duration, err error) {
+	if r.Runner == nil {
+		return "", 0, nil
 	}
-	r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreSettingsNotRestored,
-		"could not put the MySQL settings the in-place restore may have changed on %s back to the configured values: %v. "+
-			"They last until mysqld restarts; to put them back now, run on that site: %s", site, err, remedy)
+	stopped, err := restoreExecutionStopped(ctx, r.restoreHoldReader(), fg.Namespace, fg.Name)
+	if err != nil {
+		return "", 0, err
+	}
+	if !stopped {
+		return "", restorePodStopRetry, nil
+	}
+	if warning, err = r.putBackInPlaceRestoreSettings(ctx, fg, site, false); err != nil {
+		return "", restoreSettingsRetry, nil
+	}
+	return warning, 0, nil
+}
+
+func (r *MysqlFailoverGroupReconciler) warnRestoreSettings(fg *v1beta1.MysqlFailoverGroup, warning string) {
+	if warning != "" {
+		r.Recorder.Event(fg, corev1.EventTypeWarning, v1beta1.EventRestoreSettingsNotRestored, warning)
+	}
 }
 
 // inPlaceRestoreMayHaveLoaded reports whether a Job of the restore whose
@@ -712,10 +1001,13 @@ func inPlaceRestoreMayHaveLoaded(fg *v1beta1.MysqlFailoverGroup) bool {
 	if rip == nil || rip.JobName != "" || rip.JobCreating {
 		return true
 	}
-	for _, c := range fg.Status.Conditions {
-		if c.Type == v1beta1.ConditionRestoreInPlaceDamagedPrimaryFenced {
-			return true
-		}
+	// An earlier restore damaged the dataset, and this one was to repair it.
+	// The condition outlives the damage, so one that ended before this run
+	// started says nothing.
+	c := apimeta.FindStatusCondition(fg.Status.Conditions, v1beta1.ConditionRestoreInPlaceDamagedPrimaryFenced)
+	if c == nil {
+		return false
 	}
-	return false
+	return c.Status == metav1.ConditionTrue ||
+		c.Reason == v1beta1.ReasonAccepted && (rip.StartTime == nil || !c.LastTransitionTime.Before(rip.StartTime))
 }

@@ -104,6 +104,8 @@ func recloneFullForm(fg *v1beta1.MysqlFailoverGroup, site, divergentGtid string)
 //     a prefix of the divergent GTID's source UUID. Without a recorded
 //     divergence gtidPrefix= is refused: the requester acted on a state
 //     that is not the current one.
+//  4. The group's initFromBackup restore, if any, has succeeded: until
+//     then its target may hold part of a load.
 func validateRecloneRequest(fg *v1beta1.MysqlFailoverGroup, req RecloneRequest) error {
 	if req.Site == "" {
 		return fmt.Errorf("reclone annotation names no site; expected %s",
@@ -122,6 +124,11 @@ func validateRecloneRequest(fg *v1beta1.MysqlFailoverGroup, req RecloneRequest) 
 	}
 	if !known {
 		return fmt.Errorf("reclone annotation names unknown site %q; must match one of spec.sites[].name", req.Site)
+	}
+
+	if restoreInFlight(fg) {
+		return fmt.Errorf("reclone of %q rejected: the group's initFromBackup restore has not succeeded, so no site may be cloned from its target; "+
+			"set the annotation again once status.restore.phase is Succeeded", req.Site)
 	}
 
 	// Is this site currently blocked by divergence? Only the presence
