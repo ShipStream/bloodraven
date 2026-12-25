@@ -94,6 +94,46 @@ type mockMySQL struct {
 	ioStopPrivErr     error
 	// offlineAtGTIDRead records offline_mode at each GetGtidExecuted.
 	offlineAtGTIDRead []bool
+	// restore settings (mysql.RestoreSettingsKeeper): every request, with
+	// offline_mode at the time.
+	settingsWanted    []mysql.RestoreSettings
+	settingsAtOffline []bool
+	settingsErr       error
+	redoLogOff        bool
+	redoLogErr        error
+	redoLogEnables    int
+	// onEnableRedoLog, when set, runs during EnableRedoLog without m.mu held.
+	onEnableRedoLog func(context.Context) error
+}
+
+func (m *mockMySQL) RedoLogEnabled(context.Context) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.redoLogOff, m.redoLogErr
+}
+
+func (m *mockMySQL) EnableRedoLog(ctx context.Context) error {
+	m.mu.Lock()
+	m.redoLogEnables++
+	hook := m.onEnableRedoLog
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.redoLogOff = false
+	return nil
+}
+
+func (m *mockMySQL) EnsureRestoreSettings(_ context.Context, want mysql.RestoreSettings) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.settingsWanted = append(m.settingsWanted, want)
+	m.settingsAtOffline = append(m.settingsAtOffline, m.offlineMode)
+	return nil, m.settingsErr
 }
 
 func (m *mockMySQL) MissingReplicaIOStopPrivileges(_ context.Context) ([]string, error) {

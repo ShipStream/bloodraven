@@ -669,16 +669,16 @@ func verificationPITRRequest(in *v1beta1.PointInTimeVerificationSpec) (*pitrRepl
 // verificationLoadOptions returns the util.loadDump() options used for
 // a verification run. Verification Jobs disable load-progress tracking, so
 // every run starts clean. SkipBinlog=true because the ephemeral mysqld runs
-// with --skip-log-bin anyway; LoadIndexes=true so a
-// "restore loads successfully" result is not weakened by deferred
-// index builds that would only fail later.
+// with --skip-log-bin anyway; LoadIndexes=true so that a successful load
+// has built every index: util.loadDump() builds the deferred ones itself
+// and fails when one cannot be built.
 func verificationLoadOptions() *v1beta1.LoadOptions {
 	t := true
-	return &v1beta1.LoadOptions{
+	return deferIndexesByDefault(&v1beta1.LoadOptions{
 		Threads:     4,
 		SkipBinlog:  &t,
 		LoadIndexes: &t,
-	}
+	})
 }
 
 // marshalVerificationLoadOptions serializes the verification-run load

@@ -894,6 +894,22 @@ const (
 	// The active site an `initFromBackup` restore would load into is
 	// unreachable or in an unknown state; the restore waits in `Pending`.
 	EventRestoreTargetUnavailable = "RestoreTargetUnavailable"
+	// mysqld on the site an `initFromBackup` restore loads into was killed
+	// while the load ran without InnoDB's redo log, and refuses to start
+	// again (`MY-013598` in its log). The data directory is lost and held
+	// only this load: delete the group's MySQL pods and PVCs, wait until they
+	// are back, then delete the restore Job. The message has the command.
+	EventRestoreTargetLost = "RestoreTargetLost"
+	// The operator could not put the MySQL settings a restore changes for
+	// its own run (`sync_binlog`, `innodb_flush_log_at_trx_commit`,
+	// `innodb_redo_log_capacity`, `local_infile`) back to the configured
+	// values, or could not turn InnoDB's redo log back on, which an
+	// `initFromBackup` restore disables for its load. After an
+	// `initFromBackup` restore it retries, and the group stays out of service
+	// until it succeeds. After an in-place restore, which only changes the
+	// last two settings, applications are let in regardless and the message
+	// has the statements to run.
+	EventRestoreSettingsNotRestored = "RestoreSettingsNotRestored"
 	// Failed to build restore Job spec, or the `backupRef` backup could
 	// not be held for the restore (it is being deleted, or was replaced by
 	// another backup of the same name after the restore pinned it; the

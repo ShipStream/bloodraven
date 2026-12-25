@@ -527,6 +527,11 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreOfflineFence(ctx context.
 		// manager is not re-asserting it.
 		_ = r.Runner.ReleaseRestoreOfflineFence(ctx, client.ObjectKeyFromObject(fg), q.Site, fenceOwner(q), nil, "")
 	} else {
+		// A failed run, and a damaged dataset an administrator accepted,
+		// get here without passing Resuming.
+		if inPlaceRestoreMayHaveLoaded(fg) {
+			r.putBackInPlaceRestoreSettings(ctx, fg, q.Site, true)
+		}
 		if err := r.Runner.ReleaseRestoreOfflineFence(ctx, client.ObjectKeyFromObject(fg), q.Site, fenceOwner(q), q.PriorOfflineMode, q.PriorEventScheduler); err != nil {
 			log.FromContext(ctx).Error(err, "release restore offline_mode fence", "fg", fg.Name, "site", q.Site)
 			r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreOfflineFenceReleaseFailed,

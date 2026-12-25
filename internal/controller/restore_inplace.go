@@ -1202,6 +1202,11 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 	// is not silently re-armed on the same confirm; the user must bump confirm
 	// to a strictly newer timestamp to retry. stampTerminalFailure emits
 	// the RestoreInPlaceFailed Event.
+	if !isFullInstance {
+		// Applications use this server throughout, and no fence release
+		// follows, so this is the one attempt.
+		r.putBackInPlaceRestoreSettings(ctx, fg, target, false)
+	}
 	if r.stampTerminalFailure(ctx, fg, target, cur.Scope, acceptedConfirm, message, v1beta1.EventRestoreInPlaceFailed) &&
 		fg.Status.RestoreDamage != nil && fg.Status.RestoreOfflineFence != nil {
 		return 0, r.writeRestoreDamageMarker(ctx, fg, false)
@@ -1235,6 +1240,7 @@ func (r *MysqlFailoverGroupReconciler) inPlaceResuming(ctx context.Context, fg *
 	// Succeeded is written, so a restart between the two cannot leave a
 	// succeeded restore whose queue is discarded as failed.
 	if isFullInstance {
+		r.putBackInPlaceRestoreSettings(ctx, fg, target, true)
 		if err := r.releaseRestoreReclones(ctx, fg, target, confirmUsed); err != nil {
 			return 0, fmt.Errorf("release in-place restore reclone queue: %w", err)
 		}
@@ -1708,6 +1714,9 @@ func (r *MysqlFailoverGroupReconciler) stampInPlaceJobLost(ctx context.Context, 
 	if jobName == "" {
 		jobName = inPlaceRestoreJobName(fg.Name, cur.TargetSite)
 	}
+	if _, schema := inPlaceRunScope(fg); schema != "" {
+		r.putBackInPlaceRestoreSettings(ctx, fg, cur.TargetSite, false)
+	}
 	r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, confirm,
 		fmt.Sprintf("%srestore Job %s no longer exists; the restore outcome is unknown. Check the target's data before using it", why, jobName),
 		v1beta1.EventRestoreInPlaceJobLost)
@@ -1758,6 +1767,10 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRunJob(ctx context.Context, fg *v1
 //     BLOODRAVEN_RESET_REPLICATION=1, BLOODRAVEN_REQUIRE_OFFLINE_MODE=1.
 //   - Per-schema: BLOODRAVEN_DROP_SCHEMAS=<schema>.
 //
+// Only a full-instance restore defers index builds by default and gets
+// BLOODRAVEN_RESTORE_SETTINGS: a per-schema one shares the server, its
+// replication and its settings with live schemas.
+//
 // For per-schema restores it also forces LoadOptions.SkipBinlog=false
 // so the DROP+load flows through the primary's binlog to the replica
 // and the replica resyncs via normal replication.
@@ -1778,6 +1791,8 @@ func (r *MysqlFailoverGroupReconciler) buildInPlaceRestoreJob(ctx context.Contex
 		// propagates the DROP+load to the replica.
 		f := false
 		loadOpts.SkipBinlog = &f
+	} else {
+		loadOpts = deferIndexesByDefault(loadOpts)
 	}
 
 	var extraEnv []corev1.EnvVar
@@ -1790,6 +1805,11 @@ func (r *MysqlFailoverGroupReconciler) buildInPlaceRestoreJob(ctx context.Contex
 			corev1.EnvVar{Name: "BLOODRAVEN_REQUIRE_OFFLINE_MODE", Value: "1"},
 			corev1.EnvVar{Name: "BLOODRAVEN_RESTORE_EXECUTION_LOCK", Value: "1"},
 		)
+		settingsEnv, err := restoreSettingsEnv(ctx, fg, targetSite, false, false)
+		if err != nil {
+			return nil, err
+		}
+		extraEnv = append(extraEnv, settingsEnv...)
 	} else {
 		extraEnv = append(extraEnv,
 			corev1.EnvVar{Name: "BLOODRAVEN_DROP_SCHEMAS", Value: schema},

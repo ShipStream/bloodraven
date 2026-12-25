@@ -1227,8 +1227,12 @@ type TopologyManager struct {
 	// detachedWork counts the other goroutines Run's polls start that can
 	// write and outlive the poll: a bootstrap (clone, replication setup,
 	// keyring hold release) and the background load of the server_uuid
-	// history. joinWork waits for it.
+	// history. joinWork waits for it. So does the work a restore starts
+	// (startRedoLogEnable), which a retired manager refuses.
 	detachedWork sync.WaitGroup
+	// redoLogEnable cancels the wait for the ALTER INSTANCE ENABLE INNODB
+	// REDO_LOG that runs now, nil when none does. Protected by mu.
+	redoLogEnable context.CancelFunc
 	// cloneRecipient serializes a bootstrap's work on its recipient with
 	// the resolution of an emergency promotion attempt naming that site
 	// (clone_recipient_guard.go). Its own mutex; never taken under mu.
