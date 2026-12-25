@@ -443,8 +443,12 @@ func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestore(ctx context.Conte
 		// So is its fence, by the rest of this pass
 		// (reconcileRestoreOfflineFence), whose write starts the next one:
 		// whether the previous run may have changed the server's settings,
-		// which its release puts back, shows in that run's status only.
-		if fg.Status.RestoreOfflineFence != nil && !restoreOfflineFenceWanted(fg) {
+		// which its release puts back, shows in that run's status only. A
+		// fence on another site does not hold the new run here: that site may
+		// be a former primary that never comes back. A full-instance run
+		// still waits for it in Preflight.
+		if q, active := fg.Status.RestoreOfflineFence, fg.Status.ActiveSite; q != nil && !restoreOfflineFenceWanted(fg) &&
+			(active == "" || q.Site == active) {
 			return 0, nil
 		}
 		if r.refuseInPlaceBeforeInitRestore(ctx, fg) {
@@ -561,13 +565,15 @@ func (r *MysqlFailoverGroupReconciler) refuseInPlaceBeforeInitRestore(ctx contex
 // inPlaceBeforeInitRestore reports whether an in-place restore that was
 // admitted before the group's initFromBackup restore succeeded has to end
 // first, with its fence and its reclone queue: a new bootstrap Job would load
-// into the same server. A bootstrap Job that runs already goes first.
+// into the same server. So does the repair or acceptance of a dataset that
+// one damaged. A bootstrap Job that runs already goes first.
 func inPlaceBeforeInitRestore(fg *v1beta1.MysqlFailoverGroup) bool {
 	if !restoreInFlight(fg) || fg.Status.Restore != nil && fg.Status.Restore.Phase == v1beta1.BackupPhaseRunning {
 		return false
 	}
 	rip, q := fg.Status.RestoreInPlace, fg.Status.RestoreReclones
-	return rip != nil && rip.Phase != "" && !inPlaceRestoreTerminal(rip) ||
+	return fg.Status.RestoreDamage != nil ||
+		rip != nil && rip.Phase != "" && !inPlaceRestoreTerminal(rip) ||
 		fg.Status.RestoreOfflineFence != nil && !restoreOfflineFenceWanted(fg) ||
 		q != nil && q.Phase == v1beta1.RestoreReclonesArmed
 }

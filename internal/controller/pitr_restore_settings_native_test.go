@@ -83,6 +83,7 @@ func TestPITRNativeRestoreSettings(t *testing.T) {
 	}
 
 	// A Job killed mid-replay.
+	lagNativeWait(t, "the server to be up long enough for a relaxed replay", time.Minute, func() bool { return n.uptime() > 4 })
 	n.freshTarget()
 	open := n.closeGate()
 	job := n.startJob("killed")
@@ -142,6 +143,7 @@ func TestPITRNativeRestoreSettings(t *testing.T) {
 	}
 
 	// A restore that succeeds.
+	lagNativeWait(t, "the server to be up long enough for a relaxed replay", time.Minute, func() bool { return n.uptime() > 4 })
 	n.freshTarget()
 	n.recordBinlogIO()
 	job = n.startJob("succeeds")

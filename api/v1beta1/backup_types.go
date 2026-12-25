@@ -1699,6 +1699,12 @@ type RestoreStatus struct {
 	// +optional
 	TargetSite string `json:"targetSite,omitempty"`
 
+	// TargetServerUUID is the `server_uuid` of the MySQL server the restore
+	// Job was created to load. The restore succeeds only while TargetSite
+	// runs that server.
+	// +optional
+	TargetServerUUID string `json:"targetServerUUID,omitempty"`
+
 	// StartTime is when the restore Job was created.
 	// +optional
 	StartTime *metav1.Time `json:"startTime,omitempty"`

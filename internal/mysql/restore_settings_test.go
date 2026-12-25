@@ -233,6 +233,7 @@ func TestEnableRedoLog(t *testing.T) {
 			if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) || len(tc.server.writes) != tc.writes {
 				t.Fatalf("err = %v, want %q; statements %q", err, tc.err, tc.server.writes)
 			}
+			tc.server.switching = 0
 			if on, err := c.RedoLogEnabled(context.Background()); err != nil || on != (tc.err == "") {
 				t.Fatalf("enabled = %v, %v", on, err)
 			}
@@ -250,9 +251,12 @@ func TestEnableRedoLog(t *testing.T) {
 		{name: "an unknown value", server: &rsServer{redoLog: "maybe"}},
 		{name: "a refused statement", server: &rsServer{redoLog: "ON", fail: refuse(&mysqldriver.MySQLError{Number: 1227})}},
 		{name: "a lost connection", server: &rsServer{redoLog: "ON", fail: refuse(errors.New("i/o timeout"))}},
+		{name: "ON while a statement that switches it runs", server: &rsServer{redoLog: "ON", switching: 1}},
 	} {
 		if on, err := tc.server.checker(t).RedoLogEnabled(context.Background()); on != tc.on || (err == nil) != tc.on {
 			t.Errorf("%s: enabled = %v, err = %v; want enabled: %v", tc.name, on, err, tc.on)
+		} else if errors.Is(err, ErrRedoLogSwitching) != (tc.server.switching > 0) {
+			t.Errorf("%s: err = %v", tc.name, err)
 		}
 	}
 }

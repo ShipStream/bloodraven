@@ -1019,6 +1019,102 @@ func TestInitRestoreStaleCacheKeepsTheStoredRecord(t *testing.T) {
 	}
 }
 
+// A Job deleted while its recorded success waits for the settlement is not
+// run again: the settlement ends without it.
+func TestInitRestoreSettlesWithoutItsDeletedJob(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		server  string // what the target runs once the Job is gone
+		stale   bool   // the pass reads the group from before the record
+		deleted string // the stored phase when the Job goes
+		want    v1beta1.BackupPhase
+		retried bool
+	}{
+		{name: "the server it loaded", server: "server-a", deleted: "loaded", want: v1beta1.BackupPhaseSucceeded},
+		{name: "the server it loaded, from a stale cache", server: "server-a", stale: true, deleted: "loaded", want: v1beta1.BackupPhaseSucceeded},
+		{name: "another server", server: "server-b", deleted: "loaded", want: v1beta1.BackupPhaseFailed},
+		{name: "after it succeeded, from a stale cache", server: "server-a", stale: true, deleted: "succeeded", want: v1beta1.BackupPhaseSucceeded},
+		{name: "after it failed", server: "server-a", deleted: "failed", want: v1beta1.BackupPhaseRunning, retried: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var server atomic.Value
+			server.Store("server-a")
+			r, c, seed, job := initSettingsFixtureWith(t, func(tm *TopologyManager, seed *mockMySQL) {
+				tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: seed, uuid: func() (string, error) { return server.Load().(string), nil }}
+			})
+			if got := fetchGroup(t, c, "lion").Status.Restore.TargetServerUUID; got != "server-a" {
+				t.Fatalf("status.restore.targetServerUUID = %q", got)
+			}
+			stale := fetchGroup(t, c, "lion")
+			end := batchv1.JobComplete
+			switch tc.deleted {
+			case "loaded":
+				seed.settingsErr = errors.New("access denied")
+			case "failed":
+				end = batchv1.JobFailed
+			}
+			endRestoreJob(t, c, job, end)
+			stored, _ := stepInitRestore(t, r, c)
+			if stored.CompletionTime == nil || stored.TargetServerUUID != "server-a" {
+				t.Fatalf("stored = %+v", stored)
+			}
+			if err := c.Delete(ctx, job); err != nil {
+				t.Fatal(err)
+			}
+			if tc.deleted == "loaded" {
+				if rs, wait := stepInitRestore(t, r, c); rs.Phase != v1beta1.BackupPhaseRunning || wait == 0 || rs.CompletionTime == nil || rs.TargetServerUUID != "server-a" {
+					t.Fatalf("while the settings are not back: %+v, wait %v", rs, wait)
+				}
+				if _, again := restoreJobExists(t, c, job.Name); again {
+					t.Fatal("the load runs again while its record waits")
+				}
+			}
+			seed.settingsErr = nil
+			server.Store(tc.server)
+			seed.redoCapacityResets = nil
+			fg := fetchGroup(t, c, "lion")
+			if tc.stale {
+				fg = stale
+			}
+			if _, err := r.reconcileRestoreJob(ctx, fg); err != nil {
+				t.Fatal(err)
+			}
+			rs := fetchGroup(t, c, "lion").Status.Restore
+			if _, again := restoreJobExists(t, c, job.Name); again != tc.retried || rs.Phase != tc.want {
+				t.Fatalf("Job created again: %v, restore = %+v; want %s", again, rs, tc.want)
+			}
+			if tc.want == v1beta1.BackupPhaseSucceeded && !rs.CompletionTime.Equal(stored.CompletionTime) {
+				t.Fatalf("completionTime = %v, want the recorded %v", rs.CompletionTime, stored.CompletionTime)
+			}
+			if tc.deleted == "loaded" && tc.want == v1beta1.BackupPhaseSucceeded && !slices.Equal(seed.redoCapacityResets, []uint64{1 << 30}) {
+				t.Fatalf("redo log capacity undone from %d, want what the Job set", seed.redoCapacityResets)
+			}
+		})
+	}
+}
+
+// Without the Job nothing says that it left the server's commit syncing
+// alone, so a configured value that cannot be put back is an error.
+func TestLoadedInitRestoreJobCountsAsTuned(t *testing.T) {
+	fg := fgInitFromMysqlBackup()
+	fg.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseRunning, JobName: "job", JobUID: "uid", TargetSite: "iad", CompletionTime: ptrTime(time.Now())}
+	job := loadedInitRestoreJob(fg)
+	if job == nil || !jobTunesServer(job) || !initRestoreLoaded(fg.Status.Restore, job) {
+		t.Fatalf("job = %+v", job)
+	}
+	fg.Spec.MysqlConf = mysqlConf{"sync_binlog": "often"}
+	r, c := newReconciler(fg)
+	withFenceRunner(r, c, fg)
+	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", loadedInitRestoreJob(fg)); err == nil || !strings.Contains(err.Error(), "sync-binlog") {
+		t.Fatalf("err = %v, want it to name the value", err)
+	}
+	fg.Status.Restore.CompletionTime = nil
+	if loadedInitRestoreJob(fg) != nil {
+		t.Fatal("a Job that was deleted while it ran counts as loaded")
+	}
+}
+
 // A success that could not be stored is not acted on.
 func TestInitRestoreStoresTheVerdictBeforeAnythingElse(t *testing.T) {
 	r, c, seed, job := initSettingsFixture(t)
@@ -1191,6 +1287,7 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 		noManager bool
 		gone      bool // the seed's Deployment
 		succeeded bool
+		untouched bool   // no statement is sent
 		held      string // the reason, "" for replaced
 	}{
 		{name: "on"},
@@ -1203,6 +1300,8 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 			prepare: func(_ *TopologyManager, m *mockMySQL) {
 				m.redoLogOff, m.onEnableRedoLog = true, func(context.Context) error { return mysql.ErrRedoLogSwitching }
 			}},
+		{name: "on, but a statement that switches it still runs", held: errRedoLogEnabling.Error(),
+			prepare: func(_ *TopologyManager, m *mockMySQL) { m.redoLogErr = mysql.ErrRedoLogSwitching }},
 		{name: "being turned on, and the server is too busy to answer", held: "i/o timeout",
 			prepare: func(tm *TopologyManager, m *mockMySQL) {
 				m.onEnableRedoLog = never
@@ -1215,6 +1314,19 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 			prepare: func(_ *TopologyManager, m *mockMySQL) {
 				m.redoLogErr = &mysqldriver.MySQLError{Number: 1040, Message: "Too many connections"}
 			}},
+		{name: "the server never let the operator in without TLS", prepare: func(_ *TopologyManager, m *mockMySQL) {
+			m.redoLogErr = &mysqldriver.MySQLError{Number: 3159, Message: "Connections using insecure transport are prohibited while --require_secure_transport=ON."}
+		}},
+		{name: "another server than the one loaded", untouched: true, prepare: func(tm *TopologyManager, m *mockMySQL) {
+			m.redoLogOff = true
+			tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: m, uuid: func() (string, error) { return "server-b", nil }}
+		}},
+		{name: "a server that refuses to say which one it is", untouched: true, held: "1040", prepare: func(tm *TopologyManager, m *mockMySQL) {
+			m.redoLogOff = true
+			tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: m, uuid: func() (string, error) {
+				return "", &mysqldriver.MySQLError{Number: 1040, Message: "Too many connections"}
+			}}
+		}},
 		{name: "no answer", prepare: func(_ *TopologyManager, m *mockMySQL) { m.redoLogErr = errors.New("connection refused") }},
 		{name: "no manager yet", noManager: true, held: errNoTopologyManager.Error()},
 		{name: "a missing Deployment is created", noManager: true, gone: true},
@@ -1251,7 +1363,7 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 			if err := c.Update(ctx, live); err != nil {
 				t.Fatal(err)
 			}
-			live.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseFailed, JobName: "restore", TargetSite: "iad"}
+			live.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseFailed, JobName: "restore", TargetSite: "iad", TargetServerUUID: "server-a"}
 			if tc.succeeded {
 				live.Status.Restore.Phase = v1beta1.BackupPhaseSucceeded
 			}
@@ -1277,6 +1389,9 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 			}
 			if deployment("pdx").Spec.Template.Spec.Containers[0].Image != "mysql:9.7.1" {
 				t.Fatal("the other site does not follow the spec")
+			}
+			if tc.untouched && mocks["iad"].redoLogEnables != 0 {
+				t.Fatal("the redo log was switched")
 			}
 		})
 	}
@@ -1753,9 +1868,10 @@ func TestAdmittedInPlaceRestoreGoesBeforeTheNextBootstrapJob(t *testing.T) {
 	off := false
 	full := &v1beta1.RestoreScope{Type: v1beta1.RestoreScopeFull}
 	for _, tc := range []struct {
-		name  string
-		set   func(*v1beta1.MysqlFailoverGroup)
-		waits bool
+		name    string
+		set     func(*v1beta1.MysqlFailoverGroup)
+		waits   bool
+		repairs bool // the new confirm's run starts
 	}{
 		{name: "none", set: func(*v1beta1.MysqlFailoverGroup) {}},
 		{name: "in Preflight", waits: true, set: func(fg *v1beta1.MysqlFailoverGroup) {
@@ -1767,6 +1883,14 @@ func TestAdmittedInPlaceRestoreGoesBeforeTheNextBootstrapJob(t *testing.T) {
 				ConfirmTokenUsed: fg.Spec.RestoreInPlace.Confirm, Scope: full}
 			fg.Status.RestoreOfflineFence = &v1beta1.RestoreOfflineFenceStatus{Site: "iad", RunID: "run-1", ConfirmToken: fg.Spec.RestoreInPlace.Confirm, PriorOfflineMode: &off}
 		}},
+		{name: "ended with a damaged dataset", waits: true, set: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Status.RestoreInPlace = &v1beta1.RestoreInPlaceStatus{Phase: v1beta1.RestoreInPlaceFailed, RunID: "run-1", TargetSite: "iad",
+				ConfirmTokenUsed: "2026-04-16T14:00:00Z", Scope: full, JobName: "job"}
+			fg.Status.RestoreDamage = &v1beta1.RestoreDamageStatus{Site: "iad", OriginRunID: "run-1", Since: metav1.Now()}
+			fg.Status.RestoreOfflineFence = &v1beta1.RestoreOfflineFenceStatus{Site: "iad", RunID: "run-1", ConfirmToken: "2026-04-16T14:00:00Z", PriorOfflineMode: &off, PriorEventScheduler: "ON"}
+			fg.Status.RestoreReclones = &v1beta1.RestoreReclonesStatus{Phase: v1beta1.RestoreReclonesHeld, Pending: []string{"pdx"}, ConfirmToken: "2026-04-16T14:00:00Z"}
+			fg.Spec.RestoreInPlace.LoadOptions = nil // the repair
+		}, repairs: true},
 		{name: "ended", set: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Status.RestoreInPlace = &v1beta1.RestoreInPlaceStatus{Phase: v1beta1.RestoreInPlaceSucceeded, RunID: "run-1", TargetSite: "iad",
 				ConfirmTokenUsed: fg.Spec.RestoreInPlace.Confirm, Scope: full}
@@ -1788,6 +1912,72 @@ func TestAdmittedInPlaceRestoreGoesBeforeTheNextBootstrapJob(t *testing.T) {
 			}
 			if _, created := restoreJobExists(t, c, restoreJobName("lion", "iad")); created == tc.waits {
 				t.Fatalf("bootstrap Job created: %v; restore %+v, in place %+v", created, fetchGroup(t, c, "lion").Status.Restore, fetchGroup(t, c, "lion").Status.RestoreInPlace)
+			}
+			if st := fetchGroup(t, c, "lion").Status.RestoreInPlace; tc.repairs && (st.Phase != v1beta1.RestoreInPlacePreflight || st.RunConfirm != fg.Spec.RestoreInPlace.Confirm) {
+				t.Fatalf("status.restoreInPlace = %+v, want the repair", st)
+			}
+		})
+	}
+}
+
+// A bootstrap Job that runs already is observed, whatever is damaged.
+func TestRunningBootstrapIsObservedBesideRestoreDamage(t *testing.T) {
+	fg := fgInitFromMysqlBackup()
+	fg.Status.RestoreDamage = &v1beta1.RestoreDamageStatus{Site: "iad", OriginRunID: "run-1", Since: metav1.Now()}
+	for phase, first := range map[v1beta1.BackupPhase]bool{v1beta1.BackupPhaseRunning: false, v1beta1.BackupPhasePending: true, v1beta1.BackupPhaseFailed: true, v1beta1.BackupPhaseSucceeded: false} {
+		fg.Status.Restore = &v1beta1.RestoreStatus{Phase: phase}
+		if got := inPlaceBeforeInitRestore(fg); got != first {
+			t.Errorf("bootstrap %s: the in-place restore goes first: %v, want %v", phase, got, first)
+		}
+	}
+}
+
+// A fence on a former primary that is gone does not hold a restore of one
+// schema on the new one, and its release still puts back what its run changed.
+func TestRearmingElsewhereDoesNotWaitForAnUnreachableFence(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct{ name, schema, message string }{
+		{name: "single schema", schema: "orders"},
+		{name: "full instance", message: "fence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fg := fgInPlaceRestore(tc.schema)
+			off := false
+			previous := fg.Spec.RestoreInPlace.Confirm
+			fg.Status.ActiveSite = "pdx"
+			fg.Status.Sites[0].State, fg.Status.Sites[1].State = v1beta1.SiteStateUnreachable, v1beta1.SiteStateWritable
+			fg.Status.RestoreInPlace = &v1beta1.RestoreInPlaceStatus{Phase: v1beta1.RestoreInPlaceSucceeded, TargetSite: "iad", JobName: "job", RunID: "run-1",
+				Scope: &v1beta1.RestoreScope{Type: v1beta1.RestoreScopeFull}, ConfirmTokenUsed: previous}
+			fg.Status.RestoreOfflineFence = &v1beta1.RestoreOfflineFenceStatus{Site: "iad", ConfirmToken: previous, RunID: "run-1",
+				PriorOfflineMode: &off, PriorEventScheduler: "ON", SessionsEvicted: true}
+			fg.Spec.RestoreInPlace.Confirm = "2026-04-18T14:00:00Z"
+			r, c := newReconciler(fg, succeededSeedBackup(), operatorCredsSecret(), primaryReadyDeployment("lion", "pdx"))
+			r.Recorder = record.NewFakeRecorder(50)
+			_, mocks := withFenceRunner(r, c, fg)
+			former := mocks["iad"]
+			former.offlineMode, former.fenceErr = true, errors.New("i/o timeout")
+			for range 3 {
+				if _, err := r.reconcileInPlaceRestore(ctx, fg); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.reconcileRestoreOfflineFence(ctx, fg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st := fg.Status.RestoreInPlace
+			if st.RunConfirm != fg.Spec.RestoreInPlace.Confirm || fg.Status.RestoreOfflineFence == nil {
+				t.Fatalf("restore = %+v, fence %+v; want the new run, and the old fence", st, fg.Status.RestoreOfflineFence)
+			}
+			if waits := st.Phase == v1beta1.RestoreInPlacePreflight; waits != (tc.schema == "") || !strings.Contains(st.Message, tc.message) {
+				t.Fatalf("restore = %+v", st)
+			}
+			// The former primary is back.
+			former.fenceErr, former.settingsWanted = nil, nil
+			if _, err := r.reconcileRestoreOfflineFence(ctx, fg); err != nil {
+				t.Fatal(err)
+			}
+			if fg.Status.RestoreOfflineFence != nil || former.offlineMode || len(former.settingsWanted) != 1 {
+				t.Fatalf("fence %+v, settings put back %d times, want once", fg.Status.RestoreOfflineFence, len(former.settingsWanted))
 			}
 		})
 	}

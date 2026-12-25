@@ -9979,6 +9979,12 @@ spec:
                     description: StartTime is when the restore Job was created.
                     format: date-time
                     type: string
+                  targetServerUUID:
+                    description: |-
+                      TargetServerUUID is the `server_uuid` of the MySQL server the restore
+                      Job was created to load. The restore succeeds only while TargetSite
+                      runs that server.
+                    type: string
                   targetSite:
                     description: TargetSite is the site name whose MySQL instance
                       is being populated.
@@ -21152,6 +21158,12 @@ spec:
                   startTime:
                     description: StartTime is when the restore Job was created.
                     format: date-time
+                    type: string
+                  targetServerUUID:
+                    description: |-
+                      TargetServerUUID is the `server_uuid` of the MySQL server the restore
+                      Job was created to load. The restore succeeds only while TargetSite
+                      runs that server.
                     type: string
                   targetSite:
                     description: TargetSite is the site name whose MySQL instance

@@ -439,6 +439,9 @@ func (tm *TopologyManager) EnsureRedoLogEnabled(ctx context.Context, site string
 		return errRestoreSettingsUnsupported
 	}
 	on, err := withMySQLSafetyTimeoutValue(ctx, k.RedoLogEnabled)
+	if errors.Is(err, mysql.ErrRedoLogSwitching) {
+		return errRedoLogEnabling
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", errRedoLogUnread, err)
 	}
@@ -662,20 +665,40 @@ func (r *MysqlFailoverGroupReconciler) redoLogOffLoadRunning(ctx context.Context
 // not back on. A mysqld that does not stop in time then loses the data
 // directory. It turns the log back on; the caller has established that no
 // load runs. A server that does not answer is not held: replacing its pod may
-// be the repair.
+// be the repair. Nor is one that the restore did not load, which is not the
+// operator's to change here.
 func (r *MysqlFailoverGroupReconciler) redoLogHoldsSeed(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string) string {
 	if r.Runner == nil || !restoreInFlight(fg) || fg.Status.Restore == nil || fg.Status.Restore.TargetSite != site {
 		return ""
 	}
 	tm, err := r.Runner.restoreFenceManager(client.ObjectKeyFromObject(fg))
 	if err == nil {
-		err = tm.EnsureRedoLogEnabled(ctx, site, redoLogEnableGrace)
+		other, uuidErr := r.restoreTargetReplaced(ctx, fg, fg.Status.Restore.TargetServerUUID, site)
+		if other != "" {
+			return ""
+		}
+		if uuidErr != nil {
+			err = fmt.Errorf("%w: %w", errRedoLogUnread, uuidErr)
+		} else {
+			err = tm.EnsureRedoLogEnabled(ctx, site, redoLogEnableGrace)
+		}
 	}
-	var refused *mysqldriver.MySQLError
-	if err == nil || errors.Is(err, errRedoLogUnread) && !errors.As(err, &refused) && !tm.redoLogEnableRunning() {
+	if err == nil || errors.Is(err, errRedoLogUnread) && !mysqlAnswered(err) && !tm.redoLogEnableRunning() {
 		return ""
 	}
 	return err.Error()
+}
+
+// secureTransportRequiredCode is MySQL's answer to a login without TLS under
+// require_secure_transport.
+const secureTransportRequiredCode = 3159
+
+// mysqlAnswered reports whether err came from a server that may have served
+// the operator before. One that refuses every login without TLS has not: no
+// restore Job can have loaded it, and it takes a new pod to correct it.
+func mysqlAnswered(err error) bool {
+	var refused *mysqldriver.MySQLError
+	return errors.As(err, &refused) && refused.Number != secureTransportRequiredCode
 }
 
 // redoLogEnableRunning reports whether a startRedoLogEnable has no outcome yet.
@@ -721,12 +744,13 @@ func (r *MysqlFailoverGroupReconciler) settleInitRestoreSettings(ctx context.Con
 	}
 	// Another server is not changed. The check after the settings read back
 	// covers one that replaced the target meanwhile.
-	lost, err = r.restoreTargetReplaced(ctx, fg, job, site)
+	loaded := job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation]
+	lost, err = r.restoreTargetReplaced(ctx, fg, loaded, site)
 	if err == nil && lost == "" {
 		err = r.ensureInitRestoreSettings(ctx, fg, site, job)
 	}
 	if err == nil && lost == "" {
-		lost, err = r.restoreTargetReplaced(ctx, fg, job, site)
+		lost, err = r.restoreTargetReplaced(ctx, fg, loaded, site)
 	}
 	if lost != "" {
 		return 0, lost, nil
@@ -763,7 +787,7 @@ func (r *MysqlFailoverGroupReconciler) putBackAfterFailedInitRestore(ctx context
 	if r.Runner == nil {
 		return nil
 	}
-	if lost, err := r.restoreTargetReplaced(ctx, fg, job, site); lost != "" || err != nil {
+	if lost, err := r.restoreTargetReplaced(ctx, fg, job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation], site); lost != "" || err != nil {
 		return err
 	}
 	return r.ensureInitRestoreSettings(ctx, fg, site, job)
@@ -791,11 +815,10 @@ func (r *TopologyManagerRunner) restoreTargetServerUUID(ctx context.Context, nn 
 }
 
 // restoreTargetReplaced says that site now runs another server than the one
-// job was created to load, "" when it is the same one. A new data directory
-// comes with a new server_uuid, so the certified load is not in it. A Job
-// that records no server_uuid is not checked.
-func (r *MysqlFailoverGroupReconciler) restoreTargetReplaced(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site string) (string, error) {
-	loaded := job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation]
+// with server_uuid loaded, which a restore Job was created to load, "" when
+// it is the same one. A new data directory comes with a new server_uuid, so
+// the certified load is not in it. An unrecorded one ("") is not checked.
+func (r *MysqlFailoverGroupReconciler) restoreTargetReplaced(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, loaded, site string) (string, error) {
 	if loaded == "" {
 		return "", nil
 	}
@@ -895,6 +918,7 @@ func (r *MysqlFailoverGroupReconciler) noteInitRestoreWaiting(ctx context.Contex
 	}
 	next.Phase, next.JobName, next.JobUID = v1beta1.BackupPhaseRunning, job.Name, string(job.UID)
 	next.TargetSite, next.Message = site, msg
+	next.TargetServerUUID = job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation]
 	if next.StartTime == nil {
 		now := metav1.Now()
 		next.StartTime = &now
@@ -1118,6 +1142,11 @@ func (r *MysqlFailoverGroupReconciler) warnRestoreSettings(fg *v1beta1.MysqlFail
 func inPlaceRestoreMayHaveLoaded(fg *v1beta1.MysqlFailoverGroup) bool {
 	rip := fg.Status.RestoreInPlace
 	if rip == nil || rip.JobName != "" || rip.JobCreating {
+		return true
+	}
+	// The status is a later run's, on another site: what the fence's own run
+	// did is not known any more.
+	if q := fg.Status.RestoreOfflineFence; q != nil && (!inPlaceRestoreTerminal(rip) || rip.TargetSite != q.Site) {
 		return true
 	}
 	// An earlier restore damaged the dataset, and this one was to repair it.

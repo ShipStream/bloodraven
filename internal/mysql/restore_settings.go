@@ -39,7 +39,9 @@ type RestoreSettingsKeeper interface {
 	ResetRedoLogCapacity(ctx context.Context, raised uint64) (bool, error)
 	// RedoLogEnabled reports whether InnoDB writes its redo log. A restore
 	// Job turns it off for the load of a new server. A server without the
-	// status variable cannot turn it off, and counts as enabled.
+	// status variable cannot turn it off, and counts as enabled. While a
+	// session switches it, whoever sent the statement, the answer would not
+	// last, and the error is ErrRedoLogSwitching.
 	RedoLogEnabled(ctx context.Context) (bool, error)
 	// EnableRedoLog turns InnoDB's redo log back on and reads it back. The
 	// server first writes out what it holds in memory, which can take
@@ -181,7 +183,23 @@ func restoreSettingsChanges(before, after liveRestoreSettings) []string {
 }
 
 func (m *checker) RedoLogEnabled(ctx context.Context) (bool, error) {
+	// Before the state is read: a statement that ends in between has taken
+	// effect by then.
+	if err := redoLogNotSwitching(ctx, m.db); err != nil {
+		return false, err
+	}
 	return redoLogEnabled(ctx, m.db)
+}
+
+func redoLogNotSwitching(ctx context.Context, db *sql.DB) error {
+	var switching int
+	if err := db.QueryRowContext(ctx, redoLogSwitchQuery).Scan(&switching); err != nil {
+		return fmt.Errorf("list the sessions switching the InnoDB redo log: %w", err)
+	}
+	if switching > 0 {
+		return ErrRedoLogSwitching
+	}
+	return nil
 }
 
 func redoLogEnabled(ctx context.Context, db *sql.DB) (bool, error) {
@@ -206,12 +224,8 @@ func redoLogEnabled(ctx context.Context, db *sql.DB) (bool, error) {
 // EnableRedoLog runs on the clone pool, which has no read deadline. The
 // statement is never binary logged, and super_read_only does not refuse it.
 func (m *checker) EnableRedoLog(ctx context.Context) error {
-	var switching int
-	if err := m.cloneDB.QueryRowContext(ctx, redoLogSwitchQuery).Scan(&switching); err != nil {
-		return fmt.Errorf("list the sessions switching the InnoDB redo log: %w", err)
-	}
-	if switching > 0 {
-		return ErrRedoLogSwitching
+	if err := redoLogNotSwitching(ctx, m.cloneDB); err != nil {
+		return err
 	}
 	if _, err := m.cloneDB.ExecContext(ctx, enableRedoLogStatement); err != nil {
 		return fmt.Errorf("%s: %w", enableRedoLogStatement, err)

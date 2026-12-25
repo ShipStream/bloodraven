@@ -609,7 +609,22 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 		if !apierrors.IsNotFound(err) {
 			return 0, fmt.Errorf("get restore job: %w", err)
 		}
-		return r.createRestoreJob(ctx, fg, target, ready, wait, refuse)
+		// A missing Job means that the restore is to be run (again), unless
+		// it has done its work: the stored status says so, the cache may not.
+		live := fg.DeepCopy()
+		if ok, err := r.readLiveGroup(ctx, live); !ok || err != nil {
+			return 0, err
+		}
+		if initRestoreSucceeded(live) {
+			*fg = *live
+			return 0, nil
+		}
+		loaded := loadedInitRestoreJob(live)
+		if loaded == nil {
+			return r.createRestoreJob(ctx, fg, target, ready, wait, refuse)
+		}
+		*fg = *live
+		job, targetSite = *loaded, fg.Status.Restore.TargetSite
 	}
 
 	// Observe the Job.
@@ -628,14 +643,9 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 		// The cache may lag behind the record an earlier pass stored, and
 		// the pod that certified it may be gone: ask the API server before
 		// the Job is judged (again).
-		var live v1beta1.MysqlFailoverGroup
-		if err := r.restoreHoldReader().Get(ctx, client.ObjectKeyFromObject(fg), &live); err != nil {
-			return 0, client.IgnoreNotFound(err)
+		if ok, err := r.readLiveGroup(ctx, fg); !ok || err != nil {
+			return 0, err
 		}
-		if live.UID != fg.UID {
-			return 0, nil
-		}
-		*fg = live
 		if initRestoreSucceeded(fg) {
 			return 0, nil
 		}
@@ -699,13 +709,14 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	}
 
 	rs := &v1beta1.RestoreStatus{
-		Phase:          phase,
-		JobName:        job.Name,
-		JobUID:         string(job.UID),
-		TargetSite:     targetSite,
-		StartTime:      job.Status.StartTime,
-		CompletionTime: &now,
-		Message:        message,
+		Phase:            phase,
+		JobName:          job.Name,
+		JobUID:           string(job.UID),
+		TargetSite:       targetSite,
+		TargetServerUUID: job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
+		StartTime:        job.Status.StartTime,
+		CompletionTime:   &now,
+		Message:          message,
 	}
 	applyRestoreMetadataToStatus(rs, meta)
 	if phase == v1beta1.BackupPhaseFailed {
@@ -762,13 +773,14 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 // which keeps the group out of service. It reports whether it is stored.
 func (r *MysqlFailoverGroupReconciler) recordInitRestoreLoaded(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site string, meta restoreCompletionMetadata, at metav1.Time) bool {
 	next := &v1beta1.RestoreStatus{
-		Phase:          v1beta1.BackupPhaseRunning,
-		JobName:        job.Name,
-		JobUID:         string(job.UID),
-		TargetSite:     site,
-		StartTime:      job.Status.StartTime,
-		CompletionTime: &at,
-		Message:        "the restore Job succeeded; checking its target",
+		Phase:            v1beta1.BackupPhaseRunning,
+		JobName:          job.Name,
+		JobUID:           string(job.UID),
+		TargetSite:       site,
+		TargetServerUUID: job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
+		StartTime:        job.Status.StartTime,
+		CompletionTime:   &at,
+		Message:          "the restore Job succeeded; checking its target",
 	}
 	if prev := fg.Status.Restore; next.StartTime == nil && prev != nil {
 		next.StartTime = prev.StartTime
@@ -778,6 +790,41 @@ func (r *MysqlFailoverGroupReconciler) recordInitRestoreLoaded(ctx context.Conte
 	}
 	applyRestoreMetadataToStatus(next, meta)
 	return r.setRestoreStatus(ctx, fg, next)
+}
+
+// readLiveGroup replaces fg by the group the API server stores, and reports
+// false when that is gone or another one of the same name.
+func (r *MysqlFailoverGroupReconciler) readLiveGroup(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (bool, error) {
+	var live v1beta1.MysqlFailoverGroup
+	if err := r.restoreHoldReader().Get(ctx, client.ObjectKeyFromObject(fg), &live); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if live.UID != fg.UID {
+		return false, nil
+	}
+	*fg = live
+	return true, nil
+}
+
+// loadedInitRestoreJob stands in for a Job that was deleted after its success
+// was recorded (recordInitRestoreLoaded) and before its target was settled,
+// nil when fg records none. The load is done and certified, so it is settled
+// from the record, never run again. What the Job tuned is not recorded: it
+// counts as tuned, with the redo log capacity it would raise now.
+func loadedInitRestoreJob(fg *v1beta1.MysqlFailoverGroup) *batchv1.Job {
+	rs := fg.Status.Restore
+	if rs == nil || rs.Phase != v1beta1.BackupPhaseRunning || rs.CompletionTime == nil || rs.JobName == "" {
+		return nil
+	}
+	job := &batchv1.Job{}
+	job.Namespace, job.Name, job.UID = fg.Namespace, rs.JobName, types.UID(rs.JobUID)
+	job.Annotations = map[string]string{v1beta1.RestoreTargetServerUUIDAnnotation: rs.TargetServerUUID}
+	job.Spec.Template.Spec.Containers = []corev1.Container{{Env: []corev1.EnvVar{{
+		Name: restoreSettingsEnvName, Value: fmt.Sprintf(`{"redoCapacityBytes":%d}`, raisedRedoLogCapacity(fg, rs.TargetSite, nil)),
+	}}}}
+	job.Status.StartTime = rs.StartTime
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	return job
 }
 
 // initRestoreLoaded reports whether rs is recordInitRestoreLoaded's record of
@@ -908,12 +955,13 @@ func (r *MysqlFailoverGroupReconciler) createRestoreJob(ctx context.Context, fg 
 	}
 	now := metav1.Now()
 	running := &v1beta1.RestoreStatus{
-		Phase:      v1beta1.BackupPhaseRunning,
-		JobName:    built.Name,
-		JobUID:     string(built.UID),
-		TargetSite: targetSite,
-		StartTime:  &now,
-		Message:    "restore Job created",
+		Phase:            v1beta1.BackupPhaseRunning,
+		JobName:          built.Name,
+		JobUID:           string(built.UID),
+		TargetSite:       targetSite,
+		TargetServerUUID: built.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
+		StartTime:        &now,
+		Message:          "restore Job created",
 	}
 	applyRestoreMetadataToStatus(running, sourceMeta)
 	r.setRestoreStatus(ctx, fg, running)

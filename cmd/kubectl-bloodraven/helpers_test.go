@@ -347,9 +347,6 @@ func TestPrintGroupStatus_ShowsRollout(t *testing.T) {
 	}
 }
 
-// TestPrintGroupStatus_EmptyActiveRendersDash verifies the "-"
-// fallback so a freshly-deployed group with no active site doesn't
-// produce a confusing blank row mid-table.
 // A Running restore has a completionTime once its load is done, while the
 // group is still out of service.
 func TestPrintRestore_CompletedOnlyWhenTerminal(t *testing.T) {
@@ -367,6 +364,9 @@ func TestPrintRestore_CompletedOnlyWhenTerminal(t *testing.T) {
 	}
 }
 
+// TestPrintGroupStatus_EmptyActiveRendersDash verifies the "-"
+// fallback so a freshly-deployed group with no active site doesn't
+// produce a confusing blank row mid-table.
 func TestPrintGroupStatus_EmptyActiveRendersDash(t *testing.T) {
 	fg := &v1beta1.MysqlFailoverGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "fresh", Namespace: "default"},
