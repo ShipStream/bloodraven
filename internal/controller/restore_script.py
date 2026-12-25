@@ -1327,8 +1327,12 @@ _REDO_LEFT = "cannot put the redo log capacity back; the operator does"
 # The server rounds the redo log capacity down to whole MiB.
 _REDO_UNIT = 1024 * 1024
 # The server's start time is its clock less Uptime, read apart, so it can
-# differ by a second or two within one boot.
+# differ by a second or two within one boot, if a sample took no longer than
+# _BOOT_SAMPLE_SECONDS.
 _BOOT_TOLERANCE = 2
+_BOOT_SAMPLE_SECONDS = 1
+_BOOT_TRIES = 3  # before the replay, which can also run with full syncing
+_BOOT_PROOF_SECONDS = 60  # after it, when no proof costs the whole restore
 _CLOCK_DRIFT = 0.001
 
 
@@ -1372,13 +1376,23 @@ def _global_status(session, name):
     return None if row is None or row[1] is None else str(row[1]).strip()
 
 
+class _SlowSample(RuntimeError):
+    pass
+
+
 def _server_boot(session):
-    """(server_uuid, start time in Unix seconds, uptime) of the server."""
+    """((server_uuid, start time in Unix seconds, uptime), begin, end): the
+    server's boot, and when it was read on this process's clock. Raises on a
+    sample that took too long to compare."""
+    begin = time.monotonic()
     uptime = _global_status(session, "Uptime")
     row = session.run_sql("SELECT @@server_uuid, UNIX_TIMESTAMP()").fetch_one()
     if not uptime or row is None or not row[0] or row[1] is None:
         raise RuntimeError("the server does not report its server_uuid and uptime")
-    return str(row[0]).strip().lower(), int(row[1]) - int(uptime), int(uptime)
+    end = time.monotonic()
+    if end - begin > _BOOT_SAMPLE_SECONDS:
+        raise _SlowSample("reading them took {:.1f}s, more than {}s".format(end - begin, _BOOT_SAMPLE_SECONDS))
+    return (str(row[0]).strip().lower(), int(row[1]) - int(uptime), int(uptime)), begin, end
 
 
 def _redo_log_enabled(session):
@@ -1406,7 +1420,7 @@ class _ServerSettings:
     def __init__(self, doc, conn):
         self.doc = doc
         self.conn = conn
-        self.redo_before = None  # the capacity before the raise; None = never touch it
+        self.redo_pending = False  # the redo log may be left raised
         self.boot = None  # set while a relaxed replay needs its proof
         self.boot_read = 0.0  # when boot was read, on this process's clock
         self.sync_pending = False  # a sync setting may be left to put back
@@ -1417,7 +1431,8 @@ class _ServerSettings:
         if not want:
             return
         try:
-            have = self.redo_before = _read_global(session, _REDO_SETTING)
+            have = _read_global(session, _REDO_SETTING)
+            self.redo_pending = True
             if have >= want:
                 print("BLOODRAVEN_RESTORE_REDO_CAPACITY_KEPT bytes={}".format(have), flush=True)
                 return
@@ -1477,8 +1492,13 @@ class _ServerSettings:
             return
         self.sync_pending = True
         try:
-            boot = _server_boot(session)
-            since = time.monotonic()
+            for left in reversed(range(_BOOT_TRIES)):
+                try:
+                    boot, _, since = _server_boot(session)
+                    break
+                except _SlowSample:
+                    if not left:
+                        raise
             # verify_same_boot could miss a restart this soon after a start.
             _require(boot[2] > _BOOT_TOLERANCE, "the server started only {}s ago".format(boot[2]))
             # Also proves, before anything depends on it, that this account
@@ -1509,23 +1529,24 @@ class _ServerSettings:
 
     def _ensure_redo(self, session):
         """Only a raise is undone: this run's, or the same one left by a
-        killed attempt. The server shrinks the log in the background."""
+        killed attempt. Any other value is somebody else's. The server
+        shrinks the log in the background."""
         raised = self.doc["redoCapacityBytes"] // _REDO_UNIT * _REDO_UNIT
         have = _read_global(session, _REDO_SETTING)
-        if have == self.redo_before and have != raised:
+        if have != raised:
             return
         want = self.doc["configured"][_REDO_SETTING]
         session.run_sql("SET GLOBAL {}={}".format(_REDO_SETTING, want))
         have = _read_global(session, _REDO_SETTING)
         if want == "DEFAULT":
-            ok = self.redo_before > raised or have < raised
+            ok = have != raised
         else:
             ok = have in (int(want), int(want) // _REDO_UNIT * _REDO_UNIT)
         if not ok:
             raise RuntimeError("{} reads {} after it was set to {}".format(_REDO_SETTING, have, want))
 
     def _pending(self):
-        return self.redo_off or self.sync_pending or self.redo_before is not None
+        return self.redo_off or self.sync_pending or self.redo_pending
 
     def put_back(self, session):
         """Set and read back the configured values, every one even if
@@ -1543,10 +1564,10 @@ class _ServerSettings:
                 except Exception as e:  # noqa: BLE001
                     errors.append(str(e))
             self.sync_pending = bool(errors)
-        if self.redo_before is not None:
+        if self.redo_pending:
             try:
                 self._ensure_redo(session)
-                self.redo_before = None
+                self.redo_pending = False
             except Exception as e:  # noqa: BLE001
                 _settings_warning(_REDO_LEFT, e)
         if errors:
@@ -1582,11 +1603,19 @@ class _ServerSettings:
         here: a clock step could make the start time of another boot match."""
         if self.boot is None:
             return
-        elapsed = time.monotonic() - self.boot_read
-        try:
-            uuid, started, uptime = _server_boot(session)
-        except Exception as e:  # noqa: BLE001
-            _fail("BLOODRAVEN_PITR_FAILED: cannot read the server's start time to prove the replay: {}".format(e))
+        deadline = time.monotonic() + _BOOT_PROOF_SECONDS
+        while True:
+            try:
+                session = session or mysqlsh.globals.shell.open_session(self.conn)
+                (uuid, started, uptime), read, _ = _server_boot(session)
+                break
+            except Exception as e:  # noqa: BLE001
+                if time.monotonic() >= deadline:
+                    _fail("BLOODRAVEN_PITR_FAILED: cannot prove that the server did not restart during the replay: {}".format(e))
+                if not isinstance(e, _SlowSample):
+                    session = None  # it may be gone
+            time.sleep(1)
+        elapsed = read - self.boot_read
         # The script and the server may run on nodes whose clocks drift apart.
         grown = uptime - self.boot[2] >= elapsed - _BOOT_TOLERANCE - elapsed * _CLOCK_DRIFT
         if uuid != self.boot[0] or abs(started - self.boot[1]) > _BOOT_TOLERANCE or not grown:

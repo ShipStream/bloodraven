@@ -33,6 +33,7 @@ class Server:
     opened = 0
     open_fails = set()  # the numbers of the sessions that cannot be opened
     on_sql = None
+    stalls = 0  # how many more boot samples take 3 s between their two reads
 S = Server
 log = []
 class ServerSession(Session):
@@ -57,6 +58,8 @@ class ServerSession(Session):
             return Result(None)
         if sql == 'SELECT @@server_uuid, UNIX_TIMESTAMP()':
             log.append('boot')
+            if S.stalls:
+                S.stalls -= 1; S.now += 3; S.tick += 3
             r = Result(None)
             r.fetch_one = lambda: (S.uuid, S.now)
             return r
@@ -100,6 +103,8 @@ def run(*a):
     S.now += 600; S.tick += 600
 g['_run_pitr_segments'] = run
 g['time'].monotonic = lambda: S.tick
+def sleep(s): S.now += s; S.tick += s
+g['time'].sleep = sleep
 g['_verify_pitr_result'] = lambda *a: (log.append('R6'), orig_r6(*a))[1]
 orig_verdict = g['_write_pitr_verdict']
 g['_write_pitr_verdict'] = lambda *a: (log.append('verdict'), orig_verdict(*a))
@@ -188,6 +193,30 @@ def on_sql(sql):
 S.on_sql = on_sql`, vars: "1/2/100"},
 		{name: "a server that just started is not relaxed", settings: syncOnly, hooks: `S.boot = S.now - 2; S.vars['innodb_flush_log_at_trx_commit']=2`,
 			log: settingsLog("load@100", "boot", "replay@1/2", "R6", "verdict"), vars: "1/2/100", out: "cannot prove a relaxed replay"},
+		{name: "a slow sample before the replay is repeated", settings: syncOnly, hooks: `S.stalls=1; S.vars['innodb_flush_log_at_trx_commit']=2`,
+			log: settingsLog("load@100", "boot", "boot", flushEngine, flushBinlog, "sync_binlog=0", "replay@0/2", "sync_binlog=1", flushEngine, flushBinlog, "R6", "boot", "verdict"), vars: "1/2/100"},
+		{name: "samples that stay slow: replayed with full syncing", settings: syncOnly, hooks: `S.stalls=-1; S.vars['innodb_flush_log_at_trx_commit']=2`,
+			vars: "1/2/100", out: "cannot prove a relaxed replay; replaying with the configured commit syncing: reading them took 3.0s"},
+		{name: "a slow last sample is repeated", settings: syncOnly, hooks: `S.vars['innodb_flush_log_at_trx_commit']=2
+def on_sql(sql):
+    if sql == 'SET GLOBAL sync_binlog=1': S.stalls = 3
+S.on_sql = on_sql`,
+			log: settingsLog("load@100", "boot", flushEngine, flushBinlog, "sync_binlog=0", "replay@0/2", "sync_binlog=1", flushEngine, flushBinlog, "R6", "boot", "boot", "boot", "boot", "verdict"), vars: "1/2/100"},
+		{name: "last samples that stay slow fail", settings: syncOnly, hooks: `S.vars['innodb_flush_log_at_trx_commit']=2
+def on_sql(sql):
+    if sql == 'SET GLOBAL sync_binlog=1': S.stalls = -1
+S.on_sql = on_sql`,
+			vars: "1/2/100", term: "BLOODRAVEN_PITR_FAILED: cannot prove that the server did not restart during the replay: reading them took 3.0s"},
+		{name: "a session lost at the last sample is replaced", settings: syncOnly, hooks: `S.vars['innodb_flush_log_at_trx_commit']=2
+def on_sql(sql):
+    if sql == 'SET GLOBAL sync_binlog=1': S.refuse["SHOW GLOBAL STATUS LIKE 'Uptime'"] = 1; S.open_fails = {S.opened + 1}
+S.on_sql = on_sql`,
+			vars: "1/2/100"},
+		{name: "a restart behind a slow last sample fails", settings: syncOnly, hooks: `S.vars['innodb_flush_log_at_trx_commit']=2
+def on_sql(sql):
+    if sql == 'SET GLOBAL sync_binlog=1': S.stalls, S.boot = 1, S.now
+S.on_sql = on_sql`,
+			vars: "1/2/100", term: "BLOODRAVEN_PITR_FAILED: the server restarted during the replay"},
 		{name: "a failed barrier fails", settings: syncOnly, hooks: `S.vars['innodb_flush_log_at_trx_commit']=2
 def on_sql(sql):
     if sql == 'SET GLOBAL sync_binlog=1': S.refuse['FLUSH']=-1
@@ -205,6 +234,9 @@ S.on_sql = on_sql`,
 		{name: "a raise a killed attempt left is not claimed to be put back", settings: redoOnly, dumpOnly: true,
 			hooks: `S.vars['innodb_redo_log_capacity']=4096*MIB; S.ignore.add('innodb_redo_log_capacity')`,
 			vars:  "1/1/4096", redoLeft: true, out: "cannot put the redo log capacity back; the operator does: innodb_redo_log_capacity reads 4294967296"},
+		{name: "a capacity somebody else set during the load is kept", settings: redoOnly, dumpOnly: true,
+			hooks: `S.on_sql = lambda sql: S.vars.update({'innodb_redo_log_capacity': 8192*MIB}) if S.executed else None`,
+			log:   settingsLog("innodb_redo_log_capacity=4294967296", "load@4096"), vars: "1/1/8192"},
 		{name: "a redo log put back at the second try", settings: redoOnly, dumpOnly: true, hooks: `S.refuse['SET GLOBAL innodb_redo_log_capacity=DEFAULT']=1`,
 			log: settingsLog("innodb_redo_log_capacity=4294967296", "load@4096", "innodb_redo_log_capacity=DEFAULT"), vars: "1/1/100", out: "BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK\n"},
 		{name: "no session for the redo log alone is a warning", settings: redoOnly, dumpOnly: true, hooks: `S.open_fails={1, 2}`,

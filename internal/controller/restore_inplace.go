@@ -440,6 +440,16 @@ func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestore(ctx context.Conte
 				return 0, nil
 			}
 		}
+		// So is its fence, by the rest of this pass
+		// (reconcileRestoreOfflineFence), whose write starts the next one:
+		// whether the previous run may have changed the server's settings,
+		// which its release puts back, shows in that run's status only.
+		if fg.Status.RestoreOfflineFence != nil && !restoreOfflineFenceWanted(fg) {
+			return 0, nil
+		}
+		if r.refuseInPlaceBeforeInitRestore(ctx, fg) {
+			return 0, nil
+		}
 		if err := validateInPlaceRestoreSpec(spec); err != nil {
 			// Pure validation rejection: nothing executed, so do not
 			// consume the confirm (keeping the last executed one preserves
@@ -523,6 +533,43 @@ func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestore(ctx context.Conte
 	// Unknown phase (forward compatibility): treat as fresh start.
 	r.setInPlaceRestoreStatus(ctx, fg, nil)
 	return 5 * time.Second, nil
+}
+
+// inPlaceBeforeInitRestoreMessage does not change with the bootstrap's
+// progress, so the refusal is recorded once.
+const inPlaceBeforeInitRestoreMessage = "restoreInPlace waits for the group's initFromBackup restore, which has not succeeded; nothing was restored in place. " +
+	"It starts by itself, under the same confirm, once status.restore.phase is Succeeded. Remove spec.restoreInPlace if you do not want that"
+
+// refuseInPlaceBeforeInitRestore refuses a new in-place restore while the
+// group's initFromBackup restore has not succeeded, and reports whether it
+// did: the two would load into the same server. The confirm is not consumed.
+// A run that was admitted goes on, and so may the repair of what one damaged.
+func (r *MysqlFailoverGroupReconciler) refuseInPlaceBeforeInitRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) bool {
+	spec, prev := fg.Spec.RestoreInPlace, fg.Status.RestoreInPlace
+	if spec == nil || !restoreInFlight(fg) || fg.Status.RestoreDamage != nil {
+		return false
+	}
+	if prev != nil {
+		if advances, err := confirmAdvances(spec.Confirm, prev.ConfirmTokenUsed); !inPlaceRestoreTerminal(prev) || err != nil || !advances {
+			return false
+		}
+	}
+	r.rejectInPlaceRestore(ctx, fg, prev, lastConsumedConfirm(prev), "", nil, inPlaceBeforeInitRestoreMessage)
+	return true
+}
+
+// inPlaceBeforeInitRestore reports whether an in-place restore that was
+// admitted before the group's initFromBackup restore succeeded has to end
+// first, with its fence and its reclone queue: a new bootstrap Job would load
+// into the same server. A bootstrap Job that runs already goes first.
+func inPlaceBeforeInitRestore(fg *v1beta1.MysqlFailoverGroup) bool {
+	if !restoreInFlight(fg) || fg.Status.Restore != nil && fg.Status.Restore.Phase == v1beta1.BackupPhaseRunning {
+		return false
+	}
+	rip, q := fg.Status.RestoreInPlace, fg.Status.RestoreReclones
+	return rip != nil && rip.Phase != "" && !inPlaceRestoreTerminal(rip) ||
+		fg.Status.RestoreOfflineFence != nil && !restoreOfflineFenceWanted(fg) ||
+		q != nil && q.Phase == v1beta1.RestoreReclonesArmed
 }
 
 // noteWaitingForPreviousQueue emits a RestoreInPlaceWaitingForPreviousQueue
@@ -1204,13 +1251,12 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 	warning := ""
 	if !isFullInstance {
 		var wait time.Duration
-		var err error
-		if warning, wait, err = r.settleSchemaRestoreSettings(ctx, fg, target); wait > 0 || err != nil {
-			return wait, err
+		if warning, wait = r.settleSchemaRestoreSettings(ctx, fg, target); wait > 0 {
+			return wait, nil
 		}
 	}
 	if !r.stampTerminalFailure(ctx, fg, target, cur.Scope, acceptedConfirm, message, v1beta1.EventRestoreInPlaceFailed) {
-		return 0, nil
+		return restorePodStopRetry, nil // the run holds off failover until it is stored
 	}
 	r.warnRestoreSettings(fg, warning)
 	if fg.Status.RestoreDamage != nil && fg.Status.RestoreOfflineFence != nil {
@@ -1731,16 +1777,16 @@ func (r *MysqlFailoverGroupReconciler) stampInPlaceJobLost(ctx context.Context, 
 	warning := ""
 	if _, schema := inPlaceRunScope(fg); schema != "" {
 		var wait time.Duration
-		var err error
-		if warning, wait, err = r.settleSchemaRestoreSettings(ctx, fg, cur.TargetSite); wait > 0 || err != nil {
-			return wait, err
+		if warning, wait = r.settleSchemaRestoreSettings(ctx, fg, cur.TargetSite); wait > 0 {
+			return wait, nil
 		}
 	}
-	if r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, confirm,
+	if !r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, confirm,
 		fmt.Sprintf("%srestore Job %s no longer exists; the restore outcome is unknown. Check the target's data before using it", why, jobName),
 		v1beta1.EventRestoreInPlaceJobLost) {
-		r.warnRestoreSettings(fg, warning)
+		return restorePodStopRetry, nil // the run holds off failover until it is stored
 	}
+	r.warnRestoreSettings(fg, warning)
 	return 0, nil
 }
 

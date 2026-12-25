@@ -350,6 +350,23 @@ func TestPrintGroupStatus_ShowsRollout(t *testing.T) {
 // TestPrintGroupStatus_EmptyActiveRendersDash verifies the "-"
 // fallback so a freshly-deployed group with no active site doesn't
 // produce a confusing blank row mid-table.
+// A Running restore has a completionTime once its load is done, while the
+// group is still out of service.
+func TestPrintRestore_CompletedOnlyWhenTerminal(t *testing.T) {
+	ended := metav1.NewTime(time.Now().Add(-40 * time.Minute))
+	for phase, want := range map[v1beta1.BackupPhase]string{
+		v1beta1.BackupPhaseRunning:   "  Load finished: 40m ago\n",
+		v1beta1.BackupPhaseSucceeded: "  Completed: 40m ago\n",
+		v1beta1.BackupPhaseFailed:    "  Completed: 40m ago\n",
+	} {
+		var out bytes.Buffer
+		printRestore(&out, &v1beta1.RestoreStatus{Phase: phase, CompletionTime: &ended})
+		if got := out.String(); !strings.Contains(got, want) || strings.Count(got, " ago\n") != 1 {
+			t.Errorf("%s: want only %q in:\n%s", phase, want, got)
+		}
+	}
+}
+
 func TestPrintGroupStatus_EmptyActiveRendersDash(t *testing.T) {
 	fg := &v1beta1.MysqlFailoverGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "fresh", Namespace: "default"},

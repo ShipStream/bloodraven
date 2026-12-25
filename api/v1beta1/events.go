@@ -976,7 +976,9 @@ const (
 	// `loadOptions.includeSchemas` entry) or the operator account lacks
 	// privileges a full-instance restore needs (the message names them;
 	// re-checked about once a minute). The confirm is not consumed, so a
-	// fixed spec runs with the same `confirm`. Also emitted when the scope
+	// fixed spec runs with the same `confirm`. Neither is it for a request
+	// made before the group's `initFromBackup` restore has succeeded, which
+	// starts by itself after that. Also emitted when the scope
 	// was edited after the run was accepted and before its Job was
 	// created: that confirm authorised the accepted scope only and is
 	// used, so bump `confirm` to restore with the new scope.

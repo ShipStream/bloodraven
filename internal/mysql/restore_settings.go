@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-
-	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
 // RestoreSettings are the server settings a restore Job changes for its own
@@ -40,8 +38,8 @@ type RestoreSettingsKeeper interface {
 	// restore's doing. InnoDB shrinks the log in the background.
 	ResetRedoLogCapacity(ctx context.Context, raised uint64) (bool, error)
 	// RedoLogEnabled reports whether InnoDB writes its redo log. A restore
-	// Job turns it off for the load of a new server. The error is
-	// ErrRedoLogUnreported when the server answered and did not say.
+	// Job turns it off for the load of a new server. A server without the
+	// status variable cannot turn it off, and counts as enabled.
 	RedoLogEnabled(ctx context.Context) (bool, error)
 	// EnableRedoLog turns InnoDB's redo log back on and reads it back. The
 	// server first writes out what it holds in memory, which can take
@@ -60,10 +58,6 @@ var ErrRedoLogSwitching = errors.New("another session is switching the InnoDB re
 // ErrRestoreSettingsUnread means the settings could not be read, so the
 // server was not reached or answers nothing.
 var ErrRestoreSettingsUnread = errors.New("read the restore settings")
-
-// ErrRedoLogUnreported means the server answers, but does not report whether
-// its redo log is enabled.
-var ErrRedoLogUnreported = errors.New("the server does not report whether the InnoDB redo log is enabled")
 
 const (
 	// SHOW needs no privilege on performance_schema, and answers with
@@ -193,9 +187,10 @@ func (m *checker) RedoLogEnabled(ctx context.Context) (bool, error) {
 func redoLogEnabled(ctx context.Context, db *sql.DB) (bool, error) {
 	var name, value string
 	if err := db.QueryRowContext(ctx, redoLogEnabledQuery).Scan(&name, &value); err != nil {
-		var refused *mysqldriver.MySQLError
-		if errors.Is(err, sql.ErrNoRows) || errors.As(err, &refused) {
-			return false, fmt.Errorf("%w: %w", ErrRedoLogUnreported, err)
+		// The server predates the variable, and with it the statement
+		// that turns the log off (both MySQL 8.0.21).
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, nil
 		}
 		return false, fmt.Errorf("read whether the InnoDB redo log is enabled: %w", err)
 	}
@@ -205,7 +200,7 @@ func redoLogEnabled(ctx context.Context, db *sql.DB) (bool, error) {
 	case "OFF":
 		return false, nil
 	}
-	return false, fmt.Errorf("%w: Innodb_redo_log_enabled reads %q", ErrRedoLogUnreported, value)
+	return false, fmt.Errorf("read whether the InnoDB redo log is enabled: Innodb_redo_log_enabled is %q", value)
 }
 
 // EnableRedoLog runs on the clone pool, which has no read deadline. The

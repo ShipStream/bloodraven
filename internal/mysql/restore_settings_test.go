@@ -238,21 +238,21 @@ func TestEnableRedoLog(t *testing.T) {
 			}
 		})
 	}
-	// A server that answers without saying is told from one that does not
-	// answer.
+	// Only a server that has no such variable, and so no way to turn the log
+	// off, counts as ON without saying so.
 	refuse := func(err error) func(string) error { return func(string) error { return err } }
 	for _, tc := range []struct {
-		name       string
-		server     *rsServer
-		unreported bool
+		name   string
+		server *rsServer
+		on     bool
 	}{
-		{name: "no such status variable", server: &rsServer{}, unreported: true},
-		{name: "an unknown value", server: &rsServer{redoLog: "maybe"}, unreported: true},
-		{name: "a refused statement", server: &rsServer{redoLog: "ON", fail: refuse(&mysqldriver.MySQLError{Number: 1227})}, unreported: true},
+		{name: "no such status variable", server: &rsServer{}, on: true},
+		{name: "an unknown value", server: &rsServer{redoLog: "maybe"}},
+		{name: "a refused statement", server: &rsServer{redoLog: "ON", fail: refuse(&mysqldriver.MySQLError{Number: 1227})}},
 		{name: "a lost connection", server: &rsServer{redoLog: "ON", fail: refuse(errors.New("i/o timeout"))}},
 	} {
-		if _, err := tc.server.checker(t).RedoLogEnabled(context.Background()); err == nil || errors.Is(err, ErrRedoLogUnreported) != tc.unreported {
-			t.Errorf("%s: err = %v, unreported: want %v", tc.name, err, tc.unreported)
+		if on, err := tc.server.checker(t).RedoLogEnabled(context.Background()); on != tc.on || (err == nil) != tc.on {
+			t.Errorf("%s: enabled = %v, err = %v; want enabled: %v", tc.name, on, err, tc.on)
 		}
 	}
 }

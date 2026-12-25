@@ -292,6 +292,9 @@ type MysqlFailoverGroupReconciler struct {
 	// primary's gtid_executed per settlement (restorePrimaryUnchanged).
 	// Guarded by restorePeerStopMu.
 	restoreGTIDReadFailures map[types.NamespacedName]restoreGTIDReadFailure
+	// restoreSettleStart is when each group's single-schema restore run was
+	// first found over (schemaSettleOverdue). Guarded by restorePeerStopMu.
+	restoreSettleStart map[types.NamespacedName]restoreSettleWait
 
 	// pitrRenderLog is what logPITRRender last logged per group, so the
 	// render log lines are written on change only.
@@ -660,11 +663,15 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 				}
 			}
 			if !deferDeployment {
-				held, err := r.redoLogOffLoadRunning(ctx, &fg, site.Name)
+				loading, err := r.redoLogOffLoadRunning(ctx, &fg, site.Name)
 				if err != nil {
 					return ctrl.Result{}, err
 				}
-				if held {
+				reason := ""
+				if !loading {
+					reason = r.redoLogHoldsSeed(ctx, &fg, site.Name)
+				}
+				if loading || reason != "" {
 					err = deploymentReader.Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: resourceName(fg.Name, site.Name)}, &existing)
 					if client.IgnoreNotFound(err) != nil {
 						return ctrl.Result{}, fmt.Errorf("get deployment %s: %w", site.Name, err)
@@ -672,7 +679,11 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 					deferDeployment = err == nil
 				}
 				if deferDeployment {
-					logger.Info("site deployment held; its restore is loading without InnoDB's redo log", "site", site.Name)
+					if loading {
+						logger.Info("site deployment held; its restore is loading without InnoDB's redo log", "site", site.Name)
+					} else {
+						logger.Info("site deployment held; InnoDB's redo log is not back on after its restore's load", "site", site.Name, "reason", reason)
+					}
 					keyringRollRequeue = minPositiveDuration(keyringRollRequeue, restoreSettingsRetry)
 				}
 			}
@@ -786,9 +797,12 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// make the seed writable and publish it active), which the Job waits
 	// for. Together the two gates ensure the replica is only cloned after
 	// the primary has been loaded from the dump.
-	restoreRequeue, err := r.reconcileRestoreJob(ctx, &fg)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("reconcile restore job: %w", err)
+	var restoreRequeue time.Duration
+	if !inPlaceBeforeInitRestore(&fg) {
+		restoreRequeue, err = r.reconcileRestoreJob(ctx, &fg)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("reconcile restore job: %w", err)
+		}
 	}
 	// The restore phase feeds the Ready condition, which the topology
 	// manager writes only on topology changes: have it rewrite status now
@@ -797,6 +811,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 		r.Runner.RefreshInitRestoreReadiness(req.NamespacedName, &fg)
 	}
 	if restoreRequeue > 0 {
+		r.refuseInPlaceBeforeInitRestore(ctx, &fg)
 		// Still sweep the labels: while the restore has not succeeded
 		// syncPodLabels takes every pod out of the application Services,
 		// and that must hold for pods recreated mid-restore too.

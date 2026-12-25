@@ -624,6 +624,22 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 		return 15 * time.Second, nil
 	}
 
+	if restoreRecordRank(fg.Status.Restore, string(job.UID)) == 0 {
+		// The cache may lag behind the record an earlier pass stored, and
+		// the pod that certified it may be gone: ask the API server before
+		// the Job is judged (again).
+		var live v1beta1.MysqlFailoverGroup
+		if err := r.restoreHoldReader().Get(ctx, client.ObjectKeyFromObject(fg), &live); err != nil {
+			return 0, client.IgnoreNotFound(err)
+		}
+		if live.UID != fg.UID {
+			return 0, nil
+		}
+		*fg = live
+		if initRestoreSucceeded(fg) {
+			return 0, nil
+		}
+	}
 	previous := fg.Status.Restore
 	// A Job's terminal outcome is read once; a recorded failure is final.
 	if previous != nil && previous.Phase == v1beta1.BackupPhaseFailed && sameRestoreJob(previous, &job) {
@@ -730,8 +746,9 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreFailed,
 		"restore Job %s failed: %s. %s", job.Name, rs.Message, initRestoreRecovery(fg))
 	// Best effort: the group stays out of service, and the next Job is not
-	// created before the settings are back.
-	if err := r.ensureInitRestoreSettings(ctx, fg, targetSite, &job); err != nil {
+	// created before the settings are back. A server that is not the one the
+	// Job loaded, or that does not say, is left alone.
+	if err := r.putBackAfterFailedInitRestore(ctx, fg, targetSite, &job); err != nil {
 		log.FromContext(ctx).Info("could not put the MySQL settings back after the failed restore; retried before the next restore Job",
 			"site", targetSite, "reason", err.Error())
 	}
@@ -767,6 +784,20 @@ func (r *MysqlFailoverGroupReconciler) recordInitRestoreLoaded(ctx context.Conte
 // job.
 func initRestoreLoaded(rs *v1beta1.RestoreStatus, job *batchv1.Job) bool {
 	return rs != nil && rs.Phase == v1beta1.BackupPhaseRunning && rs.CompletionTime != nil && sameRestoreJob(rs, job)
+}
+
+// restoreRecordRank is how far rs records the outcome of the Job with uid: 0
+// not at all, 1 loaded (recordInitRestoreLoaded), 2 ended.
+func restoreRecordRank(rs *v1beta1.RestoreStatus, uid string) int {
+	switch {
+	case rs == nil || uid == "" || rs.JobUID != uid:
+		return 0
+	case initRestoreTerminal(rs):
+		return 2
+	case rs.CompletionTime != nil:
+		return 1
+	}
+	return 0
 }
 
 // createRestoreJob creates the restore Job against targetSite once
@@ -979,7 +1010,14 @@ func deploymentRolledOut(deploy *appsv1.Deployment) bool {
 // behind could otherwise put an ended attempt's pin back on a status that
 // is not terminal, which would turn a hold that readers have seen dead
 // live again, or erase the pin a newer attempt wrote.
+//
+// A record of the same Job's outcome that the caller did not know, or that
+// rs would undo, stays: the write is refused and the caller tries again.
 func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, rs *v1beta1.RestoreStatus) bool {
+	known := 0
+	if rs != nil {
+		known = restoreRecordRank(fg.Status.Restore, rs.JobUID)
+	}
 	err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
 		var live v1beta1.MysqlFailoverGroup
 		if err := r.restoreHoldReader().Get(ctx, client.ObjectKeyFromObject(fg), &live); err != nil {
@@ -990,6 +1028,14 @@ func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg 
 			// belongs to is gone with its group.
 			return apierrors.NewNotFound(v1beta1.GroupVersion.WithResource("mysqlfailovergroups").GroupResource(), fg.Name)
 		}
+		if rs != nil {
+			// The caller judged this Job from a copy that lacks what is
+			// stored about it, or would take the record back.
+			stored := restoreRecordRank(live.Status.Restore, rs.JobUID)
+			if stored > known || stored > restoreRecordRank(rs, rs.JobUID) {
+				return errRestoreRecordNewer
+			}
+		}
 		base := live.DeepCopy()
 		live.Status.Restore = carryRestorePin(live.Status.Restore, rs)
 		if err := r.Status().Patch(ctx, &live, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
@@ -998,6 +1044,10 @@ func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg 
 		*fg = live
 		return nil
 	})
+	if errors.Is(err, errRestoreRecordNewer) {
+		log.FromContext(ctx).Info("restore status not written: a newer record of the same Job is stored", "fg", fg.Name, "phase", rs.Phase)
+		return false
+	}
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			phase := v1beta1.BackupPhase("")
@@ -1010,6 +1060,8 @@ func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg 
 	}
 	return true
 }
+
+var errRestoreRecordNewer = errors.New("a newer record of the restore Job is stored")
 
 // carryRestorePin returns the status to store for next, given the stored
 // status prev. The pinned source backup stays with the attempt, and on the
