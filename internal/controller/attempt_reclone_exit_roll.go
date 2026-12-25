@@ -64,8 +64,8 @@ func (tm *TopologyManager) startRecloneExitRoll(ctx context.Context, donor, reci
 		refused = "the attempts no longer admit the reclone"
 	case tm.recloneExitRoll != "" || tm.deploymentUpdatePending:
 		refused = "an ordered update or another keyring roll is in progress"
-	case tm.bootstrapAdmissionRefusedLocked(recipient.name):
-		refused = "an in-place restore holds the recipient"
+	case tm.bootstrapAdmissionRefusedLocked(recipient.name) != "":
+		refused = tm.bootstrapAdmissionRefusedLocked(recipient.name)
 	default:
 		refused = tm.bootstrapClaimRefusedForLocked(exit)
 	}
@@ -160,8 +160,8 @@ func (tm *TopologyManager) recloneExitRollCheck(recipient, donor string, request
 			return CloneUnsealRollState{}, errors.New("the topology manager is stopping")
 		case exit == "":
 			return CloneUnsealRollState{}, fmt.Errorf("the reclone of %s was withdrawn or replaced, or the emergency promotion attempts no longer admit it", recipient)
-		case restoreHold:
-			return CloneUnsealRollState{}, fmt.Errorf("an in-place restore holds %s", recipient)
+		case restoreHold != "":
+			return CloneUnsealRollState{}, fmt.Errorf("%s cannot be cloned: %s", recipient, restoreHold)
 		}
 		confirmed, err := tm.recloneDonor(ctx, recipient, true)
 		if err != nil {

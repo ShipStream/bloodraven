@@ -399,7 +399,11 @@ func printRestore(out io.Writer, r *v1beta1.RestoreStatus) {
 		fmt.Fprintf(out, "  Started: %s ago\n", age(r.StartTime.Time))
 	}
 	if r.CompletionTime != nil {
-		fmt.Fprintf(out, "  Completed: %s ago\n", age(r.CompletionTime.Time))
+		what := "Completed"
+		if r.Phase == v1beta1.BackupPhaseRunning {
+			what = "Load finished"
+		}
+		fmt.Fprintf(out, "  %s: %s ago\n", what, age(r.CompletionTime.Time))
 	}
 	if p := r.Provenance; p != nil && p.Source != nil && p.Source.SizeBytes != nil && *p.Source.SizeBytes > 0 {
 		fmt.Fprintf(out, "  Source size: %s\n", humanBytes(*p.Source.SizeBytes))

@@ -213,6 +213,10 @@ log "starting ephemeral mysqld"
 # retained alongside the GTID flags. partial_revokes matches the group's
 # servers: the replayed binlogs carry the app role's partial revoke on the
 # mysql schema, which a server with it OFF rejects.
+#
+# --innodb-flush-log-at-trx-commit=0: this datadir is discarded, and with
+# --skip-log-bin a crash cannot leave gtid_executed ahead of the rows, so
+# syncing each commit would only slow the load and the replay down.
 "${MYSQLD[@]}" \
     --datadir="$DATA_DIR" \
     --bind-address=127.0.0.1 \
@@ -224,6 +228,7 @@ log "starting ephemeral mysqld"
     --gtid-mode=ON \
     --enforce-gtid-consistency=ON \
     --partial-revokes=ON \
+    --innodb-flush-log-at-trx-commit=0 \
     --skip-replica-start \
     --skip-name-resolve \
     --local-infile=1 &
@@ -252,6 +257,16 @@ CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '';
 GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
 FLUSH PRIVILEGES;
 SQL
+
+# Nothing here is recovered after a crash: mysqld runs once and the pod is
+# discarded with its datadir. Without the redo log and the doublewrite
+# buffer the load writes far less. A server that refuses still verifies,
+# only slower.
+if REDO_ERR="$(mysql --socket="$SOCKET" --user=root -e 'ALTER INSTANCE DISABLE INNODB REDO_LOG' 2>&1)"; then
+    log "disabled the redo log of the ephemeral mysqld"
+else
+    log "WARNING: could not disable the redo log; the load will be slower: $REDO_ERR"
+fi
 
 # The ephemeral root account has no password after --initialize-insecure.
 # Point the shared restore.py at it via BLOODRAVEN_MYSQL_HOST and override

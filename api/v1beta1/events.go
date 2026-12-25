@@ -894,6 +894,22 @@ const (
 	// The active site an `initFromBackup` restore would load into is
 	// unreachable or in an unknown state; the restore waits in `Pending`.
 	EventRestoreTargetUnavailable = "RestoreTargetUnavailable"
+	// mysqld on the site an `initFromBackup` restore loads into was killed
+	// while the load ran without InnoDB's redo log, and refuses to start
+	// again (`MY-013598` in its log). The data directory is lost and held
+	// only this load: delete the group's MySQL pods and PVCs, wait until they
+	// are back, then delete the restore Job. The message has the command.
+	EventRestoreTargetLost = "RestoreTargetLost"
+	// The operator could not confirm that a MySQL setting a restore changes
+	// for its own run is back at the configured value. After an
+	// `initFromBackup` restore, `sync_binlog`, `innodb_flush_log_at_trx_commit`,
+	// `local_infile` and InnoDB's redo log, which its load turns off, must be
+	// back first: the operator retries, and the group stays out of service
+	// until they are. `innodb_redo_log_capacity`, and after an in-place
+	// restore `local_infile`, hold nothing up: the message has the statements
+	// to run, and a restart of `mysqld` puts them back too. The operator log
+	// has the error.
+	EventRestoreSettingsNotRestored = "RestoreSettingsNotRestored"
 	// Failed to build restore Job spec, or the `backupRef` backup could
 	// not be held for the restore (it is being deleted, or was replaced by
 	// another backup of the same name after the restore pinned it; the
@@ -960,7 +976,9 @@ const (
 	// `loadOptions.includeSchemas` entry) or the operator account lacks
 	// privileges a full-instance restore needs (the message names them;
 	// re-checked about once a minute). The confirm is not consumed, so a
-	// fixed spec runs with the same `confirm`. Also emitted when the scope
+	// fixed spec runs with the same `confirm`. Neither is it for a request
+	// made before the group's `initFromBackup` restore has succeeded, which
+	// starts by itself after that. Also emitted when the scope
 	// was edited after the run was accepted and before its Job was
 	// created: that confirm authorised the accepted scope only and is
 	// used, so bump `confirm` to restore with the new scope.

@@ -259,6 +259,10 @@ func (tm *TopologyManager) plannedClaimBlockerLocked() string {
 // reports it with noteBootstrapRefused.
 const bootstrapRefusedRestoreHold = "the recipient is held by an in-place restore"
 
+// bootstrapRefusedInitRestore is claimBootstrap's reason while the group's
+// initFromBackup restore has not succeeded: its seed is no donor.
+const bootstrapRefusedInitRestore = "the group's initFromBackup restore has not succeeded"
+
 // bootstrapRefusedRequestGone is claimBootstrap's reason when the reclone
 // request a reclone was admitted for is no longer the pending one.
 const bootstrapRefusedRequestGone = "the reclone request was withdrawn or replaced"
@@ -278,8 +282,8 @@ func (tm *TopologyManager) claimBootstrap(recipient, source string, request uint
 	// Re-checked under the same lock as the commit, so a clone never
 	// starts after an in-place restore has frozen the topology or queued
 	// the recipient (see startBootstrapByName's admission reservation).
-	if tm.bootstrapAdmissionRefusedLocked(recipient) {
-		return "", bootstrapRefusedRestoreHold
+	if why := tm.bootstrapAdmissionRefusedLocked(recipient); why != "" {
+		return "", why
 	}
 	exit := ""
 	if source == "reclone" {

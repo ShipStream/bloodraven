@@ -386,6 +386,9 @@ func (tm *TopologyManager) plannedClaimRefusalLocked(req PlannedClaimRequest) (d
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitUpdateInFlight, "an ordered update holds the sites"), "", true
 	case tm.topologyFrozen:
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitRestoreInFlight, "an in-place restore holds the sites"), "", true
+	case tm.autoBootstrapSuppressed:
+		// The active site is the restore's seed, and only it holds the load.
+		return claimDecisionWait(v1beta1.PlannedFailoverWaitRestoreInFlight, "%s", bootstrapRefusedInitRestore), "", true
 	case tm.bootstrapBlocksCrossSiteLocked():
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitBootstrapInFlight, "a bootstrap of a promotable site is running"), "", true
 	case slices.Contains(tm.keyringRotationBlocked, req.Target):

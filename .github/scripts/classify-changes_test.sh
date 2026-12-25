@@ -68,7 +68,11 @@ check mysql-client-other 'internal/mysql/sidecar_client.go' true false false tru
 check own-loss-lag-proof 'internal/controller/own_transactions_lost.go' true false false true false
 check own-loss-native-test 'internal/controller/own_transactions_lost_native_test.go' true false false true false true
 check own-loss-audit 'internal/controller/gtid_audit.go' true false false true false
-check controller-restore-go 'internal/controller/restore.go' true false false false false
+# The Job, load options and put-back the native restore settings test runs.
+check controller-restore-go 'internal/controller/restore.go' true false false true false
+check restore-settings 'internal/controller/restore_settings.go' true false false true false
+check restore-job-options 'internal/controller/backup_job.go' true false false true false
+check restore-inplace 'internal/controller/restore_inplace.go' true false false false false
 check mysql-launcher 'internal/controller/mysql_launcher.go' true false false true false
 check mysql-launcher-native-test 'internal/controller/mysql_launcher_native_test.go' true false false true false
 check encryption-launcher-steps 'internal/controller/encryption.go' true false false true false

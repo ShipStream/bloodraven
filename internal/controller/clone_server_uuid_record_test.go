@@ -585,8 +585,7 @@ func holdFixture(t *testing.T, before, after string) (*cloneIdentityFixture, *me
 	store := newMemCloneIdentityStore()
 	f := newCloneIdentityFixture(before, after)
 	f.primary.readOnly = false
-	f.tm.autoBootstrapSuppressed = true
-	pollN(f.tm, 2)
+	pollNoAutoClone(f.tm, 2)
 	f.withStore(store)
 	gate := &testKeyringGate{ready: true}
 	f.tm.SetKeyringGate(gate)

@@ -6,6 +6,68 @@ What each opt-in native test proves and what it rests on. `AGENTS.md` ("Testing 
 
 The Docker-backed native PITR tests (`TestPITRNativeSegmentReplay` in `cmd/bloodraven` and `internal/controller`, which replay real binlogs with `mysqlbinlog` into a `mysql:9.7` container) are opt-in: `BLOODRAVEN_PITR_NATIVE_TEST=1 go test ./cmd/bloodraven ./internal/controller ./internal/sidecar -run 'TestPITRNative'` with docker. `TestPITRNativeEncryptedBinlogArchived` in `internal/sidecar` runs the archiver against a `mysql:9.7` server with `binlog_encryption=ON` and the keyring the operator renders, and checks that every sealed file is decrypted with the key in the server's keyring file and archived as its plaintext (uploaded bytes, manifest `size` and SHA-256), that the promotion record carries a promotion set, that a demoted site's tail drains, that `ALTER INSTANCE ROTATE BINLOG MASTER KEY` leads to no second upload, and that an archiver without a keyring archives nothing and says why (`proposals/22-pitr-binlog-encryption.md`). The reader (`internal/sidecar/local_binlog.go`) rests on MySQL's encrypted binlog file format, so this test is what fails when a server changes it; run it when you touch `local_binlog.go`, the archiver's local read paths (identity, scan, upload, origin walk, tail, promotion set), or the default MySQL image. `TestEncryptedBinlogFixture` reads a committed capture of such a file and its keyring (`internal/sidecar/testdata/encrypted-binlog.bin`, `encrypted-binlog.keyring`) in every `go test`; `internal/sidecar/testdata/README.md` has the command that regenerates both from the native test, after which the digest in the test must be updated. `BLOODRAVEN_TEST_ENCRYPTED_BINLOGS=1` makes the archiver simulations in `internal/sidecar` and `test/component` write encrypted local binlog files, so those suites also run over encrypted files; it is run by `make test`. `TestPITRNativeFailbackPlans` only plans from the committed native fixtures and runs in every `go test`. CI runs the opt-in tests in the `test-pitr-native` job when a path matched by the `pitr` rule in `.github/scripts/classify-changes.sh` changes; that script is the authoritative list (it covers the replay code paths and the packages they link, not only `cmd/bloodraven`, `internal/pitrplan`, `internal/sidecar` and `restore_script.py`).
 
+`TestPITRNativeRestoreSettings` in `internal/controller` runs `restore.py` the
+way the restore Job does, in a `mysql:9.7` container under `mysqlsh`, with the
+settings and load options the operator renders for an `initFromBackup` with a
+replay. It loads a real dump of one server into another and replays about
+4,000 transactions of a real binlog on it. A row lock held by the test stops
+the replay at a known transaction, so nothing depends on timing. In order:
+
+- The Job is killed in the middle of the replay. The server keeps the
+  temporary settings, and the operator's put-back, through its real checker,
+  returns every one to the configured value.
+- `mysqld` is killed in the middle of the replay and started again at once.
+  The restore must fail.
+- `mysqld` is killed after the replay's client ended without an error, and is
+  back before the script goes on. A stand-in for `mysql` in the Job's container
+  runs the real client and then waits, so the moment is exact. Nothing is lost
+  here, and the replayed `gtid_executed` is right, so only the check for a
+  restart can fail the restore. Without that check the restore succeeds.
+- A restore succeeds. The settings are back, and the server's own record of
+  its binlog file IO (`performance_schema.events_waits_history_long`) shows
+  that every write to every binlog file of the relaxed window, rotated files
+  included, was followed by a sync of that file. The binlog index was replaced
+  once for each new file and synced each time. The control is that the
+  replay itself hardly synced. The target must have the source's rows, indexes
+  and constraints, and enforce them, although the load built the indexes last.
+- The script's flush statements move InnoDB's flushed position past commits
+  that were only in the page cache, and add no GTID.
+
+`TestPITRNativeRestoreRedoLogOff` runs the same Job on a target without user
+schemas, where the load runs with InnoDB's redo log off. The test takes a
+backup lock as soon as the log reads off, which holds the load's DDL. In order:
+
+- The Job is killed in the load. The redo log stays off, also through a clean
+  stop and start of `mysqld`. The operator turns it back on, and the server
+  then starts again after a `SIGKILL`.
+- A restore succeeds and `mysqld` gets a `SIGKILL` at once. After the restart
+  the redo log is on and the target has the source's content. A `CLONE` from it
+  has the same content.
+- `mysqld` is killed in the load. It refuses to start again, and the operator
+  recognises that from its log.
+
+`TestPITRNativeRestoreWithoutPerformanceSchema` runs the redo-log part against
+a server with `performance_schema=OFF`: a Job killed in its load, the
+operator's put-back, and a restore that succeeds.
+
+`TestPITRNativeConfiguredSettings` starts no server. It renders about 260
+`my.cnf` files as the operator does and compares the values the operator would
+put back after a restore with what `mysqld --verbose --help` makes of each file:
+an option against its `loose-` form, and every spelling of `local-infile` and
+`innodb-dedicated-server`. A `maximum-` cap on
+`innodb-flush-log-at-trx-commit` lowers the value `mysqld` starts with but not
+what `SET GLOBAL` sets, so the operator must refuse to put that one back.
+
+The first three rest on MySQL syncing a binlog file when it closes it at rotation, on
+`FLUSH NO_WRITE_TO_BINLOG ENGINE LOGS` syncing the redo log, on the
+performance schema counting both kinds of binlog file IO, on
+`Innodb_redo_log_enabled` being current right after `ALTER INSTANCE`, on `ENABLE`
+making everything loaded before it survive a crash, and on `MY-013598` being
+what a server killed without its redo log says. Run them when you touch
+`restore_script.py`'s settings, replay or load, `restore_settings*.go` in
+`internal/controller` or `internal/mysql`, the restore Job's load options
+(`backup_job.go`, `restore.go`), or the default MySQL image.
+
 `TestPITRNativeBinlogSeal` reads the opening event of an encrypted active
 binlog on an idle MySQL 9.7 primary and seals it through the production SQL
 checker. It checks that the next file has a newer opening time and that the

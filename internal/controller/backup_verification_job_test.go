@@ -68,6 +68,29 @@ func TestBackupVerifyScript_StartsGtidModeOn(t *testing.T) {
 	}
 }
 
+// The throwaway mysqld gives up durability: its flush setting is a start
+// flag, and its redo log goes off after it accepts connections and before
+// restore.py loads. A server that refuses still verifies.
+func TestVerifyScript_ThrowawayDurability(t *testing.T) {
+	start := strings.LastIndex(verifyScript, `"${MYSQLD[@]}" \`)
+	end := strings.Index(verifyScript, "MYSQLD_PID=$!")
+	if start < 0 || end < start || !strings.Contains(verifyScript[start:end], "--innodb-flush-log-at-trx-commit=0") {
+		t.Error("the running mysqld needs --innodb-flush-log-at-trx-commit=0")
+	}
+	block := strings.Index(verifyScript, `if REDO_ERR="$(mysql`)
+	load := strings.Index(verifyScript, `"$SCRIPTS_DIR/restore.py"`)
+	if block < end || load < block {
+		t.Fatalf("the redo log must go off between the start (%d) and the load (%d), found at %d", end, load, block)
+	}
+	script := "set -euo pipefail\nlog() { echo \"$*\"; }\nSOCKET=/s\n" + verifyScript[block:strings.Index(verifyScript[block:], "\nfi\n")+block+4] + "echo WENT_ON\n"
+	for rc, want := range map[string]string{"0": "disabled the redo log", "1": "WARNING: could not disable the redo log; the load will be slower: args --socket=/s --user=root -e ALTER INSTANCE DISABLE INNODB REDO_LOG"} {
+		out, err := execBash(t, "mysql() { echo args \"$@\"; return "+rc+"; }\n"+script).CombinedOutput()
+		if err != nil || !strings.Contains(string(out), want) || !strings.Contains(string(out), "WENT_ON") {
+			t.Errorf("mysql rc=%s: %v %s", rc, err, out)
+		}
+	}
+}
+
 // --- verification load options: updateGtidSet (#101) ---------------------
 
 // The VERIFICATION load-options JSON must carry updateGtidSet:"replace" (to

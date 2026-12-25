@@ -32,6 +32,9 @@ func TestVerificationLoadOptions_SkipsBinlog(t *testing.T) {
 	if got.SkipBinlog == nil || !*got.SkipBinlog {
 		t.Errorf("want skipBinlog=true")
 	}
+	if got.LoadIndexes == nil || !*got.LoadIndexes || got.DeferTableIndexes != v1beta1.DeferTableIndexesAll {
+		t.Errorf("want every index deferred and built, got loadIndexes=%v deferTableIndexes=%q", got.LoadIndexes, got.DeferTableIndexes)
+	}
 }
 
 // --- buildVerificationJob ------------------------------------------------

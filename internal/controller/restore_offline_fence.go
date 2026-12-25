@@ -521,12 +521,21 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreOfflineFence(ctx context.
 			return 0, nil
 		}
 	}
+	settingsWarning := ""
 	restoreOff := q.PriorOfflineMode != nil && !*q.PriorOfflineMode
 	if q.PriorOfflineMode == nil {
 		// offline_mode was never touched; just make sure the topology
 		// manager is not re-asserting it.
 		_ = r.Runner.ReleaseRestoreOfflineFence(ctx, client.ObjectKeyFromObject(fg), q.Site, fenceOwner(q), nil, "")
 	} else {
+		// A failed run, and a damaged dataset an administrator accepted,
+		// get here without passing Resuming.
+		if inPlaceRestoreMayHaveLoaded(fg) {
+			var err error
+			if settingsWarning, err = r.putBackInPlaceRestoreSettings(ctx, fg, q.Site, true); err != nil {
+				return restoreSettingsRetry, nil
+			}
+		}
 		if err := r.Runner.ReleaseRestoreOfflineFence(ctx, client.ObjectKeyFromObject(fg), q.Site, fenceOwner(q), q.PriorOfflineMode, q.PriorEventScheduler); err != nil {
 			log.FromContext(ctx).Error(err, "release restore offline_mode fence", "fg", fg.Name, "site", q.Site)
 			r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreOfflineFenceReleaseFailed,
@@ -553,6 +562,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreOfflineFence(ctx context.
 		if restoreOff {
 			state = "OFF"
 		}
+		r.warnRestoreSettings(fg, settingsWarning)
 		r.Recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventRestoreOfflineFenceReleased,
 			"in-place restore finished; offline_mode on %s is %s", q.Site, state)
 	}

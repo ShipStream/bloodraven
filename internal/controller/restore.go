@@ -139,12 +139,17 @@ func initRestoreSeedSite(fg *v1beta1.MysqlFailoverGroup) string {
 // mounts stays Terminating, and the operator re-creates both.
 func initRestoreRecovery(fg *v1beta1.MysqlFailoverGroup) string {
 	return "The group stays out of service (no DNS record, no Service endpoints) and no site is cloned. " +
-		"To retry: if the load had started (BLOODRAVEN_LOAD_START in the Job log), the target holds part of it; " +
-		"either delete the group and create it again, or " +
-		fmt.Sprintf("delete the group's MySQL pods and PVCs (kubectl delete pvc,pod -l %s=%s,%s=mysql -n %s), ", labelInstance, fg.Name, labelAppName, fg.Namespace) +
-		"wait until the operator has re-created every claim Bound and every pod Running, then delete the restore Job. " +
-		"If the load had not started, delete the restore Job. The operator rebuilds it. " +
+		"To retry: if the load had started (BLOODRAVEN_LOAD_START in the Job log), the target holds part of it. " +
+		initRestoreEmptyTarget(fg) +
+		" If the load had not started, delete the restore Job. The operator rebuilds it. " +
 		initFromBackupFixedAtCreation
+}
+
+// initRestoreEmptyTarget is how to retry after a load that had started.
+func initRestoreEmptyTarget(fg *v1beta1.MysqlFailoverGroup) string {
+	return "Either delete the group and create it again, or " +
+		fmt.Sprintf("delete the group's MySQL pods and PVCs (kubectl delete pvc,pod -l %s=%s,%s=mysql -n %s), ", labelInstance, fg.Name, labelAppName, fg.Namespace) +
+		"wait until the operator has re-created every claim Bound and every pod Running, then delete the restore Job."
 }
 
 // initFromBackupFixedAtCreation is the remedy for a cause inside
@@ -604,23 +609,56 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 		if !apierrors.IsNotFound(err) {
 			return 0, fmt.Errorf("get restore job: %w", err)
 		}
-		return r.createRestoreJob(ctx, fg, target, ready, wait, refuse)
+		// A missing Job means that the restore is to be run (again), unless
+		// it has done its work: the stored status says so, the cache may not.
+		live := fg.DeepCopy()
+		if ok, err := r.readLiveGroup(ctx, live); !ok || err != nil {
+			return 0, err
+		}
+		if initRestoreSucceeded(live) {
+			*fg = *live
+			return 0, nil
+		}
+		loaded := loadedInitRestoreJob(live)
+		if loaded == nil {
+			return r.createRestoreJob(ctx, fg, target, ready, wait, refuse)
+		}
+		*fg = *live
+		job, targetSite = *loaded, fg.Status.Restore.TargetSite
 	}
 
 	// Observe the Job.
 	phase, message := jobPhase(&job, "restore")
 	if phase == "" {
+		if lost, _ := r.lostRestoreSeed(ctx, fg, targetSite); lost != "" {
+			msg := lost + ". " + initRestoreEmptyTarget(fg)
+			if r.noteInitRestoreWaiting(ctx, fg, &job, targetSite, msg) {
+				r.Recorder.Event(fg, corev1.EventTypeWarning, v1beta1.EventRestoreTargetLost, msg)
+			}
+		}
 		return 15 * time.Second, nil
 	}
 
+	if restoreRecordRank(fg.Status.Restore, string(job.UID)) == 0 {
+		// The cache may lag behind the record an earlier pass stored, and
+		// the pod that certified it may be gone: ask the API server before
+		// the Job is judged (again).
+		if ok, err := r.readLiveGroup(ctx, fg); !ok || err != nil {
+			return 0, err
+		}
+		if initRestoreSucceeded(fg) {
+			return 0, nil
+		}
+	}
 	previous := fg.Status.Restore
 	// A Job's terminal outcome is read once; a recorded failure is final.
 	if previous != nil && previous.Phase == v1beta1.BackupPhaseFailed && sameRestoreJob(previous, &job) {
-		return 0, nil
+		return r.noteLostSeedAfterFailure(ctx, fg, &job, targetSite), nil
 	}
+	loaded := initRestoreLoaded(previous, &job)
 	pitr := jobHasPITR(&job)
 	var pod *corev1.Pod
-	if pitr {
+	if pitr && !loaded {
 		var err error
 		if pod, err = latestJobPod(ctx, r.Client, &job); err != nil {
 			return 0, fmt.Errorf("list restore Job pods: %w", err)
@@ -633,8 +671,13 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	}
 
 	now := metav1.Now()
-	meta := r.restoreSourceMetadata(ctx, fg, fg.Spec.InitFromBackup.Source)
-	if phase == v1beta1.BackupPhaseSucceeded {
+	var meta restoreCompletionMetadata
+	if loaded {
+		meta, now = restoreMetadataFromProvenance(previous.Provenance), *previous.CompletionTime
+	} else {
+		meta = r.restoreSourceMetadata(ctx, fg, fg.Spec.InitFromBackup.Source)
+	}
+	if phase == v1beta1.BackupPhaseSucceeded && !loaded {
 		// GTID coordinates stay best-effort log metadata and never decide
 		// the outcome; a PITR Job is certified only by its verdict.
 		if parsed, ok := r.tailRestoreCompletion(ctx, &job); ok {
@@ -651,15 +694,29 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 			}
 		}
 	}
+	if phase == v1beta1.BackupPhaseSucceeded {
+		if !loaded && !r.recordInitRestoreLoaded(ctx, fg, &job, targetSite, meta, now) {
+			return restoreSettingsRetry, nil
+		}
+		wait, lost, err := r.settleInitRestoreSettings(ctx, fg, &job, targetSite)
+		if wait > 0 || err != nil {
+			return wait, err
+		}
+		if lost != "" {
+			phase, message = v1beta1.BackupPhaseFailed, lost
+			meta = r.restoreSourceMetadata(ctx, fg, fg.Spec.InitFromBackup.Source)
+		}
+	}
 
 	rs := &v1beta1.RestoreStatus{
-		Phase:          phase,
-		JobName:        job.Name,
-		JobUID:         string(job.UID),
-		TargetSite:     targetSite,
-		StartTime:      job.Status.StartTime,
-		CompletionTime: &now,
-		Message:        message,
+		Phase:            phase,
+		JobName:          job.Name,
+		JobUID:           string(job.UID),
+		TargetSite:       targetSite,
+		TargetServerUUID: job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
+		StartTime:        job.Status.StartTime,
+		CompletionTime:   &now,
+		Message:          message,
 	}
 	applyRestoreMetadataToStatus(rs, meta)
 	if phase == v1beta1.BackupPhaseFailed {
@@ -699,8 +756,95 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	}
 	r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreFailed,
 		"restore Job %s failed: %s. %s", job.Name, rs.Message, initRestoreRecovery(fg))
+	// Best effort: the group stays out of service, and the next Job is not
+	// created before the settings are back. A server that is not the one the
+	// Job loaded, or that does not say, is left alone.
+	if err := r.putBackAfterFailedInitRestore(ctx, fg, targetSite, &job); err != nil {
+		log.FromContext(ctx).Info("could not put the MySQL settings back after the failed restore; retried before the next restore Job",
+			"site", targetSite, "reason", err.Error())
+	}
 	// No automatic retry. Operator must delete the Job to re-trigger.
-	return 0, nil
+	return r.noteLostSeedAfterFailure(ctx, fg, &job, targetSite), nil
+}
+
+// recordInitRestoreLoaded records that job succeeded and what it certified,
+// before anything waits: the Job's pod holds the only copy of the verdict,
+// and can be gone by the time the settings are back. The phase stays Running,
+// which keeps the group out of service. It reports whether it is stored.
+func (r *MysqlFailoverGroupReconciler) recordInitRestoreLoaded(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site string, meta restoreCompletionMetadata, at metav1.Time) bool {
+	next := &v1beta1.RestoreStatus{
+		Phase:            v1beta1.BackupPhaseRunning,
+		JobName:          job.Name,
+		JobUID:           string(job.UID),
+		TargetSite:       site,
+		TargetServerUUID: job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
+		StartTime:        job.Status.StartTime,
+		CompletionTime:   &at,
+		Message:          "the restore Job succeeded; checking its target",
+	}
+	if prev := fg.Status.Restore; next.StartTime == nil && prev != nil {
+		next.StartTime = prev.StartTime
+	}
+	if next.StartTime == nil {
+		next.StartTime = &at
+	}
+	applyRestoreMetadataToStatus(next, meta)
+	return r.setRestoreStatus(ctx, fg, next)
+}
+
+// readLiveGroup replaces fg by the group the API server stores, and reports
+// false when that is gone or another one of the same name.
+func (r *MysqlFailoverGroupReconciler) readLiveGroup(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (bool, error) {
+	var live v1beta1.MysqlFailoverGroup
+	if err := r.restoreHoldReader().Get(ctx, client.ObjectKeyFromObject(fg), &live); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if live.UID != fg.UID {
+		return false, nil
+	}
+	*fg = live
+	return true, nil
+}
+
+// loadedInitRestoreJob stands in for a Job that was deleted after its success
+// was recorded (recordInitRestoreLoaded) and before its target was settled,
+// nil when fg records none. The load is done and certified, so it is settled
+// from the record, never run again. What the Job tuned is not recorded: it
+// counts as tuned, with the redo log capacity it would raise now.
+func loadedInitRestoreJob(fg *v1beta1.MysqlFailoverGroup) *batchv1.Job {
+	rs := fg.Status.Restore
+	if rs == nil || rs.Phase != v1beta1.BackupPhaseRunning || rs.CompletionTime == nil || rs.JobName == "" {
+		return nil
+	}
+	job := &batchv1.Job{}
+	job.Namespace, job.Name, job.UID = fg.Namespace, rs.JobName, types.UID(rs.JobUID)
+	job.Annotations = map[string]string{v1beta1.RestoreTargetServerUUIDAnnotation: rs.TargetServerUUID}
+	job.Spec.Template.Spec.Containers = []corev1.Container{{Env: []corev1.EnvVar{{
+		Name: restoreSettingsEnvName, Value: fmt.Sprintf(`{"redoCapacityBytes":%d}`, raisedRedoLogCapacity(fg, rs.TargetSite, nil)),
+	}}}}
+	job.Status.StartTime = rs.StartTime
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	return job
+}
+
+// initRestoreLoaded reports whether rs is recordInitRestoreLoaded's record of
+// job.
+func initRestoreLoaded(rs *v1beta1.RestoreStatus, job *batchv1.Job) bool {
+	return rs != nil && rs.Phase == v1beta1.BackupPhaseRunning && rs.CompletionTime != nil && sameRestoreJob(rs, job)
+}
+
+// restoreRecordRank is how far rs records the outcome of the Job with uid: 0
+// not at all, 1 loaded (recordInitRestoreLoaded), 2 ended.
+func restoreRecordRank(rs *v1beta1.RestoreStatus, uid string) int {
+	switch {
+	case rs == nil || uid == "" || rs.JobUID != uid:
+		return 0
+	case initRestoreTerminal(rs):
+		return 2
+	case rs.CompletionTime != nil:
+		return 1
+	}
+	return 0
 }
 
 // createRestoreJob creates the restore Job against targetSite once
@@ -708,6 +852,9 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 // records Pending with the reason it waits otherwise.
 func (r *MysqlFailoverGroupReconciler) createRestoreJob(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, targetSite string, ready bool, wait string, refuse bool) (time.Duration, error) {
 	if !ready {
+		if r.setRestoreTargetLost(ctx, fg, targetSite) {
+			return 30 * time.Second, nil
+		}
 		if refuse {
 			r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreTargetUnavailable,
 				"refusing to run restore: active site %q is not writable / not ready",
@@ -736,6 +883,9 @@ func (r *MysqlFailoverGroupReconciler) createRestoreJob(ctx context.Context, fg 
 		return 0, fmt.Errorf("get target deployment: %w", err)
 	}
 	if !deploymentRolledOut(&deploy) {
+		if r.setRestoreTargetLost(ctx, fg, targetSite) {
+			return 30 * time.Second, nil
+		}
 		r.setRestorePending(ctx, fg, targetSite, "waiting for target MySQL Deployment to become ready")
 		return 10 * time.Second, nil
 	}
@@ -770,6 +920,9 @@ func (r *MysqlFailoverGroupReconciler) createRestoreJob(ctx context.Context, fg 
 	if err := controllerutil.SetControllerReference(fg, built, r.Scheme); err != nil {
 		return 0, fmt.Errorf("set restore job owner ref: %w", err)
 	}
+	if wait, err := r.prepareInitRestoreSettings(ctx, fg, targetSite, built); wait > 0 || err != nil {
+		return wait, err
+	}
 	// Hold the source backup against retention, artifact cleanup and the
 	// PITR binlog cutoff before the Job that reads it exists (#275). The
 	// hold is taken only now, once the Job can be built, so a restore
@@ -802,12 +955,13 @@ func (r *MysqlFailoverGroupReconciler) createRestoreJob(ctx context.Context, fg 
 	}
 	now := metav1.Now()
 	running := &v1beta1.RestoreStatus{
-		Phase:      v1beta1.BackupPhaseRunning,
-		JobName:    built.Name,
-		JobUID:     string(built.UID),
-		TargetSite: targetSite,
-		StartTime:  &now,
-		Message:    "restore Job created",
+		Phase:            v1beta1.BackupPhaseRunning,
+		JobName:          built.Name,
+		JobUID:           string(built.UID),
+		TargetSite:       targetSite,
+		TargetServerUUID: built.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
+		StartTime:        &now,
+		Message:          "restore Job created",
 	}
 	applyRestoreMetadataToStatus(running, sourceMeta)
 	r.setRestoreStatus(ctx, fg, running)
@@ -825,17 +979,33 @@ func (r *MysqlFailoverGroupReconciler) createRestoreJob(ctx context.Context, fg 
 // for as long as the wait lasts. The backup says which group it waits for
 // (ArtifactCleanup=False/HeldByRestore); the message here names the backup,
 // so the wait is visible from the restore as well.
-func (r *MysqlFailoverGroupReconciler) setRestorePending(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, targetSite, msg string) {
+//
+// It reports whether it recorded a new message.
+func (r *MysqlFailoverGroupReconciler) setRestorePending(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, targetSite, msg string) bool {
 	msg += r.pinnedBackupDeletionNote(ctx, fg)
 	if prev := fg.Status.Restore; prev != nil && prev.Phase == v1beta1.BackupPhasePending &&
 		prev.TargetSite == targetSite && prev.Message == msg && prev.JobName == "" {
-		return
+		return false
 	}
-	r.setRestoreStatus(ctx, fg, &v1beta1.RestoreStatus{
+	return r.setRestoreStatus(ctx, fg, &v1beta1.RestoreStatus{
 		Phase:      v1beta1.BackupPhasePending,
 		TargetSite: targetSite,
 		Message:    msg,
 	})
+}
+
+// setRestoreTargetLost records a Pending restore whose target will not come
+// back, with one Event, and reports whether that is so.
+func (r *MysqlFailoverGroupReconciler) setRestoreTargetLost(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, targetSite string) bool {
+	lost, _ := r.lostRestoreSeed(ctx, fg, targetSite)
+	if lost == "" {
+		return false
+	}
+	msg := lost + ". " + initRestoreEmptyTarget(fg)
+	if r.setRestorePending(ctx, fg, targetSite, msg) {
+		r.Recorder.Event(fg, corev1.EventTypeWarning, v1beta1.EventRestoreTargetLost, msg)
+	}
+	return true
 }
 
 // pinnedBackupDeletionNote returns the sentence a waiting restore adds to
@@ -888,7 +1058,14 @@ func deploymentRolledOut(deploy *appsv1.Deployment) bool {
 // behind could otherwise put an ended attempt's pin back on a status that
 // is not terminal, which would turn a hold that readers have seen dead
 // live again, or erase the pin a newer attempt wrote.
+//
+// A record of the same Job's outcome that the caller did not know, or that
+// rs would undo, stays: the write is refused and the caller tries again.
 func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, rs *v1beta1.RestoreStatus) bool {
+	known := 0
+	if rs != nil {
+		known = restoreRecordRank(fg.Status.Restore, rs.JobUID)
+	}
 	err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
 		var live v1beta1.MysqlFailoverGroup
 		if err := r.restoreHoldReader().Get(ctx, client.ObjectKeyFromObject(fg), &live); err != nil {
@@ -899,6 +1076,14 @@ func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg 
 			// belongs to is gone with its group.
 			return apierrors.NewNotFound(v1beta1.GroupVersion.WithResource("mysqlfailovergroups").GroupResource(), fg.Name)
 		}
+		if rs != nil {
+			// The caller judged this Job from a copy that lacks what is
+			// stored about it, or would take the record back.
+			stored := restoreRecordRank(live.Status.Restore, rs.JobUID)
+			if stored > known || stored > restoreRecordRank(rs, rs.JobUID) {
+				return errRestoreRecordNewer
+			}
+		}
 		base := live.DeepCopy()
 		live.Status.Restore = carryRestorePin(live.Status.Restore, rs)
 		if err := r.Status().Patch(ctx, &live, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
@@ -907,6 +1092,10 @@ func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg 
 		*fg = live
 		return nil
 	})
+	if errors.Is(err, errRestoreRecordNewer) {
+		log.FromContext(ctx).Info("restore status not written: a newer record of the same Job is stored", "fg", fg.Name, "phase", rs.Phase)
+		return false
+	}
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			phase := v1beta1.BackupPhase("")
@@ -919,6 +1108,8 @@ func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg 
 	}
 	return true
 }
+
+var errRestoreRecordNewer = errors.New("a newer record of the restore Job is stored")
 
 // carryRestorePin returns the status to store for next, given the stored
 // status prev. The pinned source backup stays with the attempt, and on the
@@ -1009,7 +1200,8 @@ type restoreJobInputs struct {
 	// ExtraEnv is appended to the container env verbatim. Used by
 	// in-place restore to inject BLOODRAVEN_DROP_ALL_USER_SCHEMAS,
 	// BLOODRAVEN_DROP_SCHEMAS, BLOODRAVEN_RESET_REPLICATION and
-	// BLOODRAVEN_REQUIRE_OFFLINE_MODE.
+	// BLOODRAVEN_REQUIRE_OFFLINE_MODE, and by both paths for
+	// BLOODRAVEN_RESTORE_SETTINGS.
 	ExtraEnv []corev1.EnvVar
 	// FreshTarget marks a restore into an empty instance with no GTID
 	// history of its own (bootstrap). Only then may the load install the
@@ -1026,14 +1218,19 @@ type restoreJobInputs struct {
 // and writable mysqlsh home + /tmp emptyDirs are attached so
 // ReadOnlyRootFilesystem=true is compatible with mysqlsh.
 func (r *MysqlFailoverGroupReconciler) buildRestoreJob(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, targetSite, credsName string) (*batchv1.Job, error) {
+	settingsEnv, err := initRestoreSettingsEnv(ctx, fg, targetSite)
+	if err != nil {
+		return nil, err
+	}
 	return r.buildRestoreJobSpec(ctx, fg, restoreJobInputs{
 		JobName:     restoreJobName(fg.Name, targetSite),
 		TargetSite:  targetSite,
 		CredsName:   credsName,
 		Source:      fg.Spec.InitFromBackup.Source,
-		LoadOptions: fg.Spec.InitFromBackup.LoadOptions,
+		LoadOptions: deferIndexesByDefault(fg.Spec.InitFromBackup.LoadOptions),
 		PointInTime: fg.Spec.InitFromBackup.PointInTime,
 		Decryption:  fg.Spec.InitFromBackup.Decryption,
+		ExtraEnv:    settingsEnv,
 		FreshTarget: true,
 	})
 }

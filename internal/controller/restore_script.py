@@ -39,6 +39,21 @@
 #                                     collide with the old replication
 #                                     metadata.
 #
+# Optional server settings env (initFromBackup and full-instance
+# restoreInPlace; absent = change no server setting for speed):
+#   BLOODRAVEN_RESTORE_SETTINGS       JSON object, version 1:
+#                                       v                  1
+#                                       relaxReplaySync    commit without syncing
+#                                                          each transaction during
+#                                                          the binlog replay
+#                                       redoCapacityBytes  redo log capacity to raise
+#                                                          to for the load, 0 = leave
+#                                       disableRedoLog     load without the InnoDB redo
+#                                                          log (initFromBackup only)
+#                                       configured         the group's own values,
+#                                                          which are put back
+#                                     See "Temporary server settings" below.
+#
 # Optional PITR env (enables post-load binlog replay; see
 # site/content/docs/7.backup-and-restore/2.backup-restore.md):
 #   BLOODRAVEN_PITR_MODE              timestamp or latest. Its presence turns
@@ -78,6 +93,7 @@ import signal
 import ssl
 import subprocess
 import sys
+import time
 import urllib.parse
 
 import mysqlsh  # type: ignore
@@ -815,7 +831,9 @@ def _open_check_session(conn, what):
 
 
 def _mysql_replay_command(host, port, user):
-    cmd = ["mysql", "--binary-mode", "-h", host, "-P", str(port), "-u", user]
+    # --skip-reconnect: a client that reconnected to a restarted server would
+    # go on past transactions the server lost.
+    cmd = ["mysql", "--binary-mode", "--skip-reconnect", "-h", host, "-P", str(port), "-u", user]
     # The C client defaults to --ssl-mode=PREFERRED; match the mysqlsh
     # session instead of relying on that default.
     ssl_mode, ssl_ca = _tls_options()
@@ -1267,6 +1285,361 @@ def _restore_local_infile(session, prev):
     print("BLOODRAVEN_LOCAL_INFILE_RESTORED value={}".format(want), flush=True)
 
 
+# --------------------------------------------------------------------
+# Temporary server settings
+# --------------------------------------------------------------------
+#
+# BLOODRAVEN_RESTORE_SETTINGS lets the script change server settings that make
+# the restore faster, on a target no application can reach:
+#
+#   - the redo log capacity, raised before the load;
+#   - the InnoDB redo log itself, off for the load of an empty new server
+#     only. A mysqld that dies meanwhile refuses to start again, so its data
+#     directory has to be discarded, which costs nothing but this load;
+#   - sync_binlog=0, and innodb_flush_log_at_trx_commit=2 where it is 1, for
+#     the binlog replay only. The flush setting never becomes 0: a mysqld that
+#     dies would then keep GTIDs in its binlog whose rows InnoDB lost, and R6
+#     compares GTIDs only.
+#
+# The values put back are the configured ones the operator rendered, never
+# what the server held before: after a killed attempt that is the temporary
+# value. Changing a setting is an optimisation, so failing to is a warning.
+# Failing to put a sync setting back fails the restore: the server would go
+# live losing acknowledged commits in a crash. So does a redo log that stays
+# off, for the same reason and because CLONE refuses such a server. A redo log
+# that stays larger loses nothing, so that is a warning too. The operator puts
+# back what is left, and everything a SIGKILLed script never got to.
+#
+# While syncing is relaxed a crash can lose transactions the server had
+# acknowledged. The replay therefore counts only if the server started once
+# from before the change until after R6, and only after everything it wrote was
+# flushed to disk (_flush_logs).
+
+_SETTINGS_KEYS = {"v", "relaxReplaySync", "redoCapacityBytes", "disableRedoLog", "configured"}
+_SETTINGS_CONFIGURED = {
+    "sync_binlog": re.compile(r"[0-9]{1,10}"),
+    "innodb_flush_log_at_trx_commit": re.compile(r"[012]"),
+    "innodb_redo_log_capacity": re.compile(r"DEFAULT|[0-9]{1,15}"),
+}
+_SYNC_SETTINGS = ("sync_binlog", "innodb_flush_log_at_trx_commit")
+_REDO_SETTING = "innodb_redo_log_capacity"
+_REDO_LEFT = "cannot put the redo log capacity back; the operator does"
+# The server rounds the redo log capacity down to whole MiB.
+_REDO_UNIT = 1024 * 1024
+# The server's start time is its clock less Uptime, read apart, so it can
+# differ by a second or two within one boot, if a sample took no longer than
+# _BOOT_SAMPLE_SECONDS.
+_BOOT_TOLERANCE = 2
+_BOOT_SAMPLE_SECONDS = 1
+_BOOT_TRIES = 3  # before the replay, which can also run with full syncing
+_BOOT_PROOF_SECONDS = 60  # after it, when no proof costs the whole restore
+_CLOCK_DRIFT = 0.001
+
+
+def _restore_settings():
+    """The parsed BLOODRAVEN_RESTORE_SETTINGS, or None when it is absent.
+    Anything but a well-formed version 1 document fails the restore while
+    the target is untouched."""
+    raw = os.environ.get("BLOODRAVEN_RESTORE_SETTINGS")
+    if raw is None:
+        return None
+    try:
+        doc = json.loads(raw)
+        _require(isinstance(doc, dict), "not an object")
+        _require(type(doc.get("v")) is int and doc["v"] == 1, "unsupported version {!r}".format(doc.get("v")))
+        _require(set(doc) == _SETTINGS_KEYS, "unexpected or missing fields: {}".format(sorted(set(doc) ^ _SETTINGS_KEYS)))
+        _require(type(doc["relaxReplaySync"]) is bool, "relaxReplaySync is not a boolean")
+        _require(type(doc["redoCapacityBytes"]) is int and doc["redoCapacityBytes"] >= 0, "redoCapacityBytes is not a size")
+        _require(type(doc["disableRedoLog"]) is bool, "disableRedoLog is not a boolean")
+        # A crash would cost a live server its data directory.
+        _require(not doc["disableRedoLog"] or not (os.environ.get("BLOODRAVEN_DROP_SCHEMAS", "").strip() or _bool("BLOODRAVEN_DROP_ALL_USER_SCHEMAS")),
+                 "disableRedoLog is only for a new server, not for a restore in place")
+        configured = doc["configured"]
+        _require(isinstance(configured, dict) and set(configured) == set(_SETTINGS_CONFIGURED), "configured does not name exactly {}".format(sorted(_SETTINGS_CONFIGURED)))
+        for name, pattern in _SETTINGS_CONFIGURED.items():
+            _require(isinstance(configured[name], str) and pattern.fullmatch(configured[name]), "configured.{} is {!r}".format(name, configured[name]))
+    except ValueError as e:
+        _fail("BLOODRAVEN_RESTORE_SETTINGS_INVALID: {}".format(e))
+    return doc
+
+
+def _read_global(session, name):
+    row = session.run_sql("SELECT @@GLOBAL." + name).fetch_one()
+    if row is None or row[0] is None:
+        raise RuntimeError("{} reads as NULL".format(name))
+    return int(row[0])
+
+
+def _global_status(session, name):
+    """A status variable, or None. SHOW needs no performance_schema grant."""
+    row = session.run_sql("SHOW GLOBAL STATUS LIKE '{}'".format(name)).fetch_one()
+    return None if row is None or row[1] is None else str(row[1]).strip()
+
+
+class _SlowSample(RuntimeError):
+    pass
+
+
+def _server_boot(session):
+    """((server_uuid, start time in Unix seconds, uptime), begin, end): the
+    server's boot, and when it was read on this process's clock. Raises on a
+    sample that took too long to compare."""
+    begin = time.monotonic()
+    uptime = _global_status(session, "Uptime")
+    row = session.run_sql("SELECT @@server_uuid, UNIX_TIMESTAMP()").fetch_one()
+    if not uptime or row is None or not row[0] or row[1] is None:
+        raise RuntimeError("the server does not report its server_uuid and uptime")
+    end = time.monotonic()
+    if end - begin > _BOOT_SAMPLE_SECONDS:
+        raise _SlowSample("reading them took {:.1f}s, more than {}s".format(end - begin, _BOOT_SAMPLE_SECONDS))
+    return (str(row[0]).strip().lower(), int(row[1]) - int(uptime), int(uptime)), begin, end
+
+
+def _redo_log_enabled(session):
+    value = (_global_status(session, "Innodb_redo_log_enabled") or "").upper()
+    if value not in ("ON", "OFF"):
+        raise RuntimeError("the server does not report whether its InnoDB redo log is enabled")
+    return value == "ON"
+
+
+def _flush_logs(session):
+    """Sync what InnoDB and the binlog hold in memory or in the page cache.
+    NO_WRITE_TO_BINLOG: a logged FLUSH would add a GTID that R6 refuses."""
+    session.run_sql("FLUSH NO_WRITE_TO_BINLOG ENGINE LOGS")
+    session.run_sql("FLUSH NO_WRITE_TO_BINLOG BINARY LOGS")
+
+
+def _settings_warning(what, error):
+    print("BLOODRAVEN_RESTORE_SETTINGS_WARNING: {}: {}".format(what, error), file=sys.stderr, flush=True)
+
+
+class _ServerSettings:
+    """The temporary settings of one restore. Every method does nothing
+    without a settings document."""
+
+    def __init__(self, doc, conn):
+        self.doc = doc
+        self.conn = conn
+        self.redo_pending = False  # the redo log may be left raised
+        self.boot = None  # set while a relaxed replay needs its proof
+        self.boot_read = 0.0  # when boot was read, on this process's clock
+        self.sync_pending = False  # a sync setting may be left to put back
+        self.redo_off = False  # the redo log may be left disabled
+
+    def raise_redo(self, session):
+        want = self.doc["redoCapacityBytes"] if self.doc else 0
+        if not want:
+            return
+        try:
+            have = _read_global(session, _REDO_SETTING)
+            self.redo_pending = True
+            if have >= want:
+                print("BLOODRAVEN_RESTORE_REDO_CAPACITY_KEPT bytes={}".format(have), flush=True)
+                return
+            session.run_sql("SET GLOBAL {}={}".format(_REDO_SETTING, want))
+            print("BLOODRAVEN_RESTORE_REDO_CAPACITY_RAISED from={} to={}".format(have, want), flush=True)
+        except Exception as e:  # noqa: BLE001
+            _settings_warning("cannot raise the redo log capacity; loading with the configured one", e)
+
+    def disable_redo_log(self, session):
+        """Only on a server without user schemas. A server that refuses
+        loads with its redo log on. One that holds schemas never loads with
+        it off: a crash would cost those too."""
+        if not self.doc or not self.doc["disableRedoLog"]:
+            return
+        try:
+            schemas = _list_user_schemas(session)
+            # OFF already: an earlier attempt was killed.
+            self.redo_off = not _redo_log_enabled(session)
+            if schemas:
+                self._require_redo_log(session)
+                print("BLOODRAVEN_RESTORE_REDO_LOG_KEPT schemas={}".format(len(schemas)), flush=True)
+                return
+            self.redo_off = True
+            session.run_sql("ALTER INSTANCE DISABLE INNODB REDO_LOG")
+            print("BLOODRAVEN_RESTORE_REDO_LOG_DISABLED", flush=True)
+        except Exception as e:  # noqa: BLE001
+            _settings_warning("cannot turn the InnoDB redo log off for the load", e)
+
+    def _enable_redo_log(self, session):
+        """ENABLE returns once everything the load wrote is flushed, which
+        can take a while."""
+        if not self.redo_off:
+            return
+        if not _redo_log_enabled(session):
+            session.run_sql("ALTER INSTANCE ENABLE INNODB REDO_LOG")
+            if not _redo_log_enabled(session):
+                raise RuntimeError("the InnoDB redo log is still disabled after ALTER INSTANCE ENABLE INNODB REDO_LOG")
+            print("BLOODRAVEN_RESTORE_REDO_LOG_ENABLED", flush=True)
+        self.redo_off = False
+
+    def load_done(self):
+        """Right after the load, before anything is proven or replayed: a
+        server whose redo log does not come back fails the restore. On a new
+        session, as the load may have outlasted the main one."""
+        if not self.redo_off:
+            return
+        self._require_redo_log()
+
+    def _require_redo_log(self, session=None):
+        try:
+            self._enable_redo_log(session or mysqlsh.globals.shell.open_session(self.conn))
+        except Exception as e:  # noqa: BLE001
+            _fail("BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK_FAILED: cannot turn the InnoDB redo log back on: {}".format(e))
+
+    def relax_sync(self, session):
+        if not self.doc or not self.doc["relaxReplaySync"]:
+            return
+        self.sync_pending = True
+        try:
+            for left in reversed(range(_BOOT_TRIES)):
+                try:
+                    boot, _, since = _server_boot(session)
+                    break
+                except _SlowSample:
+                    if not left:
+                        raise
+            # verify_same_boot could miss a restart this soon after a start.
+            _require(boot[2] > _BOOT_TOLERANCE, "the server started only {}s ago".format(boot[2]))
+            # Also proves, before anything depends on it, that this account
+            # may flush.
+            _flush_logs(session)
+        except Exception as e:  # noqa: BLE001
+            _settings_warning("cannot prove a relaxed replay; replaying with the configured commit syncing", e)
+            return
+        # From here on the replay needs the proof, even if a SET fails: it
+        # may have taken effect.
+        self.boot, self.boot_read = boot, since
+        try:
+            session.run_sql("SET GLOBAL sync_binlog=0")
+            if _read_global(session, "innodb_flush_log_at_trx_commit") == 1:
+                session.run_sql("SET GLOBAL innodb_flush_log_at_trx_commit=2")
+            print("BLOODRAVEN_RESTORE_SYNC_RELAXED", flush=True)
+        except Exception as e:  # noqa: BLE001
+            _settings_warning("cannot relax commit syncing for the replay", e)
+
+    def _ensure(self, session, name):
+        want = int(self.doc["configured"][name])
+        if _read_global(session, name) == want:
+            return
+        session.run_sql("SET GLOBAL {}={}".format(name, want))
+        have = _read_global(session, name)
+        if have != want:
+            raise RuntimeError("{} reads {} after it was set to {}".format(name, have, want))
+
+    def _ensure_redo(self, session):
+        """Only a raise is undone: this run's, or the same one left by a
+        killed attempt. Any other value is somebody else's. The server
+        shrinks the log in the background."""
+        raised = self.doc["redoCapacityBytes"] // _REDO_UNIT * _REDO_UNIT
+        have = _read_global(session, _REDO_SETTING)
+        if have != raised:
+            return
+        want = self.doc["configured"][_REDO_SETTING]
+        session.run_sql("SET GLOBAL {}={}".format(_REDO_SETTING, want))
+        have = _read_global(session, _REDO_SETTING)
+        if want == "DEFAULT":
+            ok = have != raised
+        else:
+            ok = have in (int(want), int(want) // _REDO_UNIT * _REDO_UNIT)
+        if not ok:
+            raise RuntimeError("{} reads {} after it was set to {}".format(_REDO_SETTING, have, want))
+
+    def _pending(self):
+        return self.redo_off or self.sync_pending or self.redo_pending
+
+    def put_back(self, session):
+        """Set and read back the configured values, every one even if
+        another fails. Raises when the redo log or a sync setting is not in
+        place."""
+        errors = []
+        try:
+            self._enable_redo_log(session)
+        except Exception as e:  # noqa: BLE001
+            errors.append(str(e))
+        if self.sync_pending:
+            for name in _SYNC_SETTINGS:
+                try:
+                    self._ensure(session, name)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(str(e))
+            self.sync_pending = bool(errors)
+        if self.redo_pending:
+            try:
+                self._ensure_redo(session)
+                self.redo_pending = False
+            except Exception as e:  # noqa: BLE001
+                _settings_warning(_REDO_LEFT, e)
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        if not self._pending():
+            print("BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK", flush=True)
+
+    def finish(self, session=None):
+        """The successful path: put everything back, then make what a relaxed
+        replay wrote durable. A sync setting that is not back fails the
+        restore. Without a session it opens one: the load may have outlasted
+        the main session."""
+        if not self._pending():
+            return
+        try:
+            if session is None:
+                session = mysqlsh.globals.shell.open_session(self.conn)
+            self.put_back(session)
+        except Exception as e:  # noqa: BLE001
+            if self.sync_pending:
+                _fail("BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK_FAILED: {}".format(e))
+            _settings_warning(_REDO_LEFT, e)
+        if self.boot is not None:
+            try:
+                _flush_logs(session)
+            except Exception as e:  # noqa: BLE001
+                _fail("BLOODRAVEN_PITR_FAILED: cannot flush the replayed transactions to disk: {}".format(e))
+
+    def verify_same_boot(self, session):
+        """After R6: the server that proved the replay is the one that ran
+        all of it, so no crash lost part of it meanwhile. Its start time must
+        be the same, and its uptime must have grown by the time that passed
+        here: a clock step could make the start time of another boot match."""
+        if self.boot is None:
+            return
+        deadline = time.monotonic() + _BOOT_PROOF_SECONDS
+        while True:
+            try:
+                session = session or mysqlsh.globals.shell.open_session(self.conn)
+                (uuid, started, uptime), read, _ = _server_boot(session)
+                break
+            except Exception as e:  # noqa: BLE001
+                if time.monotonic() >= deadline:
+                    _fail("BLOODRAVEN_PITR_FAILED: cannot prove that the server did not restart during the replay: {}".format(e))
+                if not isinstance(e, _SlowSample):
+                    session = None  # it may be gone
+            time.sleep(1)
+        elapsed = read - self.boot_read
+        # The script and the server may run on nodes whose clocks drift apart.
+        grown = uptime - self.boot[2] >= elapsed - _BOOT_TOLERANCE - elapsed * _CLOCK_DRIFT
+        if uuid != self.boot[0] or abs(started - self.boot[1]) > _BOOT_TOLERANCE or not grown:
+            _fail("BLOODRAVEN_PITR_FAILED: the server restarted during the replay, or its clock was set back (server_uuid {} started at {} with uptime {}s, "
+                  "before the replay {} at {} with uptime {}s, {:.0f}s earlier); "
+                  "a crash while commit syncing was relaxed can lose replayed rows: empty the target and retry".format(
+                      uuid, started, uptime, *self.boot, elapsed))
+
+    def abandon(self):
+        """One more try, best effort, at whatever is still left when the
+        restore ends, failed or not. The operator puts back the rest."""
+        if not self._pending():
+            return
+        try:
+            session = mysqlsh.globals.shell.open_session(self.conn)
+            self.put_back(session)
+            session.close()
+        except Exception as e:  # noqa: BLE001
+            _settings_warning("cannot put the configured settings back; the operator does", e)
+            if self.redo_off:
+                print("BLOODRAVEN_RESTORE_REDO_LOG_LEFT_DISABLED: if mysqld died during the load, it does not start again with this data directory "
+                      "(MY-013598): discard it and restore again", file=sys.stderr, flush=True)
+
+
 def _target_coordinates(session):
     gtid = ""
     try:
@@ -1311,7 +1684,47 @@ def _print_restore_complete(session):
 # --------------------------------------------------------------------
 
 
+def _load(session, input_url, opts, settings):
+    """Everything destructive: the in-place preflight and the dump load."""
+    # util.loadDump() needs @@GLOBAL.local_infile=ON. Establish that FIRST:
+    # everything below this line is destructive, and a load that cannot
+    # possibly succeed must not be preceded by a DROP. Exits(2) here leave
+    # the target untouched. The prior value is put back in the finally,
+    # which also runs on the sys.exit(2) paths below, so a hardened primary
+    # ends up OFF again whatever happens.
+    local_infile_state = {"previous": None}
+    try:
+        _claim_full_restore(session)
+        _prepare_local_infile(session, local_infile_state)
+        # Destructive preflight for in-place restore. The bootstrap restore
+        # path does not set any of the triggering env vars, so these are
+        # no-ops outside of spec.restoreInPlace.
+        _require_offline_mode(session)
+        try:
+            _maybe_reset_replication(session)
+            _maybe_preflight_drops(session)
+        except Exception as e:  # noqa: BLE001
+            print("BLOODRAVEN_PREFLIGHT_FAILED: {}".format(e), file=sys.stderr,
+                  flush=True)
+            sys.exit(2)
+
+        # After the drops, which free the space the larger log takes.
+        settings.raise_redo(session)
+        settings.disable_redo_log(session)
+        try:
+            mysqlsh.globals.util.load_dump(input_url, opts)
+        except Exception as e:  # noqa: BLE001
+            print("BLOODRAVEN_LOAD_FAILED: {}".format(e), file=sys.stderr,
+                  flush=True)
+            sys.exit(2)
+    finally:
+        _restore_local_infile(session, local_infile_state["previous"])
+
+    print("BLOODRAVEN_LOAD_COMPLETE input={}".format(input_url), flush=True)
+
+
 def main():
+    settings_doc = _restore_settings()
     host = os.environ["BLOODRAVEN_MYSQL_HOST"]
     input_url = os.environ["BLOODRAVEN_INPUT_URL"]
     user, password = _resolve_credentials()
@@ -1370,51 +1783,31 @@ def main():
         _verify_pitr_plan(session, coverage)
         local = _target_local_gtids(session, coverage)
 
-    # util.loadDump() needs @@GLOBAL.local_infile=ON. Establish that FIRST:
-    # everything below this line is destructive, and a load that cannot
-    # possibly succeed must not be preceded by a DROP. Exits(2) here leave
-    # the target untouched. The prior value is put back in the finally,
-    # which also runs on the sys.exit(2) paths below, so a hardened primary
-    # ends up OFF again whatever happens.
-    local_infile_state = {"previous": None}
+    settings = _ServerSettings(settings_doc, conn)
     try:
-        _claim_full_restore(session)
-        _prepare_local_infile(session, local_infile_state)
-        # Destructive preflight for in-place restore. The bootstrap restore
-        # path does not set any of the triggering env vars, so these are
-        # no-ops outside of spec.restoreInPlace.
-        _require_offline_mode(session)
-        try:
-            _maybe_reset_replication(session)
-            _maybe_preflight_drops(session)
-        except Exception as e:  # noqa: BLE001
-            print("BLOODRAVEN_PREFLIGHT_FAILED: {}".format(e), file=sys.stderr,
-                  flush=True)
-            sys.exit(2)
+        _load(session, input_url, opts, settings)
+        settings.load_done()
 
-        try:
-            mysqlsh.globals.util.load_dump(input_url, opts)
-        except Exception as e:  # noqa: BLE001
-            print("BLOODRAVEN_LOAD_FAILED: {}".format(e), file=sys.stderr,
-                  flush=True)
-            sys.exit(2)
+        # Optional PITR replay on top of the loaded dump. Each proof runs on
+        # a session opened after the step before it, which may have outlasted
+        # the server's wait_timeout.
+        executed = None
+        if coverage is None:
+            settings.finish()
+        else:
+            check = _open_check_session(conn, "prove the loaded baseline (R2)")
+            _verify_pitr_baseline(check, coverage, local)
+            _print_pitr_findings(coverage)
+            if coverage["segments"]:
+                settings.relax_sync(check)
+            check.close()
+            _run_pitr_segments(host_only, port, user, password, coverage, mysqlbinlog)
+            session = _open_check_session(conn, "prove the replay (R6)")
+            settings.finish(session)
+            executed = _verify_pitr_result(session, coverage, local)
+            settings.verify_same_boot(session)
     finally:
-        _restore_local_infile(session, local_infile_state["previous"])
-
-    print("BLOODRAVEN_LOAD_COMPLETE input={}".format(input_url), flush=True)
-
-    # Optional PITR replay on top of the loaded dump. Each proof runs on a
-    # session opened after the step before it, which may have outlasted
-    # the server's wait_timeout.
-    executed = None
-    if coverage is not None:
-        check = _open_check_session(conn, "prove the loaded baseline (R2)")
-        _verify_pitr_baseline(check, coverage, local)
-        check.close()
-        _print_pitr_findings(coverage)
-        _run_pitr_segments(host_only, port, user, password, coverage, mysqlbinlog)
-        session = _open_check_session(conn, "prove the replay (R6)")
-        executed = _verify_pitr_result(session, coverage, local)
+        settings.abandon()
 
     _print_restore_complete(session)
     if coverage is not None:

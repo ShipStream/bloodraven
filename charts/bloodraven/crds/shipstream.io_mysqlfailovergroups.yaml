@@ -6092,6 +6092,21 @@ spec:
                     description: LoadOptions are forwarded to util.loadDump(). Omit
                       for sane defaults.
                     properties:
+                      deferTableIndexes:
+                        description: |-
+                          DeferTableIndexes selects the secondary indexes that are built after
+                          a table's data is loaded instead of while it is loaded. All keeps a
+                          large load from slowing down as its indexes grow, but each build
+                          sorts its index in temporary files on the MySQL server
+                          (innodb_tmpdir, else tmpdir), which need free space there. Fulltext
+                          defers full-text indexes only and needs far less temporary space.
+                          Omitted means All for initFromBackup and a full-instance
+                          restoreInPlace, and Fulltext for a single-schema restoreInPlace or
+                          when loadIndexes is false. All is refused with loadIndexes: false.
+                        enum:
+                        - All
+                        - Fulltext
+                        type: string
                       excludeSchemas:
                         description: |-
                           ExcludeSchemas, if non-empty, skips these schemas during load.
@@ -6137,6 +6152,12 @@ spec:
                         minimum: 1
                         type: integer
                     type: object
+                    x-kubernetes-validations:
+                    - message: 'deferTableIndexes: All requires loadIndexes to be
+                        true: with loadIndexes: false the deferred indexes would never
+                        be built'
+                      rule: '!has(self.deferTableIndexes) || self.deferTableIndexes
+                        != ''All'' || !has(self.loadIndexes) || self.loadIndexes'
                   pointInTime:
                     description: |-
                       PointInTime, when set, enables post-load binlog replay to recover
@@ -6909,6 +6930,21 @@ spec:
                       operator also forces skipBinlog to false so the DROP+load flows
                       through the primary's binlog to the replica.
                     properties:
+                      deferTableIndexes:
+                        description: |-
+                          DeferTableIndexes selects the secondary indexes that are built after
+                          a table's data is loaded instead of while it is loaded. All keeps a
+                          large load from slowing down as its indexes grow, but each build
+                          sorts its index in temporary files on the MySQL server
+                          (innodb_tmpdir, else tmpdir), which need free space there. Fulltext
+                          defers full-text indexes only and needs far less temporary space.
+                          Omitted means All for initFromBackup and a full-instance
+                          restoreInPlace, and Fulltext for a single-schema restoreInPlace or
+                          when loadIndexes is false. All is refused with loadIndexes: false.
+                        enum:
+                        - All
+                        - Fulltext
+                        type: string
                       excludeSchemas:
                         description: |-
                           ExcludeSchemas, if non-empty, skips these schemas during load.
@@ -6954,6 +6990,12 @@ spec:
                         minimum: 1
                         type: integer
                     type: object
+                    x-kubernetes-validations:
+                    - message: 'deferTableIndexes: All requires loadIndexes to be
+                        true: with loadIndexes: false the deferred indexes would never
+                        be built'
+                      rule: '!has(self.deferTableIndexes) || self.deferTableIndexes
+                        != ''All'' || !has(self.loadIndexes) || self.loadIndexes'
                   source:
                     description: Source is a tagged reference to the artifact to restore.
                     properties:
@@ -9656,8 +9698,10 @@ spec:
                     - name
                     type: object
                   completionTime:
-                    description: CompletionTime is when the restore Job reached a
-                      terminal state.
+                    description: |-
+                      CompletionTime is when the restore Job reached a terminal state.
+                      With phase Running it means that the Job succeeded and the operator
+                      has not finished checking the target yet.
                     format: date-time
                     type: string
                   jobName:
@@ -9934,6 +9978,12 @@ spec:
                   startTime:
                     description: StartTime is when the restore Job was created.
                     format: date-time
+                    type: string
+                  targetServerUUID:
+                    description: |-
+                      TargetServerUUID is the `server_uuid` of the MySQL server the restore
+                      Job was created to load. The restore succeeds only while TargetSite
+                      runs that server.
                     type: string
                   targetSite:
                     description: TargetSite is the site name whose MySQL instance
@@ -11074,8 +11124,11 @@ spec:
             || self.spec.initFromBackup.loadOptions.skipBinlog == oldSelf.spec.initFromBackup.loadOptions.skipBinlog))
             && (has(self.spec.initFromBackup.loadOptions.loadIndexes) == has(oldSelf.spec.initFromBackup.loadOptions.loadIndexes)
             && (!has(self.spec.initFromBackup.loadOptions.loadIndexes) || self.spec.initFromBackup.loadOptions.loadIndexes
-            == oldSelf.spec.initFromBackup.loadOptions.loadIndexes)) && (has(self.spec.initFromBackup.loadOptions.includeSchemas)
-            ? self.spec.initFromBackup.loadOptions.includeSchemas : []) == (has(oldSelf.spec.initFromBackup.loadOptions.includeSchemas)
+            == oldSelf.spec.initFromBackup.loadOptions.loadIndexes)) && (has(self.spec.initFromBackup.loadOptions.deferTableIndexes)
+            ? self.spec.initFromBackup.loadOptions.deferTableIndexes : '''') == (has(oldSelf.spec.initFromBackup.loadOptions.deferTableIndexes)
+            ? oldSelf.spec.initFromBackup.loadOptions.deferTableIndexes : '''') &&
+            (has(self.spec.initFromBackup.loadOptions.includeSchemas) ? self.spec.initFromBackup.loadOptions.includeSchemas
+            : []) == (has(oldSelf.spec.initFromBackup.loadOptions.includeSchemas)
             ? oldSelf.spec.initFromBackup.loadOptions.includeSchemas : []) && (has(self.spec.initFromBackup.loadOptions.excludeSchemas)
             ? self.spec.initFromBackup.loadOptions.excludeSchemas : []) == (has(oldSelf.spec.initFromBackup.loadOptions.excludeSchemas)
             ? oldSelf.spec.initFromBackup.loadOptions.excludeSchemas : [])))) && (has(self.spec.initFromBackup.pointInTime)
@@ -17219,6 +17272,21 @@ spec:
                     description: LoadOptions are forwarded to util.loadDump(). Omit
                       for sane defaults.
                     properties:
+                      deferTableIndexes:
+                        description: |-
+                          DeferTableIndexes selects the secondary indexes that are built after
+                          a table's data is loaded instead of while it is loaded. All keeps a
+                          large load from slowing down as its indexes grow, but each build
+                          sorts its index in temporary files on the MySQL server
+                          (innodb_tmpdir, else tmpdir), which need free space there. Fulltext
+                          defers full-text indexes only and needs far less temporary space.
+                          Omitted means All for initFromBackup and a full-instance
+                          restoreInPlace, and Fulltext for a single-schema restoreInPlace or
+                          when loadIndexes is false. All is refused with loadIndexes: false.
+                        enum:
+                        - All
+                        - Fulltext
+                        type: string
                       excludeSchemas:
                         description: |-
                           ExcludeSchemas, if non-empty, skips these schemas during load.
@@ -17264,6 +17332,12 @@ spec:
                         minimum: 1
                         type: integer
                     type: object
+                    x-kubernetes-validations:
+                    - message: 'deferTableIndexes: All requires loadIndexes to be
+                        true: with loadIndexes: false the deferred indexes would never
+                        be built'
+                      rule: '!has(self.deferTableIndexes) || self.deferTableIndexes
+                        != ''All'' || !has(self.loadIndexes) || self.loadIndexes'
                   pointInTime:
                     description: |-
                       PointInTime, when set, enables post-load binlog replay to recover
@@ -18036,6 +18110,21 @@ spec:
                       operator also forces skipBinlog to false so the DROP+load flows
                       through the primary's binlog to the replica.
                     properties:
+                      deferTableIndexes:
+                        description: |-
+                          DeferTableIndexes selects the secondary indexes that are built after
+                          a table's data is loaded instead of while it is loaded. All keeps a
+                          large load from slowing down as its indexes grow, but each build
+                          sorts its index in temporary files on the MySQL server
+                          (innodb_tmpdir, else tmpdir), which need free space there. Fulltext
+                          defers full-text indexes only and needs far less temporary space.
+                          Omitted means All for initFromBackup and a full-instance
+                          restoreInPlace, and Fulltext for a single-schema restoreInPlace or
+                          when loadIndexes is false. All is refused with loadIndexes: false.
+                        enum:
+                        - All
+                        - Fulltext
+                        type: string
                       excludeSchemas:
                         description: |-
                           ExcludeSchemas, if non-empty, skips these schemas during load.
@@ -18081,6 +18170,12 @@ spec:
                         minimum: 1
                         type: integer
                     type: object
+                    x-kubernetes-validations:
+                    - message: 'deferTableIndexes: All requires loadIndexes to be
+                        true: with loadIndexes: false the deferred indexes would never
+                        be built'
+                      rule: '!has(self.deferTableIndexes) || self.deferTableIndexes
+                        != ''All'' || !has(self.loadIndexes) || self.loadIndexes'
                   source:
                     description: Source is a tagged reference to the artifact to restore.
                     properties:
@@ -20783,8 +20878,10 @@ spec:
                     - name
                     type: object
                   completionTime:
-                    description: CompletionTime is when the restore Job reached a
-                      terminal state.
+                    description: |-
+                      CompletionTime is when the restore Job reached a terminal state.
+                      With phase Running it means that the Job succeeded and the operator
+                      has not finished checking the target yet.
                     format: date-time
                     type: string
                   jobName:
@@ -21061,6 +21158,12 @@ spec:
                   startTime:
                     description: StartTime is when the restore Job was created.
                     format: date-time
+                    type: string
+                  targetServerUUID:
+                    description: |-
+                      TargetServerUUID is the `server_uuid` of the MySQL server the restore
+                      Job was created to load. The restore succeeds only while TargetSite
+                      runs that server.
                     type: string
                   targetSite:
                     description: TargetSite is the site name whose MySQL instance
@@ -22201,8 +22304,11 @@ spec:
             || self.spec.initFromBackup.loadOptions.skipBinlog == oldSelf.spec.initFromBackup.loadOptions.skipBinlog))
             && (has(self.spec.initFromBackup.loadOptions.loadIndexes) == has(oldSelf.spec.initFromBackup.loadOptions.loadIndexes)
             && (!has(self.spec.initFromBackup.loadOptions.loadIndexes) || self.spec.initFromBackup.loadOptions.loadIndexes
-            == oldSelf.spec.initFromBackup.loadOptions.loadIndexes)) && (has(self.spec.initFromBackup.loadOptions.includeSchemas)
-            ? self.spec.initFromBackup.loadOptions.includeSchemas : []) == (has(oldSelf.spec.initFromBackup.loadOptions.includeSchemas)
+            == oldSelf.spec.initFromBackup.loadOptions.loadIndexes)) && (has(self.spec.initFromBackup.loadOptions.deferTableIndexes)
+            ? self.spec.initFromBackup.loadOptions.deferTableIndexes : '''') == (has(oldSelf.spec.initFromBackup.loadOptions.deferTableIndexes)
+            ? oldSelf.spec.initFromBackup.loadOptions.deferTableIndexes : '''') &&
+            (has(self.spec.initFromBackup.loadOptions.includeSchemas) ? self.spec.initFromBackup.loadOptions.includeSchemas
+            : []) == (has(oldSelf.spec.initFromBackup.loadOptions.includeSchemas)
             ? oldSelf.spec.initFromBackup.loadOptions.includeSchemas : []) && (has(self.spec.initFromBackup.loadOptions.excludeSchemas)
             ? self.spec.initFromBackup.loadOptions.excludeSchemas : []) == (has(oldSelf.spec.initFromBackup.loadOptions.excludeSchemas)
             ? oldSelf.spec.initFromBackup.loadOptions.excludeSchemas : [])))) && (has(self.spec.initFromBackup.pointInTime)
