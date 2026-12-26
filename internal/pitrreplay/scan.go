@@ -51,8 +51,8 @@ type plan struct {
 	sizes     map[int64]int64
 	serverIDs map[uint32]bool
 	// tables are those whose rows change, as tableKey, and derives is set
-	// when a statement may give a table the engine of another one without
-	// naming it.
+	// when a statement may change a table that has another engine, or give
+	// its engine to a table, without naming it.
 	tables  map[string]bool
 	derives bool
 	// bound is the relay log space without which the replay could wait
@@ -141,7 +141,7 @@ func (p *plan) checkEngines(others []tableEngine) error {
 			return fmt.Errorf("the plan changes %s.%s, which has %s on the target: only InnoDB's order and locks are safe", o.schema, o.table, engine)
 		}
 		if p.derives {
-			return fmt.Errorf("the plan renames or copies tables, and %s.%s has %s on the target: only InnoDB's order and locks are safe", o.schema, o.table, engine)
+			return fmt.Errorf("the plan renames, copies, alters or drops tables, and %s.%s has %s on the target: only InnoDB's order and locks are safe", o.schema, o.table, engine)
 		}
 	}
 	return nil
@@ -339,9 +339,11 @@ var (
 	savepointStatement = regexp.MustCompile(`(?is)^\s*(ROLLBACK\s+TO|(RELEASE\s+)?SAVEPOINT)\b`)
 	// Every mention of an engine has to be followed by InnoDB. That a column
 	// or a comment can also be called engine costs a serial replay at most.
-	engineWord     = regexp.MustCompile(`(?i)\bENGINE\b`)
-	innoDB         = regexp.MustCompile("(?i)^\\s*=?\\s*['\"`]?INNODB\\b")
-	renameOrLike   = regexp.MustCompile(`(?i)\b(RENAME|LIKE)\b`)
+	engineWord   = regexp.MustCompile(`(?i)\bENGINE\b`)
+	innoDB       = regexp.MustCompile("(?i)^\\s*=?\\s*['\"`]?INNODB\\b")
+	renameOrLike = regexp.MustCompile(`(?i)\b(RENAME|LIKE)\b`)
+	// Statements that depend on a table's engine without naming it.
+	tableChange    = regexp.MustCompile(`(?is)^(TRUNCATE\b|OPTIMIZE\b|(ALTER|DROP)` + gap + `(TABLES?|DATABASE|SCHEMA)\b|(CREATE|DROP)` + gap + `((UNIQUE|FULLTEXT|SPATIAL)` + gap + `)?INDEX\b)`)
 	versionComment = regexp.MustCompile(`/\*!(\d*)(\s?)`)
 	leadingComment = regexp.MustCompile(`(?s)^` + gap)
 	// A table from a query. In row format the binlog has the table and then
@@ -351,6 +353,16 @@ var (
 	createTable = regexp.MustCompile(`(?is)^CREATE` + gap + `TABLE\b`)
 	queryWord   = regexp.MustCompile(`(?i)\b(SELECT\b|TABLE\b([^']|$)|VALUES\b)`)
 	partition   = regexp.MustCompile(`(?i)^\s+(LESS\s+THAN|IN)\b`)
+	// An ALTER fills a new column by itself. A number goes to each row in the
+	// order the target has them, and a default is computed by the applier,
+	// which is another session than the serial replay's. AUTO_INCREMENT= only
+	// sets the next number.
+	alter        = regexp.MustCompile(`(?i)^ALTER\b`)
+	numbersRows  = regexp.MustCompile(`(?i)\b(AUTO_INCREMENT\b\s*([^\s=]|$)|SERIAL\b)`)
+	sessionValue = regexp.MustCompile(`(?is)\b(CURRENT_USER\b|(USER|SESSION_USER|SYSTEM_USER|CURRENT_ROLE|ROLES_GRAPHML)(` + gap + `)?\()`)
+	// mysqldump --flush-privileges and the operator log FLUSH PRIVILEGES. A
+	// FLUSH of logs could begin a relay log file that the source does not count.
+	flushLogs = regexp.MustCompile(`(?is)^FLUSH\b.*\bLOGS\b`)
 	// The statements that a binlog in row format has outside BEGIN.
 	definition = regexp.MustCompile(`(?i)^(CREATE|ALTER|DROP|RENAME|TRUNCATE|GRANT|REVOKE|SET\s+PASSWORD|SET\s+DEFAULT\s+ROLE|ANALYZE|OPTIMIZE|FLUSH)\b`)
 	temporary  = regexp.MustCompile(`(?i)\bTEMPORARY\b`)
@@ -424,6 +436,10 @@ func (t *transaction) table(body []byte) error {
 }
 
 func (t *transaction) query(query []byte) error {
+	// MySQL takes a vertical tab for a space, and from a client with latin1
+	// the byte A0 too, but \s matches neither. No rule needs a letter of
+	// UTF-8 that has this byte.
+	query = bytes.ReplaceAll(bytes.ReplaceAll(query, []byte("\v"), []byte(" ")), []byte("\xa0"), []byte(" "))
 	text := strings.ToUpper(string(bytes.TrimSpace(query[:min(len(query), 64)])))
 	switch {
 	case strings.HasPrefix(text, "XA "):
@@ -464,18 +480,26 @@ func (t *transaction) query(query []byte) error {
 			return t.refuse("may name an engine other than InnoDB")
 		}
 	}
-	t.plan.derives = t.plan.derives || renameOrLike.Match(query)
+	t.plan.derives = t.plan.derives || renameOrLike.Match(query) || tableChange.Match(query)
 	if !tableStatement.Match(query) && createOrAlter.Match(query) && eventWord.Match(query) {
 		// The applier stores a scheduled event as disabled on a replica.
 		return t.refuse("may create or alter a scheduled event")
 	}
 	if t.state == begun && !createSelect.Match(query) || t.state == opened && !definition.Match(query) ||
-		temporary.Match(query) && !privileges.Match(query) {
+		temporary.Match(query) && !privileges.Match(query) || flushLogs.Match(query) {
 		return t.refuse("has a statement that is not in row format, or not one this replay knows")
 	}
 	if t.state == opened {
 		if fromQuery(query) {
 			return t.refuse("creates a table from a query, which the target would evaluate again")
+		}
+		if alter.Match(query) {
+			if numbersRows.Match(query) {
+				return t.refuse("numbers existing rows, in an order that only the target knows")
+			}
+			if sessionValue.Match(query) {
+				return t.refuse("depends on the session that executes it")
+			}
 		}
 		t.state = statement
 	}

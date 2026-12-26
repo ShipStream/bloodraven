@@ -1063,7 +1063,7 @@ func (r *MysqlFailoverGroupReconciler) setRestoreTargetLost(ctx context.Context,
 // through the cache: it only words a message, and decides nothing.
 func (r *MysqlFailoverGroupReconciler) pinnedBackupDeletionNote(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) string {
 	rs := fg.Status.Restore
-	if rs == nil || initRestoreTerminal(rs) || rs.BackupRef == nil || rs.Phase == v1beta1.BackupPhaseRunning {
+	if rs == nil || initRestoreTerminal(rs) || rs.BackupRef == nil {
 		return ""
 	}
 	var backup v1beta1.MysqlBackup
@@ -1133,6 +1133,10 @@ func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg 
 			// stored about it, or would take the record back.
 			stored := restoreRecordRank(live.Status.Restore, rs.JobUID)
 			if stored != known || stored > restoreRecordRank(rs, rs.JobUID) {
+				return errRestoreRecordNewer
+			}
+			// Without a Job, rs has no outcome of its own to put there.
+			if rs.JobUID == "" && rs.Phase != v1beta1.BackupPhaseSucceeded && (initRestoreSucceeded(&live) || loadedInitRestoreJob(&live) != nil) {
 				return errRestoreRecordNewer
 			}
 		}

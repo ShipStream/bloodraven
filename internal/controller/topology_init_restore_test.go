@@ -271,6 +271,53 @@ func TestSplitBrain_WonByTheInitRestoreSeedNeedsNoPromotion(t *testing.T) {
 	}
 }
 
+// Neither the seed nor the loser holds data yet, so every other retry of the
+// fence takes the group for a fresh deploy. Both fences of one poll fail; the
+// next poll fences all the same.
+func TestSplitBrain_TheEmptySeedsLoserIsFencedAtTheNextPoll(t *testing.T) {
+	seed, peer := &mockMySQL{readOnly: true, superReadOnly: true}, &mockMySQL{readOnly: true, superReadOnly: true}
+	tm, _, _ := newTestTopologyManagerWithBootstrap(seed, peer)
+	tm.cfg.SitePriorities = []string{"dc1", "dc2"}
+	tm.SetAutoBootstrapSuppressed(true)
+	pollN(tm, 2)
+	if got := tm.Status().ActiveSite; got != "dc1" || tm.initRestoreSeedSite() != "dc1" {
+		t.Fatalf("active site %q, seed %q", got, tm.initRestoreSeedSite())
+	}
+	set := func(change func()) {
+		peer.mu.Lock()
+		defer peer.mu.Unlock()
+		change()
+	}
+	before := 0
+	set(func() {
+		peer.readOnly, peer.superReadOnly, peer.superReadOnlyErr = false, false, errors.New("i/o timeout")
+		before = peer.superReadOnlyCalls
+	})
+	pollN(tm, 2) // a site counts as writable from its second answer on
+	set(func() {
+		if calls := peer.superReadOnlyCalls - before; calls != 2 {
+			t.Fatalf("%d fences in the poll that saw both sites writable, want both to fail", calls)
+		}
+		peer.superReadOnlyErr = nil
+	})
+	tm.mu.RLock()
+	held := tm.splitBrainHeld
+	tm.mu.RUnlock()
+	if held != "" {
+		t.Fatalf("%q is still remembered as a winner to promote", held)
+	}
+	pollN(tm, 1)
+	set(func() {
+		if !peer.readOnly {
+			t.Fatal("the next poll did not fence the loser")
+		}
+	})
+	pollN(tm, 2)
+	if got := tm.Status().ActiveSite; got != "dc1" || tm.crossSiteRetryReady(true) {
+		t.Fatalf("active site %q, retry still armed %v", got, tm.crossSiteRetryReady(true))
+	}
+}
+
 // TestPromotion_RefusedBeforeTheInitRestoreSeedIsPublished: in a group
 // created with initFromBackup the pods of the sites do not start together.
 // A site that answers read-only while the others have not answered yet is

@@ -181,6 +181,32 @@ func TestInitRestoreRetryKeepsTheRecordUntilTheTargetIsClean(t *testing.T) {
 	}
 }
 
+// The Job was deleted while it ran, and so was the backup it held: the wait
+// names both.
+func TestInitRestoreRetryWaitNamesTheDeletedBackup(t *testing.T) {
+	ctx := context.Background()
+	r, c, seed, job := replayFixture(t, noPreparation)
+	pin := fetchGroup(t, c, "lion").Status.Restore.BackupRef
+	backup := fetchBackup(t, c, pin.Name)
+	backup.Finalizers = append(backup.Finalizers, v1beta1.MysqlBackupFinalizer)
+	if err := c.Update(ctx, backup); err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range []client.Object{backup, job} {
+		if err := c.Delete(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed.replayChannelErr = errors.New("connection refused")
+	for pass := range 2 {
+		rs, wait := stepInitRestore(t, r, c)
+		if rs.Phase != v1beta1.BackupPhasePending || wait == 0 || !strings.HasPrefix(rs.Message, retryWaitsForSite) ||
+			strings.Count(rs.Message, "MysqlBackup "+pin.Name+", which this restore has pinned, is being deleted") != 1 {
+			t.Fatalf("pass %d: %+v, wait %v", pass, rs, wait)
+		}
+	}
+}
+
 // A writer that still holds an attempt's failure does not put it back over
 // what came after it.
 func TestInitRestoreLateFailureKeepsTheNextAttempt(t *testing.T) {

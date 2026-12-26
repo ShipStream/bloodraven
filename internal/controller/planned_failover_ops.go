@@ -2444,7 +2444,8 @@ func ownExtras(extra mysql.GTIDSet, u string) bool {
 // was either there before the run's RESET REPLICA ALL, and then no process
 // of the run cleared the flags, or someone outside the operator configured
 // it after the run's clears (MySQL accepts CHANGE REPLICATION SOURCE on a
-// writable server). Only a process with a memo can tell the two apart:
+// writable server). The replay channel counts as one. Only a process with a
+// memo can tell the two apart:
 //   - the memo proves no clear was sent: someone else made the target
 //     writable. Aborted{ForeignWritable}, SourceLeftFenced;
 //   - the memo says this process sent a clear: the run made the target
@@ -2473,7 +2474,7 @@ func classifyPromotionStage(live promotionLive, F mysql.GTIDSet, U string, memoN
 			return abort(v1beta1.PlannedFailoverReasonTargetChanged, "")
 		}
 		return inconsistent(v1beta1.PlannedFailoverReasonExecuteFailed)
-	case !live.readOnly && live.repl != nil:
+	case !live.readOnly && (live.repl != nil || live.replay):
 		if memoNoWrite || !haveMemo {
 			stage, out := abort(v1beta1.PlannedFailoverReasonForeignWritable, v1beta1.PlannedFailoverOutcomeSourceLeftFenced)
 			// Without a memo this process cannot rule out the second

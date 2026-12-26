@@ -326,6 +326,9 @@ func TestPITRNativeReplayEngines(t *testing.T) {
 	reset(source)
 	source.Exec("CREATE DATABASE f", "CREATE TABLE f.a (id INT PRIMARY KEY)", "RENAME TABLE f.a TO f.b")
 	rename := coverageOf(t, "", binlogs(t, source)...)
+	reset(source)
+	source.Exec("CREATE DATABASE f", "CREATE TABLE f.a (id INT PRIMARY KEY)", "TRUNCATE TABLE f.a")
+	truncate := coverageOf(t, "", binlogs(t, source)...)
 
 	serial := func(coverage, message string) {
 		t.Helper()
@@ -344,7 +347,8 @@ func TestPITRNativeReplayEngines(t *testing.T) {
 
 	unlogged([]*replaytest.Server{target}, "DROP DATABASE f", "CREATE DATABASE old", "CREATE TABLE old.flat (id INT) ENGINE=MyISAM")
 	reset(target)
-	serial(rename, "renames or copies tables, and old.flat has MyISAM")
+	serial(rename, "renames, copies, alters or drops tables, and old.flat has MyISAM")
+	serial(truncate, "renames, copies, alters or drops tables, and old.flat has MyISAM")
 	unlogged([]*replaytest.Server{target}, "DROP DATABASE old")
 	target.Exec("SET GLOBAL default_storage_engine = MyISAM")
 	serial(rename, "default_storage_engine is")

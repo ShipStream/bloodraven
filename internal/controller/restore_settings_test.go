@@ -1012,6 +1012,12 @@ func TestInitRestoreStaleCacheKeepsTheStoredRecord(t *testing.T) {
 					t.Fatalf("a stale %s was stored over %+v", phase, stored)
 				}
 			}
+			// Nor does an attempt without a Job replace it.
+			for _, phase := range []v1beta1.BackupPhase{v1beta1.BackupPhasePending, v1beta1.BackupPhaseFailed} {
+				if stored := r.setRestoreStatus(ctx, stale.DeepCopy(), &v1beta1.RestoreStatus{Phase: phase, JobName: job.Name, Message: "stale"}); stored != (tc.stored == v1beta1.BackupPhaseFailed) {
+					t.Fatalf("a %s without a Job was stored over a recorded %s: %v", phase, tc.stored, stored)
+				}
+			}
 			// The next Job's status is not that record's business.
 			if !r.setRestoreStatus(ctx, stale.DeepCopy(), &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseRunning, JobName: job.Name, JobUID: "another"}) {
 				t.Fatal("the status of a new Job was refused")

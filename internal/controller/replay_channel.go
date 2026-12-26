@@ -285,7 +285,7 @@ func (r *MysqlFailoverGroupReconciler) settlePreviousInitRestore(ctx context.Con
 		next.Message, _, _ = strings.Cut(rs.Message, "; "+retryWaitsForSite)
 		next.Message += "; "
 	}
-	next.Message += fmt.Sprintf("%s%s is clean after restore Job %s: %s", retryWaitsForSite, rs.TargetSite, rs.JobName, reason)
+	next.Message += fmt.Sprintf("%s%s is clean after restore Job %s: %s", retryWaitsForSite, rs.TargetSite, rs.JobName, reason) + r.pinnedBackupDeletionNote(ctx, fg)
 	if (rs.Phase != next.Phase || rs.Message != next.Message) && r.setRestoreStatus(ctx, fg, next) {
 		logger.Info("the retry waits until the previous restore's target is clean", "reason", reason, "error", fmt.Sprint(err))
 	}

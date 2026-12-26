@@ -4415,14 +4415,24 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			return
 		}
 		// The seed that wins a split brain is writable and stays the primary:
-		// the losers are fenced (again at every poll that finds one writable),
-		// and that is all. Its promotion would end a binlog replay that runs
-		// on it (RESET REPLICA ALL), and record a failover to data that the
-		// retry of a failed restore replaces, after which no seed is chosen
-		// again.
+		// the losers are fenced, and that is all. Its promotion would end a
+		// binlog replay that runs on it (RESET REPLICA ALL), and record a
+		// failover to data that the retry of a failed restore replaces, after
+		// which no seed is chosen again. The next poll decides again while a
+		// loser is not observed fenced: fenceReturningOldPrimary leaves servers
+		// without data alone.
 		if seed != "" && splitBrainWinner {
 			tm.logger.Info("split-brain auto-resolve: the seed of the unfinished initFromBackup restore stays the primary without a promotion",
 				"site", seed)
+			tm.mu.Lock()
+			tm.splitBrainHeld = ""
+			tm.mu.Unlock()
+			for i := range tm.sites {
+				if s := &tm.sites[i]; s.name != seed && s.isPromotable() && s.state == state.StateWritable {
+					tm.armCrossSiteRetryFor(CrossSiteRetryFenceGate)
+					break
+				}
+			}
 			return
 		}
 		if !candidate.isPromotable() {

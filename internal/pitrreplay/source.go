@@ -453,7 +453,8 @@ func (st *stream) admitTransaction(ctx context.Context, f *binlogFile, offset, i
 		o, closed, changed, streams := s.latest, s.closed, s.changed, s.streams
 		fits := false
 		if o.at.After(st.started) && !closed {
-			need := st.inFlight(o) + size + relayReserve
+			// The Rotate that makes the target delete a file needs room too.
+			need := st.inFlight(o) + size + max(relayReserve, s.overhead)
 			if *needBoundary {
 				need += s.overhead
 			}

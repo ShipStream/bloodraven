@@ -621,7 +621,8 @@ func TestFirstBoundaryNeedsRoom(t *testing.T) {
 	waitFor(t, "the stream", func() bool { return s.progress().admitted })
 	// The first transaction is not executed yet, so there is something to
 	// wait for.
-	space := int64(budget - s.plan.size(2) - relayReserve - s.overhead + 1)
+	// It stays free for the Rotate with which the target deletes a file.
+	space := budget - s.plan.size(2) - s.overhead - s.overhead + 1
 	s.observe(observation{at: time.Now(), space: space})
 	select {
 	case kind := <-events:
