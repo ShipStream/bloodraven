@@ -240,7 +240,7 @@ jobs:
     if: needs.changes.outputs.pitr == 'true'
     name: Test / PITR native replay
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       GOFLAGS: -count=1
       BLOODRAVEN_PITR_NATIVE_TEST: "1"
@@ -257,9 +257,9 @@ jobs:
       - name: Pull MySQL image
         run: docker pull mysql:9.7
       - name: Run native PITR tests
-        run: go test ./cmd/bloodraven ./internal/controller ./internal/sidecar -run 'TestPITRNative' -v -timeout 20m
+        run: go test ./cmd/bloodraven ./internal/controller ./internal/sidecar -run 'TestPITRNative' -v -timeout 35m
       - name: Run native parallel PITR replay tests
-        run: go test ./internal/pitrreplay -run 'TestPITRNative' -v -timeout 25m
+        run: go test ./internal/pitrreplay -run 'TestPITRNative' -v -timeout 30m
       - name: Run native MySQL launcher test
         env:
           BLOODRAVEN_MYSQL_NATIVE_TEST: "1"

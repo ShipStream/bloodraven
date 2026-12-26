@@ -16,10 +16,13 @@ import (
 	mysqldriver "github.com/go-sql-driver/mysql"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/shipstream/bloodraven/api/v1beta1"
@@ -109,7 +112,8 @@ func TestInitRestoreRetryRemovesReplayChannelFirst(t *testing.T) {
 	} {
 		setReplayChannel(seed, func(context.Context) error { return tc.removal })
 		rs, wait := stepInitRestore(t, r, c)
-		if _, exists := restoreJobExists(t, c, job.Name); exists || rs.Phase != v1beta1.BackupPhasePending || wait == 0 || !strings.Contains(rs.Message, tc.why) {
+		if _, exists := restoreJobExists(t, c, job.Name); exists || rs.Phase != v1beta1.BackupPhaseFailed || wait == 0 || !strings.HasPrefix(rs.Message, "restore job failed; the retry waits until site iad is clean") ||
+			!strings.HasSuffix(rs.Message, tc.why) || strings.Count(rs.Message, "the retry waits") != 1 {
 			t.Fatalf("%v: restore = %+v, wait %v, Job exists: %v", tc.removal, rs, wait, exists)
 		}
 	}
@@ -151,7 +155,7 @@ func TestInitRestoreRetryKeepsTheRecordUntilTheTargetIsClean(t *testing.T) {
 	waits := func(when string) {
 		t.Helper()
 		rs, wait := stepInitRestore(t, r, c)
-		if rs.Phase != v1beta1.BackupPhasePending || wait == 0 || rs.JobName != job.Name || rs.JobUID != string(job.UID) ||
+		if rs.Phase != v1beta1.BackupPhaseFailed || rs.CompletionTime == nil || wait == 0 || rs.JobName != job.Name || rs.JobUID != string(job.UID) ||
 			rs.TargetSite != "iad" || rs.TargetServerUUID != "server-a" || !strings.Contains(rs.Message, reasonNoAnswer) {
 			t.Fatalf("%s: %+v, wait %v", when, rs, wait)
 		}
@@ -174,6 +178,253 @@ func TestInitRestoreRetryKeepsTheRecordUntilTheTargetIsClean(t *testing.T) {
 	}
 	if rs.Phase != v1beta1.BackupPhasePending || rs.JobName != "" || !strings.Contains(rs.Message, string(v1beta1.PITRArchiveBindingReasonKeyMismatch)) {
 		t.Fatalf("the retry waits for its archive: %+v", rs)
+	}
+}
+
+// A writer that still holds an attempt's failure does not put it back over
+// what came after it.
+func TestInitRestoreLateFailureKeepsTheNextAttempt(t *testing.T) {
+	r, c, _, job := replayFixture(t, noPreparation)
+	endRestoreJob(t, c, job, batchv1.JobFailed)
+	stepInitRestore(t, r, c)
+	late := fetchGroup(t, c, "lion")
+	if err := c.Delete(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := stepInitRestore(t, r, c)
+	if next.Phase != v1beta1.BackupPhaseRunning || next.JobUID == string(job.UID) {
+		t.Fatalf("the retry: %+v", next)
+	}
+	amended := late.Status.Restore.DeepCopy()
+	amended.Message += ". late"
+	if r.setRestoreStatus(context.Background(), late, amended) {
+		t.Fatal("a late failure was stored")
+	}
+	if got := fetchGroup(t, c, "lion").Status.Restore; !equality.Semantic.DeepEqual(got, next) {
+		t.Fatalf("status.restore = %+v, was %+v", got, next)
+	}
+}
+
+// A whole reconcile tries the cleanup once, whether it was the failure's or is
+// the retry's, and says so in the log and the status.
+func TestInitRestoreRetryCleansUpOncePerReconcile(t *testing.T) {
+	r, c, seed, job := replayFixture(t, noPreparation)
+	setReplayChannel(seed, func(context.Context) error { return errors.New("access denied") })
+	endRestoreJob(t, c, job, batchv1.JobFailed)
+	var logs bytes.Buffer
+	ctx := log.IntoContext(context.Background(), logr.FromSlogHandler(slog.NewTextHandler(&logs, nil)))
+	nn := types.NamespacedName{Namespace: "ns", Name: "lion"}
+	pass := func(when string, attempts int, phase v1beta1.BackupPhase, uid string) {
+		t.Helper()
+		_, before, _ := replayChannelState(seed)
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: nn}); err != nil {
+			t.Fatal(err)
+		}
+		_, after, _ := replayChannelState(seed)
+		if rs := fetchGroup(t, c, "lion").Status.Restore; after-before != attempts || rs.Phase != phase || rs.JobUID != uid {
+			t.Fatalf("%s: %d attempts, want %d; restore = %+v, want %s", when, after-before, attempts, rs, phase)
+		}
+	}
+	pass("the failure", 1, v1beta1.BackupPhaseFailed, string(job.UID))
+	retryCleanup(r, fetchGroup(t, c, "lion"))
+	if err := c.Delete(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	const waits = "the retry waits until the previous restore's target is clean"
+	for i, when := range []string{"the Job is deleted", "again"} {
+		pass(when, 1, v1beta1.BackupPhaseFailed, string(job.UID))
+		if n := strings.Count(logs.String(), waits); n != 1 {
+			t.Fatalf("pass %d: %d lines %q, want one", i, n, waits)
+		}
+	}
+	r = restartedGroupReconciler(c)
+	_, mocks := withFenceRunner(r, c, fetchGroup(t, c, "lion"))
+	seed = mocks["iad"]
+	setReplayChannel(seed, func(context.Context) error { return errors.New("access denied") })
+	pass("after an operator restart", 1, v1beta1.BackupPhaseFailed, string(job.UID))
+	setReplayChannel(seed, nil)
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: nn}); err != nil {
+		t.Fatal(err)
+	}
+	retried, exists := restoreJobExists(t, c, job.Name)
+	if rs := fetchGroup(t, c, "lion").Status.Restore; !exists || retried.UID == job.UID || rs.Phase != v1beta1.BackupPhaseRunning || rs.JobUID != string(retried.UID) {
+		t.Fatalf("the retry: Job %v, restore = %+v", exists, rs)
+	}
+	pass("the retry runs", 0, v1beta1.BackupPhaseRunning, string(retried.UID))
+}
+
+// restoreWrites fails the writes of status.restore that fail accepts, as an
+// operator that stops before them would, and the Job creates that lose does,
+// after they took effect.
+func restoreWrites(c client.Client, fail func(*v1beta1.RestoreStatus) bool, lose func() bool) client.Client {
+	return interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if fg, ok := obj.(*v1beta1.MysqlFailoverGroup); ok && fg.Status.Restore != nil && fail(fg.Status.Restore) {
+				return errors.New("the operator is gone")
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			err := c.Create(ctx, obj, opts...)
+			if _, ok := obj.(*batchv1.Job); ok && err == nil && lose() {
+				return errors.New("i/o timeout")
+			}
+			return err
+		},
+	})
+}
+
+// refuseArchive makes the archive unusable for a new Job.
+func refuseArchive(t *testing.T, c client.Client) {
+	t.Helper()
+	fg := fetchGroup(t, c, "lion")
+	for i := range fg.Status.PITRArchiveBindings {
+		b := &fg.Status.PITRArchiveBindings[i]
+		b.State, b.Reason = v1beta1.PITRArchiveBindingRefused, v1beta1.PITRArchiveBindingReasonKeyMismatch
+	}
+	if err := c.Status().Update(context.Background(), fg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Wherever the operator stops around the creation of a restore Job, the server
+// it may have loaded is on record, and is cleaned before the next attempt.
+func TestInitRestoreJobCreationCrashPoints(t *testing.T) {
+	ctx := context.Background()
+	const uuid = "server-a"
+	never := func(*v1beta1.RestoreStatus) bool { return false }
+	planned := func(rs *v1beta1.RestoreStatus) bool {
+		return rs.Phase == v1beta1.BackupPhasePending && rs.JobName != ""
+	}
+	running := func(rs *v1beta1.RestoreStatus) bool { return rs.JobUID != "" }
+	for _, tc := range []struct {
+		name    string
+		fail    func(*v1beta1.RestoreStatus) bool
+		lose    bool // the answer to the create is lost
+		noJob   bool // the first operator creates none
+		observe bool // the next operator sees the Job while it runs
+		deleted bool // the Job is deleted, its channel stays
+	}{
+		{name: "record not written, so no Job is created", fail: planned, noJob: true},
+		{name: "Job created, UID not recorded: repaired from the running Job", fail: running, observe: true},
+		{name: "Job created, UID not recorded: repaired, then the Job is deleted", fail: running, observe: true, deleted: true},
+		{name: "Job created, UID not recorded, Job deleted unseen", fail: running, deleted: true},
+		{name: "Job created, create answer lost, UID not recorded, Job deleted unseen", fail: running, lose: true, deleted: true},
+		{name: "Job created, create answer lost: repaired from the running Job", fail: never, lose: true, observe: true},
+		{name: "UID recorded, Job deleted unseen", fail: never, deleted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The fixture's Job makes the archive binding; the case starts
+			// from the group before any attempt.
+			r, c, _, job := replayFixture(t, noPreparation)
+			if err := c.Delete(ctx, job); err != nil {
+				t.Fatal(err)
+			}
+			fg := fetchGroup(t, c, "lion")
+			fg.Status.Restore = nil
+			if err := c.Status().Update(ctx, fg); err != nil {
+				t.Fatal(err)
+			}
+			operator := func(c client.Client) *mockMySQL {
+				r = restartedGroupReconciler(c)
+				tm, mocks := withFenceRunner(r, c, fetchGroup(t, c, "lion"))
+				seed := mocks["iad"]
+				tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: seed, uuid: func() (string, error) { return uuid, nil }}
+				return seed
+			}
+			operator(restoreWrites(c, tc.fail, func() bool { return tc.lose }))
+			_, err := r.reconcileRestoreJob(ctx, fetchGroup(t, c, "lion"))
+			if (err != nil) != tc.lose {
+				t.Fatal(err)
+			}
+			job, exists := restoreJobExists(t, c, job.Name)
+			if exists == tc.noJob {
+				t.Fatalf("Job exists: %v", exists)
+			}
+			rs := fetchGroup(t, c, "lion").Status.Restore
+			if !tc.noJob && (rs.JobName != job.Name || rs.TargetSite != "iad" || rs.TargetServerUUID != uuid) {
+				t.Fatalf("the record beside the Job: %+v", rs)
+			}
+
+			seed := operator(c)
+			if tc.observe {
+				rs, _ = stepInitRestore(t, r, c)
+				if rs.Phase != v1beta1.BackupPhaseRunning || rs.JobUID != string(job.UID) || rs.TargetServerUUID != uuid || rs.StartTime == nil {
+					t.Fatalf("the record was not repaired: %+v", rs)
+				}
+			}
+			if !tc.deleted {
+				rs, _ = stepInitRestore(t, r, c)
+				now, exists := restoreJobExists(t, c, restoreJobName("lion", "iad"))
+				if !exists || rs.Phase != v1beta1.BackupPhaseRunning || rs.JobUID != string(now.UID) || job != nil && now.UID != job.UID {
+					t.Fatalf("restore = %+v, Job %+v", rs, now)
+				}
+				return
+			}
+			setReplayChannel(seed, nil)
+			if err := c.Delete(ctx, job); err != nil {
+				t.Fatal(err)
+			}
+			refuseArchive(t, c)
+			rs, _ = stepInitRestore(t, r, c)
+			if present, removals, beside := replayChannelState(seed); present || beside || removals != 1 || seed.replayChannelServer != uuid {
+				t.Fatalf("channel %v, %d removals on %q; restore = %+v", present, removals, seed.replayChannelServer, rs)
+			}
+			if _, exists := restoreJobExists(t, c, job.Name); exists || rs.Phase != v1beta1.BackupPhasePending || !strings.Contains(rs.Message, string(v1beta1.PITRArchiveBindingReasonKeyMismatch)) {
+				t.Fatalf("Job exists %v, restore = %+v", exists, rs)
+			}
+		})
+	}
+}
+
+// A Job that is not the group's, and an answer of the cache that is behind,
+// repair nothing.
+func TestInitRestoreRecordIsRepairedFromTheGroupsJobOnly(t *testing.T) {
+	ctx := context.Background()
+	r, c, _, job := replayFixture(t, noPreparation)
+	recorded := fetchGroup(t, c, "lion").Status.Restore
+	behind := fetchGroup(t, c, "lion")
+	behind.Status.Restore.JobUID = ""
+	if _, err := r.reconcileRestoreJob(ctx, behind); err != nil {
+		t.Fatal(err)
+	}
+	fg := fetchGroup(t, c, "lion")
+	if !equality.Semantic.DeepEqual(fg.Status.Restore, recorded) {
+		t.Fatalf("status.restore = %+v, was %+v", fg.Status.Restore, recorded)
+	}
+	fg.Status.Restore.JobUID = "earlier"
+	if err := c.Status().Update(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	job.OwnerReferences = nil
+	if err := c.Update(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if rs, _ := stepInitRestore(t, r, c); rs.JobUID != "earlier" {
+		t.Fatalf("repaired from a foreign Job: %+v", rs)
+	}
+}
+
+// The look that finds no channel is asked of the recorded server. Another
+// server's answer is no answer, and the recorded one is not clean.
+func TestReplayChannelLookIsForTheRecordedServer(t *testing.T) {
+	r, c, seed, job := replayFixture(t, func(tm *TopologyManager, seed *mockMySQL) {
+		tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: seed, uuid: func() (string, error) { return "server-a", nil }}
+	})
+	endRestoreJob(t, c, job, batchv1.JobFailed)
+	seed.replayChannelErr = fmt.Errorf("%w: server_uuid server-b, not server-a", mysql.ErrReplayChannelOtherServer)
+	stepInitRestore(t, r, c)
+	if err := c.Delete(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	before := len(seed.settingsWanted)
+	rs, wait := stepInitRestore(t, r, c)
+	if _, exists := restoreJobExists(t, c, job.Name); exists || wait == 0 || rs.Phase != v1beta1.BackupPhaseFailed || seed.replayChannelAsked != "server-a" || len(seed.settingsWanted) != before {
+		t.Fatalf("Job exists %v, wait %v, asked %q, settings put back %d times more; restore = %+v", exists, wait, seed.replayChannelAsked, len(seed.settingsWanted)-before, rs)
+	}
+	seed.replayChannelErr = nil
+	if rs, _ := stepInitRestore(t, r, c); rs.Phase != v1beta1.BackupPhaseRunning {
+		t.Fatalf("restore = %+v", rs)
 	}
 }
 
@@ -251,7 +502,7 @@ func TestReplayChannelReasonNamesThePrivilege(t *testing.T) {
 	_, mocks := withFenceRunner(r, c, fetchGroup(t, c, "lion"))
 	seed := mocks["iad"]
 	seed.replayChannelErr = refused(1227)
-	if rs, _ := stepInitRestore(t, r, c); rs.Phase != v1beta1.BackupPhasePending || !strings.Contains(rs.Message, "REPLICATION CLIENT") {
+	if rs, _ := stepInitRestore(t, r, c); rs.Phase != v1beta1.BackupPhaseFailed || !strings.Contains(rs.Message, "REPLICATION CLIENT") {
 		t.Fatalf("restore = %+v", rs)
 	}
 }
@@ -518,7 +769,7 @@ func (m *channelsMockMySQL) ShowReplicationChannels(ctx context.Context) (*mysql
 	return rs, m.replayChannel, err
 }
 
-func (m *channelsMockMySQL) ReplayChannelPresent(context.Context) (bool, error) {
+func (m *channelsMockMySQL) ReplayChannelPresent(context.Context, string) (bool, error) {
 	panic("the poll asks the server again")
 }
 

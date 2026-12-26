@@ -209,7 +209,28 @@ func (t *target) examine(ctx context.Context, tolerate bool) (facts, error) {
 	if len(status) != 0 {
 		return f, errors.New("the target has a replication channel")
 	}
-	return f, nil
+	return f, t.checkBinlogFilters(ctx)
+}
+
+// checkBinlogFilters returns an error unless the target's own binlog has no
+// filters. MySQL excepts servers that have some from what
+// replica_preserve_commit_order promises.
+func (t *target) checkBinlogFilters(ctx context.Context) error {
+	rows, err := t.show(ctx, "SHOW BINARY LOG STATUS")
+	if err != nil {
+		return err
+	}
+	for _, name := range []string{"Binlog_Do_DB", "Binlog_Ignore_DB"} {
+		if len(rows) != 1 {
+			return errors.New("the binlog filters of the target are not readable")
+		}
+		if v, ok := rows[0][name]; !ok {
+			return errors.New("the binlog filters of the target are not readable")
+		} else if v != "" {
+			return fmt.Errorf("the target has binlog-do-db or binlog-ignore-db (%s is %q): transactions could commit out of order", name, v)
+		}
+	}
+	return nil
 }
 
 // otherEngines are the tables that are not InnoDB, those whose engine the
@@ -282,11 +303,16 @@ func (t *target) startChannel(ctx context.Context, user, password string) error 
 
 // status is SHOW REPLICA STATUS, one map per channel.
 func (t *target) status(ctx context.Context, clause string) ([]map[string]string, error) {
+	return t.show(ctx, "SHOW REPLICA STATUS"+clause)
+}
+
+// show returns the rows of a SHOW statement by the names of their columns.
+func (t *target) show(ctx context.Context, statement string) ([]map[string]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-	rows, err := t.conn.QueryContext(ctx, "SHOW REPLICA STATUS"+clause)
+	rows, err := t.conn.QueryContext(ctx, statement)
 	if err != nil {
-		return nil, fmt.Errorf("SHOW REPLICA STATUS: %w", err)
+		return nil, fmt.Errorf("%s: %w", statement, err)
 	}
 	defer rows.Close()
 	columns, err := rows.Columns()

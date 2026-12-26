@@ -79,6 +79,9 @@ func TestRestoreScriptParallelReplay(t *testing.T) {
 		proof       = flushEngine + " | " + flushBinlog + " | R6 | boot | verdict"
 		leftAlone   = "BLOODRAVEN_RESTORE_SETTINGS_WARNING: the configured settings are left for the operator to put back: the replication channel bloodraven_pitr is not confirmed gone"
 		failed      = "BLOODRAVEN_PITR_FAILED: "
+		named       = "os.environ['BLOODRAVEN_RESTORE_TARGET_SERVER_UUID'] = TARGET\nrun = g['_run_replay_tool']\ndef then(*a):\n    r = run(*a)\n    after()\n    return r\ng['_run_replay_tool'] = then\n"
+		swapped     = named + "after = lambda: g['setUUID'](A)"
+		other       = "BLOODRAVEN_RESTORE_TARGET_REPLACED: the target is the server aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa, not eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee, which this Job was created for; what pitr-replay (exit="
 	)
 	for _, tc := range []struct {
 		name, tool, hooks string
@@ -124,6 +127,18 @@ func TestRestoreScriptParallelReplay(t *testing.T) {
 			log: untilReplay, vars: "0/2/4096", term: failed + "pitr-replay exit=1; the operator removes its replication channel bloodraven_pitr: boom", out: leftAlone},
 		{name: "killed", tool: "kill -KILL $$",
 			log: untilReplay, vars: "0/2/4096", term: failed + "pitr-replay exit=-9; the operator removes", out: leftAlone},
+
+		// Such a server has no replay channel and can hold any GTIDs.
+		{name: "replayed, and another server answers", tool: toolReplays, hooks: swapped,
+			log: untilReplay, vars: "0/2/4096", term: other + "0) left on that server is not known", out: leftAlone},
+		{name: "unsupported, and another server answers", tool: "exit 3", hooks: swapped,
+			log: untilReplay, vars: "0/2/4096", term: other + "3) left", out: leftAlone},
+		{name: "failed, and another server answers", tool: "exit 4", hooks: swapped,
+			log: untilReplay, vars: "0/2/4096", term: other + "4) left", out: leftAlone},
+		{name: "replayed, and the server does not say which it is", tool: toolReplays, hooks: named + "after = lambda: S.refuse.update({'SELECT @@server_uuid': 1})",
+			log: untilReplay, vars: "0/2/4096", term: "BLOODRAVEN_RESTORE_TARGET_REPLACED: cannot confirm that the target is the server eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", out: leftAlone},
+		{name: "replayed, and the same server answers", tool: toolReplays, hooks: named + "after = lambda: None",
+			log: untilReplay + " | " + putBack + " | " + proof, vars: "1/1/100"},
 
 		{name: "SIGTERM reaches the tool", tool: "trap 'echo removed >&2; exit 4' TERM; kill -TERM $PPID; while :; do sleep 0.05; done",
 			log: untilReplay + " | " + putBack, vars: "1/1/100", term: failed + "pitr-replay exit=4 after SIGTERM: removed"},
@@ -207,6 +222,17 @@ func TestRestoreScriptTargetServer(t *testing.T) {
 		{name: "it does not say", hooks: name + "S.refuse['SELECT @@server_uuid'] = 1", term: unread, log: "-"},
 		{name: "another server after the load", hooks: name + "\n" + replaced, term: other + "nothing was replayed", log: "load@100"},
 		{name: "another server after the load, serial", hooks: name + "\n" + replaced, env: map[string]string{"BLOODRAVEN_PITR_REPLAY_MODE": "serial"}, term: other + "nothing was replayed", log: "load@100"},
+		// What the restore changed was on the other server.
+		{name: "another server after the load, settings", hooks: name + "\n" + replaced, env: map[string]string{"BLOODRAVEN_RESTORE_SETTINGS": settingsAll},
+			term: other + "nothing was replayed", log: "innodb_redo_log_capacity=4294967296 | load@4096"},
+		{name: "another server after the load, settings, without a replay", hooks: name + "\n" + replaced, env: map[string]string{"BLOODRAVEN_RESTORE_SETTINGS": settingsAll},
+			noReplay: true, log: "innodb_redo_log_capacity=4294967296 | load@4096"},
+		{name: "another server after the load without the redo log", hooks: name + "\n" + replaced,
+			env:  map[string]string{"BLOODRAVEN_RESTORE_SETTINGS": strings.Replace(settingsAll, `"disableRedoLog":false`, `"disableRedoLog":true`, 1)},
+			term: "BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK_FAILED: cannot turn the InnoDB redo log back on: the target is the server ", log: "innodb_redo_log_capacity=4294967296 | redo DISABLE | load@4096 without redo"},
+		{name: "another server after a serial replay", hooks: name + "\nserial = g['_run_pitr_segments']\ndef swapped(*a):\n    serial(*a)\n    g['setUUID'](A)\ng['_run_pitr_segments'] = swapped",
+			env:  map[string]string{"BLOODRAVEN_RESTORE_SETTINGS": settingsAll, "BLOODRAVEN_PITR_REPLAY_MODE": "serial"},
+			term: other + "what was replayed is not proven", log: "innodb_redo_log_capacity=4294967296 | load@4096 | boot | " + flushEngine + " | " + flushBinlog + " | sync_binlog=0 | innodb_flush_log_at_trx_commit=2 | replay@0/2"},
 		{name: "an operator that names none", hooks: "g['setUUID']('99999999-9999-9999-9999-999999999999')"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

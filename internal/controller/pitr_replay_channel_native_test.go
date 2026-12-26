@@ -79,7 +79,7 @@ func TestPITRNativeReplayChannelRemoval(t *testing.T) {
 	large := source.query("SELECT CONCAT(@@server_uuid, ':', SUBSTRING_INDEX(@@GLOBAL.gtid_executed, '-', -1))")
 	partly := "SELECT COUNT(*) FROM performance_schema.replication_connection_status WHERE CHANNEL_NAME = '" + mysql.ReplayChannelName + "' " +
 		"AND QUEUEING_TRANSACTION = '" + large + "' AND QUEUEING_TRANSACTION_START_QUEUE_TIMESTAMP < NOW(6) - INTERVAL 100000 MICROSECOND"
-	for deadline := time.Now().Add(time.Minute); target.query(partly) == "0"; time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(settingsNativeStuck); target.query(partly) == "0"; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("transaction %s was not seen half received (%s bytes on the source)", large, total)
 		}
@@ -87,10 +87,10 @@ func TestPITRNativeReplayChannelRemoval(t *testing.T) {
 	if out, err := exec.Command(docker, "kill", "-s", "KILL", source.name).CombinedOutput(); err != nil {
 		t.Fatalf("docker kill: %v\n%s", err, out)
 	}
-	lagNativeWait(t, "the receiver to notice", time.Minute, func() bool {
+	lagNativeWait(t, "the receiver to notice", settingsNativeStuck, func() bool {
 		return target.query("SELECT SERVICE_STATE FROM performance_schema.replication_connection_status WHERE CHANNEL_NAME = '"+mysql.ReplayChannelName+"'") != "ON"
 	})
-	lagNativeWait(t, "the replay to apply what came before", time.Minute, func() bool {
+	lagNativeWait(t, "the replay to apply what came before", settingsNativeStuck, func() bool {
 		return target.query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'd'") == "1"
 	})
 
@@ -106,17 +106,31 @@ func TestPITRNativeReplayChannelRemoval(t *testing.T) {
 			t.Fatalf("%s beside the channel: %v", name, err)
 		}
 	}
+	// STOP REPLICA waits a minute here, which the end of the test checks. What
+	// does not wait for it is done long before, also on a slow disk. A read
+	// that the disk made miss its own socket deadline is asked again.
+	const (
+		stopWaits  = 30 * time.Second // at least
+		notForStop = stopWaits / 2
+	)
 	reads := func() {
 		t.Helper()
 		start := time.Now()
-		if rs, err := target.checker.ShowReplicaStatus(ctx); err != nil || rs != nil {
-			t.Fatalf("replica status = %+v, %v", rs, err)
-		}
-		if _, err := target.checker.CheckReadOnly(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if took := time.Since(start); took > 2*time.Second {
-			t.Fatalf("the status reads took %v", took)
+		for {
+			rs, err := target.checker.ShowReplicaStatus(ctx)
+			if rs != nil {
+				t.Fatalf("replica status = %+v", rs)
+			}
+			if err == nil {
+				_, err = target.checker.CheckReadOnly(ctx)
+			}
+			if took := time.Since(start); took > notForStop {
+				t.Fatalf("the status reads took %v: %v", took, err)
+			}
+			if err == nil {
+				return
+			}
+			t.Logf("a status read: %v", err)
 		}
 	}
 
@@ -126,7 +140,7 @@ func TestPITRNativeReplayChannelRemoval(t *testing.T) {
 		t.Helper()
 		began := time.Now()
 		wait := r.cleanUpFailedInitRestore(ctx, fg)
-		if took := time.Since(began); took > replayChannelRemoveGrace+4*time.Second {
+		if took := time.Since(began); took > notForStop {
 			t.Fatalf("one attempt held the reconcile for %v", took)
 		}
 		reads()
@@ -139,7 +153,7 @@ func TestPITRNativeReplayChannelRemoval(t *testing.T) {
 		return target.query("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'STOP REPLICA%'") == "1"
 	}
 	if !stopping() {
-		t.Fatal("no STOP REPLICA runs")
+		t.Fatal("no STOP REPLICA runs: the reconcile or the reads waited for it")
 	}
 	tm.retire()
 	tm.abortRestoreWork()
@@ -157,11 +171,15 @@ func TestPITRNativeReplayChannelRemoval(t *testing.T) {
 	next := restartedGroupReconciler(c)
 	tm2, _ := withFenceRunner(next, c, fg)
 	tm2.getSite("iad").mysql = checker
-	if _, err := checker.(mysql.ReplayChannelKeeper).ReplayChannelPresent(ctx); !errors.Is(err, mysql.ErrReplayChannelBusy) {
+	if _, err := checker.(mysql.ReplayChannelKeeper).ReplayChannelPresent(ctx, fg.Status.Restore.TargetServerUUID); !errors.Is(err, mysql.ErrReplayChannelBusy) {
 		t.Fatalf("beside the running STOP: %v, want busy", err)
 	}
-	for attempt(next) != 0 {
-		if time.Since(start) > 4*time.Minute {
+	var stopped time.Duration // how long STOP REPLICA was seen to run
+	for stops := true; attempt(next) != 0; {
+		if stops = stops && stopping(); stops {
+			stopped = time.Since(start)
+		}
+		if time.Since(start) > replayChannelRemoveTimeout {
 			t.Fatal("the channel was not removed")
 		}
 		if got := target.query("SELECT @@GLOBAL.sync_binlog"); got != "0" && target.query(channelRows) != "0" {
@@ -170,11 +188,10 @@ func TestPITRNativeReplayChannelRemoval(t *testing.T) {
 		time.Sleep(time.Second)
 		retryCleanup(next, fg)
 	}
-	took := time.Since(start)
-	if took < 30*time.Second {
-		t.Fatalf("the removal took only %v: STOP REPLICA did not wait, and the test proves nothing", took)
+	if stopped < stopWaits {
+		t.Fatalf("STOP REPLICA was seen to run for %v only, and the test proves nothing", stopped)
 	}
-	t.Logf("the channel was gone and the settings back after %v", took.Round(time.Second))
+	t.Logf("STOP REPLICA ran for %v or more; the channel was gone and the settings back after %v", stopped.Round(time.Second), time.Since(start).Round(time.Second))
 	if got := target.query(channelRows); got != "0" {
 		t.Fatalf("%s channels left", got)
 	}
@@ -220,7 +237,7 @@ func TestPITRNativePromotionBesideReplayChannel(t *testing.T) {
 
 	replica.replicateFrom(primary, 0)
 	replica.exec("SET GLOBAL super_read_only = ON")
-	lagNativeWait(t, "the replica to replicate", time.Minute, func() bool { return databases("app")() && running() })
+	lagNativeWait(t, "the replica to replicate", settingsNativeStuck, func() bool { return databases("app")() && running() })
 	unknown, err := mysql.ParseGTIDSet("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1")
 	if err != nil {
 		t.Fatal(err)
@@ -228,18 +245,18 @@ func TestPITRNativePromotionBesideReplayChannel(t *testing.T) {
 	if _, err := f.promote(ctx, replica.checker, "iad", promoteOptions{required: unknown}); err == nil {
 		t.Fatal("promoted without a required transaction")
 	}
-	lagNativeWait(t, "the failed promotion's replication to run again", time.Minute, running)
+	lagNativeWait(t, "the failed promotion's replication to run again", settingsNativeStuck, running)
 
 	const channel = " FOR CHANNEL '" + mysql.ReplayChannelName + "'"
 	for i, orphanRuns := range []bool{false, true} {
 		if i > 0 {
 			replica.replicateFrom(primary, 0)
 			replica.exec("SET GLOBAL super_read_only = ON")
-			lagNativeWait(t, "the replica to replicate again", time.Minute, running)
+			lagNativeWait(t, "the replica to replicate again", settingsNativeStuck, running)
 		}
 		replica.exec(fmt.Sprintf("CHANGE REPLICATION SOURCE TO SOURCE_HOST='%s', SOURCE_USER='repl', SOURCE_PASSWORD='%s', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1%s", restored.alias, lagNativePassword, channel))
 		replica.exec("START REPLICA" + channel)
-		lagNativeWait(t, "the orphan to apply", time.Minute, databases("app,loaded"))
+		lagNativeWait(t, "the orphan to apply", settingsNativeStuck, databases("app,loaded"))
 		if !orphanRuns {
 			replica.exec("STOP REPLICA" + channel)
 		}

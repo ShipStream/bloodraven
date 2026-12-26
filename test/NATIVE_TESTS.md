@@ -73,17 +73,25 @@ failing, MySQL has changed and the rule needs another look.
   replay still reports success.
 - `TestPITRNativeReplayServerID`: a target with the `server_id` of the archived
   events. Without the rewrite it drops them and nothing says so.
-- `TestPITRNativeReplayFilter`: a replication filter makes the replay serial.
-  The control shows that the GTID check alone would have passed.
+- `TestPITRNativeReplayFilter`: a replication filter makes the replay serial,
+  and so does a filter of the target's own binlog (`--binlog-ignore-db`,
+  `--binlog-do-db`). The control shows that the GTID check alone would have
+  passed.
 - `TestPITRNativeReplayEngines`: a table that is MyISAM on the target makes the
   replay serial.
 - `TestPITRNativeReplayRelayLog`: the relay log stays within its budget on a
   file system hardly larger than that, with neighbouring large transactions, a
-  held applier, lost connections and `binlog_encryption=ON`.
+  held applier, lost connections and `binlog_encryption=ON`. A connection that
+  is lost again and again while the applier is held, each time after a
+  heartbeat, starts no relay log file: the heartbeats carry the position that
+  the receiver already has.
 - `TestPITRNativeReplayCutInside`: a connection lost inside a transaction ends
-  the replay, because MySQL 9.7.4 does not survive going on.
+  the replay, because MySQL 9.7.4 does not survive going on. The control
+  accepts only a crash, a stopped applier, or a standstill with a gap in the
+  executed set or workers that wait for a commit.
 - `TestPITRNativeReplayFailures` and `TestPITRNativeReplayKilled`: whatever goes
-  wrong, the exit code says what is left on the target, and after the tool is
+  wrong, the exit code says what is left on the target, a `CREATE TABLE ...
+  SELECT` logged as a statement is replayed serially, and after the tool is
   killed at any step the operator's real checker removes the channel while its
   other reads go on.
 - `TestPITRNativeReplayChannelRemoval` (`internal/controller`): the operator's

@@ -535,8 +535,8 @@ func TestStreamHeartbeats(t *testing.T) {
 }
 
 // TestStreamWaitsAfterAReconnect: a stream that has to wait before its first
-// transaction gives the target one position. Every Rotate is a relay log file
-// that stays until something is executed, when there may be no room for it.
+// transaction gives the target no new position. Every Rotate is a relay log
+// file that stays until something is executed, however many streams there are.
 func TestStreamWaitsAfterAReconnect(t *testing.T) {
 	const budget = 16 << 20
 	data := binlogtest.File{ServerID: 101, Txns: rowTxns(sidA, 1, 12, 101, 3<<20)}.MustBytes()
@@ -551,7 +551,7 @@ func TestStreamWaitsAfterAReconnect(t *testing.T) {
 			r.mu.Lock()
 			r.hold = true
 			r.mu.Unlock()
-			for range 2 {
+			for range 30 {
 				have := s.base
 				for _, g := range r.got() {
 					have = have.Union(pitrplan.MustParseSet(g))
@@ -568,7 +568,7 @@ func TestStreamWaitsAfterAReconnect(t *testing.T) {
 					p := s.progress()
 					r.mu.Lock()
 					defer r.mu.Unlock()
-					return r.beats >= 20 && (p.waiting || p.done)
+					return r.beats >= 5 && (p.waiting || p.done)
 				})
 				if p := s.progress(); p.done != c.done {
 					t.Fatalf("done is %v", p.done)
@@ -576,7 +576,7 @@ func TestStreamWaitsAfterAReconnect(t *testing.T) {
 				r.mu.Lock()
 				rotates = len(r.names) - rotates
 				r.mu.Unlock()
-				if reconnect && rotates != 1 {
+				if reconnect && rotates != 0 {
 					t.Errorf("%d Rotates while it waited", rotates)
 				}
 				cancel(&connectionError{errors.New("cut by the test")})
@@ -634,6 +634,43 @@ func TestFirstBoundaryNeedsRoom(t *testing.T) {
 	<-result
 }
 
+// TestIdleRotationNeedsRoom: the Rotate that makes the target delete a file
+// begins another one, for every stream that comes to this point.
+func TestIdleRotationNeedsRoom(t *testing.T) {
+	const budget = 16 << 20
+	s := testSource(scanned(t, "", binlogtest.File{ServerID: 101, Txns: rowTxns(sidA, 1, 2, 101, 3<<20)}.MustBytes()), budget)
+	s.sent = 1
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan replication.EventType, 100)
+	result := make(chan error, 1)
+	go func() {
+		result <- s.serve(ctx, s.base.Union(pitrplan.MustParseSet(sidA+":1")), 0, func(b []byte) error {
+			events <- replication.EventType(b[headroom:][kindOffset])
+			return nil
+		}, func() {})
+	}()
+	waitFor(t, "the stream", func() bool { return s.progress().admitted })
+	space := budget - s.overhead + 1
+	s.observe(observation{at: time.Now(), space: space, executed: 1})
+	select {
+	case kind := <-events:
+		t.Fatalf("%s with too little room", kind)
+	case <-time.After(300 * time.Millisecond):
+	}
+	s.observe(observation{at: time.Now(), space: space - 1, executed: 1})
+	select {
+	case kind := <-events:
+		if kind != replication.ROTATE_EVENT {
+			t.Fatal(kind)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no Rotate with enough room")
+	}
+	cancel()
+	<-result
+}
+
 // TestAdmissionEndsWithTheDeadline: the replay that did not start in time is
 // repeated serially, so the target must not get a stream just after.
 func TestAdmissionEndsWithTheDeadline(t *testing.T) {
@@ -656,6 +693,40 @@ func TestAdmissionEndsWithTheDeadline(t *testing.T) {
 	if err := serveAll(t, s, r, s.base.Union(s.plan.gtids)); err != nil {
 		t.Fatalf("a reconnect after the deadline: %v", err)
 	}
+}
+
+// TestStreamWaitsWithoutAPosition: a target that never got one gets a Rotate,
+// but only once it is known that it has none.
+func TestStreamWaitsWithoutAPosition(t *testing.T) {
+	s := testSource(scanned(t, "", binlogtest.File{ServerID: 101, Txns: rowTxns(sidA, 1, 2, 101, 100)}.MustBytes()), 16<<20)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan replication.EventType, 1000)
+	result := make(chan error, 1)
+	go func() {
+		result <- s.serve(ctx, s.base, 10*time.Millisecond, func(b []byte) error {
+			events <- replication.EventType(b[headroom:][kindOffset])
+			return nil
+		}, func() {})
+	}()
+	select {
+	case kind := <-events:
+		t.Fatalf("%s before the target was asked", kind)
+	case <-time.After(200 * time.Millisecond):
+	}
+	s.observe(observation{at: time.Now(), space: 16 << 20, executed: -1})
+	for _, want := range []replication.EventType{replication.ROTATE_EVENT, replication.HEARTBEAT_LOG_EVENT_V2, replication.HEARTBEAT_LOG_EVENT_V2} {
+		select {
+		case kind := <-events:
+			if kind != want {
+				t.Fatalf("%s, want %s", kind, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no %s", want)
+		}
+	}
+	cancel()
+	<-result
 }
 
 func TestStreamDrainEndsAtATransaction(t *testing.T) {

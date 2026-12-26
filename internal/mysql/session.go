@@ -109,6 +109,11 @@ func (s *connSession) ShowReplicaStatus(ctx context.Context) (*ReplicaStatus, er
 	return showReplicaStatus(ctx, s.conn)
 }
 
+func (s *connSession) ShowReplicationChannels(ctx context.Context) (*ReplicaStatus, bool, error) {
+	own, replay, err := replicationChannels(ctx, s.conn)
+	return parseReplicaStatus(own), replay, err
+}
+
 func (s *connSession) ReadGTIDSnapshot(ctx context.Context) (GTIDSnapshot, error) {
 	return readGTIDSnapshot(ctx, s.conn)
 }

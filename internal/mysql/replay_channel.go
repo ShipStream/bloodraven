@@ -38,10 +38,11 @@ const RemoveReplayChannelStatements = stopReplayChannelStatement + "; " + resetR
 // killed part-way does not, and the server goes on applying what its relay
 // log holds. The production checker implements it.
 type ReplayChannelKeeper interface {
-	// ReplayChannelPresent is the function of that name. It returns
-	// ErrReplayChannelBusy while a session changes the channel, because the
-	// answer would not last.
-	ReplayChannelPresent(ctx context.Context) (bool, error)
+	// ReplayChannelPresent is the function of that name, asked of the server
+	// with serverUUID only (ErrReplayChannelOtherServer); "" is any. It
+	// returns ErrReplayChannelBusy while a session changes the channel,
+	// because the answer would not last.
+	ReplayChannelPresent(ctx context.Context, serverUUID string) (bool, error)
 	// RemoveReplayChannel is the function of that name, on the server with
 	// serverUUID only (ErrReplayChannelOtherServer); "" is any. It can take
 	// more than a minute, so ctx is the only bound.
@@ -50,7 +51,7 @@ type ReplayChannelKeeper interface {
 
 // ReplicationChannelsReader is ShowReplicaStatus that also reports whether
 // the same answer lists the replay channel. The production checker
-// implements it.
+// and its pinned session implement it.
 type ReplicationChannelsReader interface {
 	ShowReplicationChannels(ctx context.Context) (own *ReplicaStatus, replay bool, err error)
 }
@@ -58,6 +59,7 @@ type ReplicationChannelsReader interface {
 var (
 	_ ReplayChannelKeeper       = (*checker)(nil)
 	_ ReplicationChannelsReader = (*checker)(nil)
+	_ ReplicationChannelsReader = (*connSession)(nil)
 )
 
 const (
@@ -124,27 +126,39 @@ func settledReplayChannelPresent(ctx context.Context, r sqlRunner) (bool, error)
 	return ReplayChannelPresent(ctx, r)
 }
 
-func (m *checker) ReplayChannelPresent(ctx context.Context) (bool, error) {
-	return settledReplayChannelPresent(ctx, m.db)
+func (m *checker) ReplayChannelPresent(ctx context.Context, serverUUID string) (present bool, err error) {
+	err = onServer(ctx, m.db, serverUUID, func(conn *sql.Conn) error {
+		present, err = settledReplayChannelPresent(ctx, conn)
+		return err
+	})
+	return present, err
 }
 
 // RemoveReplayChannel runs on the clone pool, which has no read deadline.
 func (m *checker) RemoveReplayChannel(ctx context.Context, serverUUID string) error {
-	conn, err := m.cloneDB.Conn(ctx)
+	return onServer(ctx, m.cloneDB, serverUUID, func(conn *sql.Conn) error {
+		return RemoveReplayChannel(ctx, conn)
+	})
+}
+
+// onServer runs f on one connection of db, once that connection has named the
+// server serverUUID ("" is any): another connection may reach another server.
+func onServer(ctx context.Context, db *sql.DB, serverUUID string, f func(*sql.Conn) error) error {
+	conn, err := db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("connect to remove the replay channel: %w", err)
+		return fmt.Errorf("connect for the replay channel: %w", err)
 	}
 	defer conn.Close()
 	if serverUUID != "" {
 		snap, err := readGTIDSnapshot(ctx, conn)
 		if err != nil {
-			return fmt.Errorf("identify the server to remove the replay channel from: %w", err)
+			return fmt.Errorf("identify the server of the replay channel: %w", err)
 		}
 		if snap.ServerUUID != serverUUID {
 			return fmt.Errorf("%w: server_uuid %s, not %s", ErrReplayChannelOtherServer, snap.ServerUUID, serverUUID)
 		}
 	}
-	return RemoveReplayChannel(ctx, conn)
+	return f(conn)
 }
 
 // refuseBesideReplayChannel guards START REPLICA and CHANGE REPLICATION

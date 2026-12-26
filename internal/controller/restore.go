@@ -634,6 +634,11 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	// Observe the Job.
 	phase, message := jobPhase(&job, "restore")
 	if phase == "" {
+		if rs := fg.Status.Restore; rs == nil || rs.JobName != job.Name || rs.JobUID != string(job.UID) {
+			if ok, err := r.repairRestoreJobRecord(ctx, fg, &job, targetSite); !ok || err != nil {
+				return 0, err
+			}
+		}
 		if lost, _ := r.lostRestoreSeed(ctx, fg, targetSite); lost != "" {
 			msg := lost + ". " + initRestoreEmptyTarget(fg)
 			if r.noteInitRestoreWaiting(ctx, fg, &job, targetSite, msg) {
@@ -945,28 +950,74 @@ func (r *MysqlFailoverGroupReconciler) createRestoreJob(ctx context.Context, fg 
 			return 0, nil
 		}
 	}
-	if err := r.Create(ctx, built); err != nil {
-		// The attempt keeps its pin and its hold while the create is
-		// retried; say why it has no Job yet (and, through
-		// setRestorePending, that a backup deleted meanwhile waits for it).
-		r.setRestorePending(ctx, fg, targetSite, fmt.Sprintf("creating the restore Job failed: %v", err))
-		return 0, fmt.Errorf("create restore job: %w", err)
-	}
-	now := metav1.Now()
-	running := &v1beta1.RestoreStatus{
-		Phase:            v1beta1.BackupPhaseRunning,
+	// What names the server to clean up is stored before the Job exists: an
+	// operator that stops here, or never hears that the create succeeded,
+	// must not lose it, whatever becomes of the Job.
+	planned := &v1beta1.RestoreStatus{
+		Phase:            v1beta1.BackupPhasePending,
 		JobName:          built.Name,
-		JobUID:           string(built.UID),
 		TargetSite:       targetSite,
 		TargetServerUUID: built.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
-		StartTime:        &now,
-		Message:          "restore Job created",
+		Message:          "creating the restore Job",
 	}
-	applyRestoreMetadataToStatus(running, sourceMeta)
-	r.setRestoreStatus(ctx, fg, running)
+	if prev := fg.Status.Restore; prev != nil && prev.Phase == planned.Phase && prev.JobName != "" {
+		planned.Message = prev.Message // a create that is retried
+	}
+	if !r.setRestoreStatus(ctx, fg, planned) {
+		return restoreHoldRetry, nil
+	}
+	if err := r.Create(ctx, built); err != nil {
+		// The attempt keeps its pin and its hold while the create is
+		// retried; say why it has no Job yet, and that a backup deleted
+		// meanwhile waits for it. The Job may exist all the same.
+		planned.Message = fmt.Sprintf("creating the restore Job failed: %v", err) + r.pinnedBackupDeletionNote(ctx, fg)
+		r.setRestoreStatus(ctx, fg, planned)
+		return 0, fmt.Errorf("create restore job: %w", err)
+	}
+	r.recordRestoreJobRunning(ctx, fg, built, targetSite, sourceMeta)
 	r.Recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventRestoreStarted,
 		"created restore Job %s targeting site %s", built.Name, targetSite)
 	return 15 * time.Second, nil
+}
+
+// recordRestoreJobRunning records job as the one that loads site.
+func (r *MysqlFailoverGroupReconciler) recordRestoreJobRunning(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site string, meta restoreCompletionMetadata) bool {
+	started := job.CreationTimestamp
+	if started.IsZero() {
+		started = metav1.Now()
+	}
+	running := &v1beta1.RestoreStatus{
+		Phase:            v1beta1.BackupPhaseRunning,
+		JobName:          job.Name,
+		JobUID:           string(job.UID),
+		TargetSite:       site,
+		TargetServerUUID: job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
+		StartTime:        &started,
+		Message:          "restore Job created",
+	}
+	applyRestoreMetadataToStatus(running, meta)
+	return r.setRestoreStatus(ctx, fg, running)
+}
+
+// repairRestoreJobRecord completes the record of the group's running Job,
+// which the operator that created it could not store. The API server is asked
+// for both, as the cache can be behind either. It reports false when the group
+// is gone.
+func (r *MysqlFailoverGroupReconciler) repairRestoreJobRecord(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site string) (bool, error) {
+	if ok, err := r.readLiveGroup(ctx, fg); !ok || err != nil {
+		return ok, err
+	}
+	if rs := fg.Status.Restore; rs != nil && rs.JobName == job.Name && rs.JobUID == string(job.UID) {
+		return true, nil
+	}
+	var live batchv1.Job
+	if err := r.restoreHoldReader().Get(ctx, client.ObjectKeyFromObject(job), &live); err != nil {
+		return true, client.IgnoreNotFound(err)
+	}
+	if live.UID == job.UID && metav1.IsControlledBy(&live, fg) && !initRestoreSucceeded(fg) {
+		r.recordRestoreJobRunning(ctx, fg, &live, site, r.restoreSourceMetadata(ctx, fg, fg.Spec.InitFromBackup.Source))
+	}
+	return true, nil
 }
 
 // setRestorePending records a Pending restore with msg, skipping the
@@ -1012,7 +1063,7 @@ func (r *MysqlFailoverGroupReconciler) setRestoreTargetLost(ctx context.Context,
 // through the cache: it only words a message, and decides nothing.
 func (r *MysqlFailoverGroupReconciler) pinnedBackupDeletionNote(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) string {
 	rs := fg.Status.Restore
-	if rs == nil || initRestoreTerminal(rs) || rs.BackupRef == nil || rs.JobName != "" {
+	if rs == nil || initRestoreTerminal(rs) || rs.BackupRef == nil || rs.Phase == v1beta1.BackupPhaseRunning {
 		return ""
 	}
 	var backup v1beta1.MysqlBackup
@@ -1059,7 +1110,9 @@ func deploymentRolledOut(deploy *appsv1.Deployment) bool {
 // live again, or erase the pin a newer attempt wrote.
 //
 // A record of the same Job's outcome that the caller did not know, or that
-// rs would undo, stays: the write is refused and the caller tries again.
+// rs would undo, stays: the write is refused and the caller tries again. The
+// same holds for a caller whose record is no longer the stored one, a failure
+// that a retry has replaced.
 func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, rs *v1beta1.RestoreStatus) bool {
 	known := 0
 	if rs != nil {
@@ -1079,7 +1132,7 @@ func (r *MysqlFailoverGroupReconciler) setRestoreStatus(ctx context.Context, fg 
 			// The caller judged this Job from a copy that lacks what is
 			// stored about it, or would take the record back.
 			stored := restoreRecordRank(live.Status.Restore, rs.JobUID)
-			if stored > known || stored > restoreRecordRank(rs, rs.JobUID) {
+			if stored != known || stored > restoreRecordRank(rs, rs.JobUID) {
 				return errRestoreRecordNewer
 			}
 		}

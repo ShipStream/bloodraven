@@ -3165,17 +3165,11 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			continue
 		}
 		replCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		var rs *mysql.ReplicaStatus
-		var err error
-		if channels, ok := tm.sites[i].mysql.(mysql.ReplicationChannelsReader); ok {
-			var replay bool
-			if rs, replay, err = channels.ShowReplicationChannels(replCtx); err == nil {
-				tm.noteReplayChannel(i, replay)
-			}
-		} else {
-			rs, err = tm.sites[i].mysql.ShowReplicaStatus(replCtx)
-		}
+		rs, replay, err := readReplicationChannels(replCtx, tm.sites[i].mysql)
 		cancel()
+		if err == nil {
+			tm.noteReplayChannel(i, replay)
+		}
 		if err != nil {
 			tm.logger.Warn("failed to check replica status", "site", tm.sites[i].name, "error", err)
 			tm.mu.Lock()
@@ -4414,9 +4408,21 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		// succeeded, so only its seed holds the restored data. Promoting
 		// any other site would record it as the failover target, and once
 		// the restore succeeded the group would serve that empty server.
-		if seed := tm.initRestoreSeedSite(); seed != "" && candidate.name != seed {
+		seed := tm.initRestoreSeedSite()
+		if seed != "" && candidate.name != seed {
 			tm.logger.Warn("promotion refused: the initFromBackup restore has not succeeded and only its seed holds the restored data",
 				"site", candidate.name, "seed", seed)
+			return
+		}
+		// The seed that wins a split brain is writable and stays the primary:
+		// the losers are fenced (again at every poll that finds one writable),
+		// and that is all. Its promotion would end a binlog replay that runs
+		// on it (RESET REPLICA ALL), and record a failover to data that the
+		// retry of a failed restore replaces, after which no seed is chosen
+		// again.
+		if seed != "" && splitBrainWinner {
+			tm.logger.Info("split-brain auto-resolve: the seed of the unfinished initFromBackup restore stays the primary without a promotion",
+				"site", seed)
 			return
 		}
 		if !candidate.isPromotable() {

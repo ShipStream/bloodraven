@@ -147,8 +147,8 @@ func TestPromotion_RefusedForNonSeedDuringInitRestore(t *testing.T) {
 
 // The one promotion of an unfinished restore: its seed was fenced, and a peer
 // does not answer. The promotion's STOP REPLICA and RESET REPLICA ALL end a
-// replay channel on the seed. That takes nothing from the restore: the replay
-// ends itself on a server that turns read-only, so its Job failed before.
+// replay channel on the seed, which costs the restore nothing: a replay ends
+// itself on a server that turns read-only, so its Job failed before.
 func TestPromotion_OfTheFencedInitRestoreSeed(t *testing.T) {
 	seed, peer := &mockMySQL{readOnly: false}, &mockMySQL{readOnly: true}
 	tm, _, _ := newTestTopologyManager(seed, peer)
@@ -170,6 +170,104 @@ func TestPromotion_OfTheFencedInitRestoreSeed(t *testing.T) {
 	pollN(tm, 6)
 	if readOnly, stopped, reset := state(); readOnly || !stopped || !reset {
 		t.Fatalf("read-only %v, STOP %v, RESET ALL %v; want the seed promoted", readOnly, stopped, reset)
+	}
+}
+
+// The seed that wins a split brain is writable, so a replay on it runs. The
+// loser is fenced, as often as it takes, and nothing else happens: a promotion
+// would end that replay, and its record would keep the operator from choosing a
+// seed again once the servers of a failed restore were replaced.
+func TestSplitBrain_WonByTheInitRestoreSeedNeedsNoPromotion(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		restoring  bool
+		fenceFails bool
+		promoted   bool
+	}{
+		{"the seed wins", true, false, false},
+		{"the seed wins, the first fences fail", true, true, false},
+		{"no restore (control)", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			yes, no := true, false
+			seed := &mockMySQL{gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-9", hasUserSchemas: &yes, replayChannel: true}
+			peer := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb:1-3", hasUserSchemas: &no}
+			tm, _, dns := newTestTopologyManagerWithBootstrap(seed, peer)
+			tm.cfg.SitePriorities = []string{"dc1", "dc2"}
+			if tc.restoring {
+				tm.SetAutoBootstrapSuppressed(true)
+				tm.SetInitRestoreSeed("dc1")
+			} else {
+				peer.hasUserSchemas = &yes // or it is cloned
+			}
+			pollN(tm, 2)
+			set := func(m *mockMySQL, change func()) {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				change()
+			}
+			set(peer, func() {
+				peer.readOnly, peer.superReadOnly = false, false
+				if tc.fenceFails {
+					peer.superReadOnlyErr = errors.New("i/o timeout")
+				}
+			})
+			if tc.fenceFails {
+				pollN(tm, 6)
+				set(peer, func() {
+					if peer.readOnly || peer.superReadOnlyCalls < 2 {
+						t.Fatalf("read-only %v after %d attempts at a fence that fails", peer.readOnly, peer.superReadOnlyCalls)
+					}
+				})
+			}
+			set(peer, func() { peer.superReadOnlyErr = nil })
+			pollN(tm, 12)
+
+			set(peer, func() {
+				if !peer.readOnly || !tc.promoted && peer.stopReplicaCalls+peer.resetReplicaCalls != 0 {
+					t.Fatalf("the loser: read-only %v, STOP %d, RESET ALL %d", peer.readOnly, peer.stopReplicaCalls, peer.resetReplicaCalls)
+				}
+			})
+			set(seed, func() {
+				if touched := seed.stopReplicaCalls+seed.resetReplicaCalls+seed.replayChannelRemovals != 0; seed.readOnly || touched != tc.promoted {
+					t.Fatalf("the winner: read-only %v, channels touched %v, want %v", seed.readOnly, touched, tc.promoted)
+				}
+			})
+			tm.mu.RLock()
+			target := tm.lastFailoverTarget
+			tm.mu.RUnlock()
+			if (target != "") != tc.promoted {
+				t.Fatalf("recorded failover to %q, want one: %v", target, tc.promoted)
+			}
+			if tc.promoted {
+				return
+			}
+			if n := dnsCalls(dns); n != 0 || tm.Status().ActiveSite != "dc1" {
+				t.Fatalf("%d DNS writes, active site %q", n, tm.Status().ActiveSite)
+			}
+
+			// The restore failed all the same, and its retry begins on new
+			// data directories. Every server boots fenced.
+			for _, m := range []*mockMySQL{seed, peer} {
+				set(m, func() {
+					m.readOnly, m.superReadOnly, m.replayChannel, m.gtidExecuted, m.hasUserSchemas = true, true, false, "", &no
+				})
+			}
+			pollN(tm, 6)
+			set(seed, func() {
+				if seed.readOnly {
+					t.Fatal("no seed was chosen for the retry")
+				}
+			})
+			set(peer, func() {
+				if !peer.readOnly {
+					t.Fatal("two sites are writable after the wipe")
+				}
+			})
+			if got := tm.initRestoreSeedSite(); got != "dc1" {
+				t.Fatalf("seed = %q", got)
+			}
+		})
 	}
 }
 

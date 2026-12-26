@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/go-mysql-org/go-mysql/replication"
@@ -330,16 +331,26 @@ func (t *transaction) event(kind replication.EventType, body []byte) error {
 	return t.step(kind, body)
 }
 
+// gap is what may stand between two words: comments, and the end of a version
+// comment that was opened.
+const gap = `(\s|/\*.*?\*/|\*/|#[^\n]*(\n|$)|--([^\S\n][^\n]*)?(\n|$))+`
+
 var (
 	savepointStatement = regexp.MustCompile(`(?is)^\s*(ROLLBACK\s+TO|(RELEASE\s+)?SAVEPOINT)\b`)
 	// Every mention of an engine has to be followed by InnoDB. That a column
 	// or a comment can also be called engine costs a serial replay at most.
-	engineWord   = regexp.MustCompile(`(?i)\bENGINE\b`)
-	innoDB       = regexp.MustCompile("(?i)^\\s*=?\\s*['\"`]?INNODB\\b")
-	renameOrLike = regexp.MustCompile(`(?i)\b(RENAME|LIKE)\b`)
-	// What a version comment has in it is executed.
-	versionComment = regexp.MustCompile(`/\*!\d*`)
-	leadingComment = regexp.MustCompile(`(?s)^(\s|/\*.*?\*/|\*/|#[^\n]*(\n|$)|--([^\S\n][^\n]*)?(\n|$))+`)
+	engineWord     = regexp.MustCompile(`(?i)\bENGINE\b`)
+	innoDB         = regexp.MustCompile("(?i)^\\s*=?\\s*['\"`]?INNODB\\b")
+	renameOrLike   = regexp.MustCompile(`(?i)\b(RENAME|LIKE)\b`)
+	versionComment = regexp.MustCompile(`/\*!(\d*)(\s?)`)
+	leadingComment = regexp.MustCompile(`(?s)^` + gap)
+	// A table from a query. In row format the binlog has the table and then
+	// its rows. As a statement the target would evaluate the query again,
+	// beside a channel that the source did not have. No query begins with
+	// TABLE and a quote, but comments of tables end like that.
+	createTable = regexp.MustCompile(`(?is)^CREATE` + gap + `TABLE\b`)
+	queryWord   = regexp.MustCompile(`(?i)\b(SELECT\b|TABLE\b([^']|$)|VALUES\b)`)
+	partition   = regexp.MustCompile(`(?i)^\s+(LESS\s+THAN|IN)\b`)
 	// The statements that a binlog in row format has outside BEGIN.
 	definition = regexp.MustCompile(`(?i)^(CREATE|ALTER|DROP|RENAME|TRUNCATE|GRANT|REVOKE|SET\s+PASSWORD|SET\s+DEFAULT\s+ROLE|ANALYZE|OPTIMIZE|FLUSH)\b`)
 	temporary  = regexp.MustCompile(`(?i)\bTEMPORARY\b`)
@@ -439,6 +450,11 @@ func (t *transaction) query(query []byte) error {
 		return nil
 	}
 	t.data = true
+	for _, version := range versionComment.FindAllSubmatch(query, -1) {
+		if !executed(string(version[1]), len(version[2]) != 0) {
+			return t.refuse("has a version comment that not every supported server executes")
+		}
+	}
 	// Comments inside the statement stay, because to tell them from strings
 	// takes the sql_mode. The rules below look for words anywhere, or refuse
 	// what does not begin as they expect.
@@ -458,9 +474,39 @@ func (t *transaction) query(query []byte) error {
 		return t.refuse("has a statement that is not in row format, or not one this replay knows")
 	}
 	if t.state == opened {
+		if fromQuery(query) {
+			return t.refuse("creates a table from a query, which the target would evaluate again")
+		}
 		t.state = statement
 	}
 	return nil
+}
+
+// fromQuery reports whether a statement may create a table from a query.
+func fromQuery(statement []byte) bool {
+	head := createTable.Find(statement)
+	if head == nil {
+		return false
+	}
+	rest := statement[len(head):]
+	for _, at := range queryWord.FindAllIndex(rest, -1) {
+		if !bytes.EqualFold(rest[at[0]:at[1]], []byte("VALUES")) || !partition.Match(rest[at[1]:]) {
+			return true
+		}
+	}
+	return false
+}
+
+// oldestServer is the lowest MySQL version that is supported (9.7.0).
+const oldestServer = 90700
+
+// executed reports whether every supported server executes what a comment
+// "/*!version" has in it. A server skips a version newer than its own. It
+// takes five digits for a version, or six before a space, and what is left of
+// other numbers for a part of the statement.
+func executed(version string, space bool) bool {
+	n, err := strconv.Atoi(version)
+	return version == "" || err == nil && (len(version) == 5 || len(version) == 6 && space) && n <= oldestServer
 }
 
 // queryText is the statement of a QUERY_EVENT.

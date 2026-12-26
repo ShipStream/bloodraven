@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -168,15 +169,15 @@ func cutBefore(index, times int64) func(int64) error {
 }
 
 // cutInside ends the connection the first time the stream is inside
-// transaction index, after its row events.
-func cutInside(index int64) func(int64, []byte) error {
-	var done atomic.Bool
+// transaction index, after its row events. done tells whether it did.
+func cutInside(index int64) (cut func(int64, []byte) error, done *atomic.Bool) {
+	done = new(atomic.Bool)
 	return func(i int64, raw []byte) error {
 		if i == index && replication.EventType(raw[kindOffset]) == replication.XID_EVENT && done.CompareAndSwap(false, true) {
 			return errors.New("cut by the test")
 		}
 		return nil
-	}
+	}, done
 }
 
 // TestPITRNativeReplayBoundary: the clock of one binlog file means nothing in
@@ -273,7 +274,8 @@ func TestPITRNativeReplayServerID(t *testing.T) {
 }
 
 // TestPITRNativeReplayFilter: a filter drops rows and keeps the GTIDs, so
-// nothing after the replay would notice.
+// nothing after the replay would notice. A filter of the target's own binlog
+// lifts the promise of replica_preserve_commit_order.
 func TestPITRNativeReplayFilter(t *testing.T) {
 	source := replaytest.Start(t, 101, nil)
 	target := replaytest.Start(t, 102, nil, "--replicate-ignore-table=f.quiet")
@@ -288,6 +290,13 @@ func TestPITRNativeReplayFilter(t *testing.T) {
 	(&nativeRun{t: t, target: target, coverage: coverage, hooks: hooks{tolerate: true}}).want(context.Background(), Replayed, "")
 	if got := target.Value("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'f'"); got != "1" {
 		t.Fatalf("the filter had no effect (%s tables), so this test shows nothing", got)
+	}
+	for _, flag := range []string{"--binlog-ignore-db=scratch", "--binlog-do-db=f"} {
+		target := replaytest.Start(t, 103, nil, flag).WaitUp()
+		(&nativeRun{t: t, target: target, coverage: coverage}).want(context.Background(), Serial, "binlog-do-db or binlog-ignore-db")
+		if !target.Executed().IsEmpty() {
+			t.Fatalf("%s: gtid_executed is %s", flag, target.Executed())
+		}
 	}
 }
 
@@ -351,7 +360,7 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 	const budget, size = 64 << 20, 68
 	source := replaytest.Start(t, 101, nil, "--max-binlog-size=1G")
 	source.WaitUp()
-	source.Exec("CREATE DATABASE f", "CREATE TABLE f.lk (id INT PRIMARY KEY, v INT)", "INSERT INTO f.lk VALUES (1, 0)",
+	base := []string{"CREATE DATABASE f", "CREATE TABLE f.lk (id INT PRIMARY KEY, v INT)", "INSERT INTO f.lk VALUES (1, 0)",
 		"CREATE TABLE f.b (id INT AUTO_INCREMENT PRIMARY KEY, b LONGBLOB)",
 		`CREATE PROCEDURE f.fill(transactions INT, megabytes INT) BEGIN
 			DECLARE i, j INT DEFAULT 0;
@@ -363,7 +372,12 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 				SET i = i + 1;
 			END WHILE;
 		END`,
-		"UPDATE f.lk SET v = 1", "CALL f.fill(40, 1)", "CALL f.fill(1, 30)", "CALL f.fill(1, 28)", "CALL f.fill(60, 1)", "CALL f.fill(1, 30)", "CALL f.fill(1, 30)", "UPDATE f.lk SET v = 2")
+		"UPDATE f.lk SET v = 1"}
+	source.Exec(append(slices.Clone(base), "CALL f.fill(20, 1)")...)
+	small := coverageOf(t, "", binlogs(t, source)...)
+	wantSmall := source.Snapshot()
+	reset(source)
+	source.Exec(append(base, "CALL f.fill(40, 1)", "CALL f.fill(1, 30)", "CALL f.fill(1, 28)", "CALL f.fill(60, 1)", "CALL f.fill(1, 30)", "CALL f.fill(1, 30)", "UPDATE f.lk SET v = 2")...)
 	files := binlogs(t, source)
 	coverage := coverageOf(t, "", files...)
 	want := source.Snapshot()
@@ -377,6 +391,7 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	insideLarge, _ := cutInside(47)
 	// Transactions 7 to 46 have 1 MB, 47 has 30 and 48 has 28.
 	for _, c := range []struct {
 		name      string
@@ -385,13 +400,17 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 		streams   int
 		failure   string
 		hold      time.Duration // of the applier, 10 s when 0
+		beats     int64         // connections lost after a heartbeat while it is held
+		small     bool          // the whole plan fits, so everything is received by then
 	}{
 		{name: "one connection", streams: 1},
 		{name: "encrypted", encrypted: true, hooks: hooks{before: cutBefore(48, 2)}, streams: 3},
 		{name: "lost twice before a large transaction", hooks: hooks{before: cutBefore(48, 2)}, streams: 3},
 		{name: "lost twice before the first large transaction", hooks: hooks{before: cutBefore(47, 2)}, streams: 3},
 		{name: "lost before a long wait", hooks: hooks{before: cutBefore(47, 1)}, streams: 2, hold: 45 * time.Second},
-		{name: "lost inside a large transaction", hooks: hooks{event: cutInside(47)}, streams: 1, failure: "lost inside a transaction"},
+		{name: "lost six times in a long wait", streams: 7, hold: 45 * time.Second, beats: 6},
+		{name: "lost six times with everything received", streams: 7, hold: 45 * time.Second, beats: 6, small: true},
+		{name: "lost inside a large transaction", hooks: hooks{event: insideLarge}, streams: 1, failure: "lost inside a transaction"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			docker := []string{"--tmpfs", fmt.Sprintf("/relay:rw,size=%dm,mode=1777", size)}
@@ -400,12 +419,18 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 				docker = append(docker, "-v", keyring+"/mysqld.my:/usr/sbin/mysqld.my:ro", "-v", keyring+"/keyring.cnf:/usr/lib64/mysql/plugin/component_keyring_file.cnf:ro")
 				flags = append(flags, "--binlog-encryption=ON")
 			}
+			coverage, want, least := coverage, want, int64(30<<20)
+			if c.small {
+				coverage, want, least = small, wantSmall, 15<<20
+			}
 			target := replaytest.Start(t, 102, docker, flags...).WaitUp()
 			if got := target.Value("SELECT @@GLOBAL.binlog_encryption"); (got == "1") != c.encrypted {
 				t.Fatalf("binlog_encryption is %s", got)
 			}
-			// More than what the largest neighbours need goes to the serial replay.
-			(&nativeRun{t: t, target: target, coverage: coverage, budget: 56 << 20}).want(context.Background(), Serial, "relay log would need")
+			if !c.small {
+				// More than what the largest neighbours need goes to the serial replay.
+				(&nativeRun{t: t, target: target, coverage: coverage, budget: 56 << 20}).want(context.Background(), Serial, "relay log would need")
+			}
 
 			peak := peakUsage(t, target, "/relay")
 			n := &nativeRun{t: t, target: target, coverage: coverage, budget: budget, hooks: c.hooks}
@@ -422,6 +447,18 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 				out, err := exec.Command("docker", "exec", target.Name, "sh", "-c", "ls /relay | grep -vc index").CombinedOutput()
 				files <- fmt.Sprintf("%s%v", out, err)
 			}
+			var lost atomic.Int64
+			if c.beats != 0 {
+				n.hooks.beat = func() error {
+					if lost.Load() == c.beats {
+						return nil
+					}
+					if lost.Add(1) == 1 {
+						countFiles()
+					}
+					return errors.New("cut by the test")
+				}
+			}
 			var held atomic.Bool
 			n.hooks.event = func(i int64, raw []byte) error {
 				// The table is there once the first rows are due.
@@ -430,8 +467,16 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 						return target.Value("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_NAME = 'b'") == "1"
 					})
 					release := lockRow(t, target, "SELECT * FROM f.b FOR UPDATE")
-					time.AfterFunc(hold*2/3, countFiles)
-					time.AfterFunc(hold, func() { countFiles(); release() })
+					if c.beats == 0 {
+						time.AfterFunc(hold*2/3, countFiles)
+					}
+					time.AfterFunc(hold, func() {
+						if got := lost.Load(); got != c.beats {
+							t.Errorf("%d connections were lost during the wait, not %d", got, c.beats)
+						}
+						countFiles()
+						release()
+					})
 				}
 				if c.hooks.event != nil {
 					return c.hooks.event(i, raw)
@@ -465,7 +510,7 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 			used := peak()
 			t.Logf("at most %d of %d bytes", used, budget)
 			// Less than this would show that the budget was never needed.
-			if used > budget || used < 30<<20 {
+			if used > budget || used < least {
 				t.Errorf("the relay log took up to %d bytes, with a budget of %d", used, budget)
 			}
 		})
@@ -525,7 +570,8 @@ func TestPITRNativeReplayCutInside(t *testing.T) {
 	for _, resume := range []bool{false, true} {
 		t.Run(fmt.Sprintf("resume=%v", resume), func(t *testing.T) {
 			target := replaytest.Start(t, 102, nil).WaitUp()
-			n := &nativeRun{t: t, target: target, coverage: coverage, hooks: hooks{resumeInside: resume, event: cutInside(40)}}
+			cut, done := cutInside(40)
+			n := &nativeRun{t: t, target: target, coverage: coverage, hooks: hooks{resumeInside: resume, event: cut}}
 			if !resume {
 				n.want(context.Background(), Failed, "lost inside a transaction")
 				survived(t, target)
@@ -549,7 +595,7 @@ func TestPITRNativeReplayCutInside(t *testing.T) {
 			began := time.Now()
 			outcome, err := n.run(ctx)
 			// Any other failure would say nothing about the rule.
-			if log := n.log.String(); strings.Count(log, "the target asks for the replay") < 2 {
+			if log := n.log.String(); !done.Load() || strings.Count(log, "the target asks for the replay") < 2 {
 				t.Fatalf("the target did not come back for the rest: outcome %d, %v\n%s", outcome, err, log)
 			}
 			for wait := time.Now().Add(5 * time.Second); !crashed() && outcome != Replayed && time.Now().Before(wait); {
@@ -563,7 +609,15 @@ func TestPITRNativeReplayCutInside(t *testing.T) {
 				if err == nil || time.Since(began) < 2*time.Minute && !strings.Contains(err.Error(), "the applier stopped") {
 					t.Fatalf("neither a crash nor a standstill: outcome %d, %v\n%s", outcome, err, n.log.String())
 				}
-				t.Logf("the replay did not end: outcome %d, %v; executed %s", outcome, err, target.Executed())
+				// A standstill counts only as what it is known to be: a later
+				// transaction committed first, or workers that wait for one
+				// that never commits.
+				executed := target.Executed()
+				waiting := target.Value("SELECT COUNT(*) FROM performance_schema.threads WHERE NAME='thread/sql/replica_worker' AND PROCESSLIST_STATE='Waiting for preceding transaction to commit'")
+				t.Logf("the replay did not end: outcome %d, %v; executed %s, %s workers wait for a commit", outcome, err, executed, waiting)
+				if gap := len(executed[source.Value("SELECT @@server_uuid")]) > 1; !gap && waiting == "0" && !strings.Contains(err.Error(), "the applier stopped") {
+					t.Fatalf("it stood still for another reason:\n%s", n.log.String())
+				}
 				return
 			}
 			t.Skipf("this mysqld went on after half a transaction (outcome %d, %v)", outcome, err)
@@ -583,6 +637,14 @@ func TestPITRNativeReplayFailures(t *testing.T) {
 	coverage := coverageOf(t, "", binlogs(t, source)...)
 	uuid := source.Value("SELECT @@server_uuid")
 	want := source.Snapshot()
+	// The target would count its own replay channel.
+	const counting = "CREATE TABLE f.counted SELECT COUNT(*) AS n FROM performance_schema.replication_connection_configuration"
+	reset(source)
+	source.Exec("CREATE DATABASE f", counting)
+	rowTable := coverageOf(t, "", binlogs(t, source)...)
+	reset(source)
+	source.Exec("SET SESSION binlog_format = 'STATEMENT'", "CREATE DATABASE f", counting)
+	statementTable := coverageOf(t, "", binlogs(t, source)...)
 	ctx := context.Background()
 	count := func() int64 { return target.Executed().Count() }
 	run := func(name string, body func(t *testing.T)) {
@@ -614,6 +676,13 @@ func TestPITRNativeReplayFailures(t *testing.T) {
 	})
 	run("another gtid_executed", func(t *testing.T) {
 		(&nativeRun{t: t, target: target, coverage: coverage, change: func(o *Options) { o.Base = pitrplan.MustParseSet(sidA + ":1") }}).want(ctx, Serial, "gtid_executed is")
+	})
+	run("table from a query", func(t *testing.T) {
+		(&nativeRun{t: t, target: target, coverage: statementTable}).want(ctx, Serial, "table from a query")
+		(&nativeRun{t: t, target: target, coverage: rowTable}).want(ctx, Replayed, "")
+		if got := target.Value("SELECT n FROM f.counted"); got != "0" {
+			t.Errorf("the target counted %s channels", got)
+		}
 	})
 	run("small relay log files", func(t *testing.T) {
 		defer target.Exec("SET GLOBAL max_binlog_size = 1073741824", "SET GLOBAL max_relay_log_size = 0")
@@ -796,7 +865,8 @@ func TestPITRNativeReplayKilled(t *testing.T) {
 			}
 			_ = cmd.Process.Kill()
 			<-exited
-			if present, err := keeper.ReplayChannelPresent(context.Background()); err != nil || !present {
+			uuid := target.Value("SELECT @@server_uuid")
+			if present, err := keeper.ReplayChannelPresent(context.Background(), uuid); err != nil || !present {
 				t.Fatalf("the channel is there: %v, %v", present, err)
 			}
 			removed := make(chan error, 1)
@@ -804,7 +874,7 @@ func TestPITRNativeReplayKilled(t *testing.T) {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
-				removed <- keeper.RemoveReplayChannel(ctx, "")
+				removed <- keeper.RemoveReplayChannel(ctx, uuid)
 			}()
 			for running := true; running; {
 				select {

@@ -38,6 +38,7 @@ type opsMySQL struct {
 	uuid     string
 	ro, sro  bool
 	repl     *mysql.ReplicaStatus
+	replay   *mysql.ReplicaStatus // the replay channel, beside repl
 	gtid     string
 	down     bool
 	failStmt map[string]error
@@ -197,6 +198,9 @@ func (m *opsMySQL) StopReplica(context.Context) error {
 	if m.repl != nil {
 		m.repl.IORunning, m.repl.SQLRunning = false, false
 	}
+	if m.replay != nil {
+		m.replay.IORunning, m.replay.SQLRunning = false, false
+	}
 	return nil
 }
 func (m *opsMySQL) ResetReplicaAll(context.Context) error {
@@ -205,7 +209,10 @@ func (m *opsMySQL) ResetReplicaAll(context.Context) error {
 	if err := m.log("reset"); err != nil {
 		return err
 	}
-	m.repl = nil
+	if m.replay != nil && (m.replay.IORunning || m.replay.SQLRunning) {
+		return errors.New("Error 3081: This operation cannot be performed with running replication threads; run STOP REPLICA FOR CHANNEL 'bloodraven_pitr' first")
+	}
+	m.repl, m.replay = nil, nil
 	return nil
 }
 func (m *opsMySQL) StartReplica(context.Context) error {
@@ -239,7 +246,24 @@ func (m *opsMySQL) PinSession(context.Context) (mysql.Session, error) {
 	if err := m.read(); err != nil {
 		return nil, err
 	}
+	if m.replay != nil {
+		return opsReplaySession{mysql.CheckerSession(m), m}, nil
+	}
 	return mysql.CheckerSession(m), nil
+}
+
+// opsReplaySession also tells about the replay channel, as a pinned
+// production session does.
+type opsReplaySession struct {
+	mysql.Session
+	m *opsMySQL
+}
+
+func (s opsReplaySession) ShowReplicationChannels(ctx context.Context) (*mysql.ReplicaStatus, bool, error) {
+	repl, err := s.m.ShowReplicaStatus(ctx)
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	return repl, s.m.replay != nil, err
 }
 func (m *opsMySQL) Close() error { return nil }
 
@@ -405,6 +429,8 @@ func TestClassifyPromotionStage_EveryRow(t *testing.T) {
 		{"writable, memo proves no write", promotionLive{uuid: opsUUIDB, gtidRaw: own}, true, false, PromotionStageTargetReplaced, PromoteAborted, v1beta1.PlannedFailoverReasonForeignWritable, v1beta1.PlannedFailoverOutcomeSourceLeftFenced},
 		{"read-only, channel running", promotionLive{uuid: opsUUIDB, readOnly: true, repl: running, gtidRaw: opsF}, false, false, PromotionStageNotStarted, 0, "", ""},
 		{"read-only, channel stopped", promotionLive{uuid: opsUUIDB, readOnly: true, repl: stopped, gtidRaw: opsF}, false, false, PromotionStageReplicaStopped, 0, "", ""},
+		{"read-only, no channel, replay channel", promotionLive{uuid: opsUUIDB, readOnly: true, replay: true, gtidRaw: opsF}, false, false, PromotionStageNotStarted, 0, "", ""},
+		{"read-only, channel stopped, replay channel", promotionLive{uuid: opsUUIDB, readOnly: true, repl: stopped, replay: true, gtidRaw: opsF}, false, false, PromotionStageNotStarted, 0, "", ""},
 		{"read-only, no channel, = F", promotionLive{uuid: opsUUIDB, readOnly: true, gtidRaw: opsF}, false, false, PromotionStageReplicaReset, 0, "", ""},
 		{"read-only, own extras, memo", promotionLive{uuid: opsUUIDB, readOnly: true, gtidRaw: own}, true, false, PromotionStageTargetReplaced, PromoteAborted, v1beta1.PlannedFailoverReasonAuthorityChanged, v1beta1.PlannedFailoverOutcomeSourceLeftFenced},
 		{"read-only, own extras, no memo", promotionLive{uuid: opsUUIDB, readOnly: true, gtidRaw: own}, false, false, PromotionStageWasWritable, 0, "", ""},
@@ -522,6 +548,68 @@ func TestPromote_FromNotStartedConfirms(t *testing.T) {
 	if got := f.tgt.statements(); len(got) != 4 {
 		t.Fatalf("re-run sent more statements: %v", got)
 	}
+}
+
+// An orphaned replay channel, which a STOP REPLICA that gave up can leave
+// running with the target's own channel stopped or already gone, is stopped
+// and removed before the target is made writable.
+func TestPromote_BesideAReplayChannel(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		repl, replay *mysql.ReplicaStatus
+	}{
+		{"no channel, orphan running", nil, &mysql.ReplicaStatus{SQLRunning: true}},
+		{"no channel, orphan stopped", nil, &mysql.ReplicaStatus{}},
+		{"stopped channel, orphan running", &mysql.ReplicaStatus{SourceHost: "mysql-dc1"}, &mysql.ReplicaStatus{SQLRunning: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOpsFixture(t, "")
+			f.hold(false)
+			f.fenced()
+			f.tgt.repl, f.tgt.replay = tc.repl, tc.replay
+			out, err := f.topo.Promote(context.Background(), f.ref, opsRun(v1beta1.PlannedFailoverPhasePromoting))
+			if err != nil || out.Kind != PromoteConfirmed || out.Stage != PromotionStageNotStarted {
+				t.Fatalf("Promote = %+v, %v; want Confirmed from NotStarted", out, err)
+			}
+			if got, want := f.tgt.statements(), []string{"stop", "reset", "sro=OFF", "ro=OFF"}; !slices.Equal(got, want) || f.tgt.replay != nil {
+				t.Fatalf("statements = %v, want %v; replay channel %+v", got, want, f.tgt.replay)
+			}
+		})
+	}
+	t.Run("the gate refuses one that came back", func(t *testing.T) {
+		f := newOpsFixture(t, "")
+		f.hold(false)
+		f.fenced()
+		f.tgt.replay = &mysql.ReplicaStatus{}
+		f.tgt.flushFn = func(context.Context) error {
+			f.tgt.mu.Lock()
+			defer f.tgt.mu.Unlock()
+			f.tgt.replay = &mysql.ReplicaStatus{SQLRunning: true}
+			return nil
+		}
+		out, err := f.topo.Promote(context.Background(), f.ref, opsRun(v1beta1.PlannedFailoverPhasePromoting))
+		if err != nil || out.Kind != PromoteAborted || out.Reason != v1beta1.PlannedFailoverReasonTargetChanged {
+			t.Fatalf("Promote = %+v, %v; want Aborted{TargetChanged}", out, err)
+		}
+		if got := f.tgt.statements(); slices.Contains(got, "sro=OFF") {
+			t.Fatalf("made writable beside the replay: %v", got)
+		}
+	})
+	t.Run("the confirmation refuses one that came later", func(t *testing.T) {
+		f := newOpsFixture(t, "")
+		f.hold(false)
+		f.fenced()
+		f.tgt.replay = &mysql.ReplicaStatus{}
+		f.tgt.beforeSRO = func() {
+			f.tgt.mu.Lock()
+			defer f.tgt.mu.Unlock()
+			f.tgt.replay = &mysql.ReplicaStatus{SQLRunning: true}
+		}
+		out, err := f.topo.Promote(context.Background(), f.ref, opsRun(v1beta1.PlannedFailoverPhasePromoting))
+		if err != nil || out.Kind != PromoteInconsistent || out.Reason != v1beta1.PlannedFailoverReasonForeignWritable {
+			t.Fatalf("Promote = %+v, %v; want Inconsistent{ForeignWritable}", out, err)
+		}
+	})
 }
 
 // TestPF_CrossProcessOwnUUIDExtrasPromote: with no memo (a new process), a

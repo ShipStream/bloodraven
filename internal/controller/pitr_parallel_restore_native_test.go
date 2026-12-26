@@ -58,7 +58,7 @@ func TestPITRNativeParallelRestoreJob(t *testing.T) {
 
 	start := func(label, certs string) *settingsNativeJob {
 		t.Helper()
-		lagNativeWait(t, "the server to be up long enough", time.Minute, func() bool { return n.uptime() > 4 })
+		lagNativeWait(t, "the server to be up long enough", settingsNativeStuck, func() bool { return n.uptime() > 4 })
 		job, err := n.r.buildRestoreJob(context.Background(), n.fg, "iad", "creds")
 		if err != nil {
 			t.Fatal(err)
@@ -126,7 +126,7 @@ func TestPITRNativeParallelRestoreJob(t *testing.T) {
 		if got := n.target.query(channelRows + " AND SSL_ALLOWED = 'YES' AND SSL_CA_FILE = '" + ca + "'"); got != "1" {
 			t.Fatalf("%s replay channels with the CA file %q:\n%s", got, ca, j.out.String())
 		}
-		lagNativeWait(t, "several workers to hold a transaction", 30*time.Second, func() bool {
+		lagNativeWait(t, "several workers to hold a transaction", settingsNativeStuck, func() bool {
 			busy, err := strconv.Atoi(n.target.query(workersBusy))
 			return err == nil && busy >= 2
 		})
@@ -172,7 +172,7 @@ func TestPITRNativeParallelRestoreJob(t *testing.T) {
 	n.fg.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseFailed, JobName: "killed", JobUID: "killed", TargetSite: "iad",
 		TargetServerUUID: n.target.query("SELECT @@server_uuid"), CompletionTime: ptrTime(time.Now())}
 	open()
-	for deadline := time.Now().Add(3 * time.Minute); n.r.cleanUpFailedInitRestore(context.Background(), n.fg) != 0; retryCleanup(n.r, n.fg) {
+	for deadline := time.Now().Add(replayChannelRemoveTimeout); n.r.cleanUpFailedInitRestore(context.Background(), n.fg) != 0; retryCleanup(n.r, n.fg) {
 		if time.Now().After(deadline) {
 			t.Fatal("the operator did not clean the target up")
 		}

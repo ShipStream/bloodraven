@@ -111,6 +111,7 @@ type mockMySQL struct {
 	replayChannelErr      error
 	replayChannelRemovals int
 	replayChannelServer   string // the server the last removal was for
+	replayChannelAsked    string // the server the last look was for
 	// settingsBesideChannel is set when settings are put back while the
 	// channel is there.
 	settingsBesideChannel bool
@@ -121,9 +122,10 @@ type mockMySQL struct {
 	onEnableRedoLog func(context.Context) error
 }
 
-func (m *mockMySQL) ReplayChannelPresent(context.Context) (bool, error) {
+func (m *mockMySQL) ReplayChannelPresent(_ context.Context, serverUUID string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.replayChannelAsked = serverUUID
 	return m.replayChannel, m.replayChannelErr
 }
 

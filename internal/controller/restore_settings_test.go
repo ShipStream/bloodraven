@@ -327,19 +327,19 @@ func TestInitRestoreRetryPutsSettingsBackFirst(t *testing.T) {
 	if err := c.Delete(ctx, job); err != nil {
 		t.Fatal(err)
 	}
-	expectPending := func(why string) {
+	expectWait := func(why string) {
 		t.Helper()
 		rs, wait := stepInitRestore(t, r, c)
-		if _, exists := restoreJobExists(t, c, job.Name); exists || rs.Phase != v1beta1.BackupPhasePending || wait == 0 || !strings.Contains(rs.Message, why) {
-			t.Fatalf("restore = %+v, wait %v, Job exists: %v; want Pending: %s", rs, wait, exists, why)
+		if _, exists := restoreJobExists(t, c, job.Name); exists || rs.Phase != v1beta1.BackupPhaseFailed || wait == 0 || !strings.Contains(rs.Message, "the retry waits") || !strings.Contains(rs.Message, why) {
+			t.Fatalf("restore = %+v, wait %v, Job exists: %v; want the failure and why the retry waits: %s", rs, wait, exists, why)
 		}
 	}
-	expectPending("earlier restore Job and its pods")
+	expectWait("earlier restore Job and its pods")
 	pod.Status.Phase = corev1.PodFailed
 	if err := c.Status().Update(ctx, pod); err != nil {
 		t.Fatal(err)
 	}
-	expectPending(reasonNoAnswer)
+	expectWait(reasonNoAnswer)
 	seed.settingsErr = nil
 	rs, _ = stepInitRestore(t, r, c)
 	if _, exists := restoreJobExists(t, c, job.Name); !exists || rs.Phase != v1beta1.BackupPhaseRunning {

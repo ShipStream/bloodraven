@@ -72,9 +72,11 @@ type hooks struct {
 	tolerate bool
 	// resumeInside goes on after a connection was lost inside a transaction.
 	resumeInside bool
-	// before is called before a transaction is sent, event sees every event
-	// before it is sent, and step every stage of the channel's life.
+	// before is called before a transaction is sent, beat after a heartbeat
+	// was, event sees every event before it is sent, and step every stage of
+	// the channel's life. An error of the first three ends the connection.
 	before func(index int64) error
+	beat   func() error
 	event  func(index int64, raw []byte) error
 	step   func(name string)
 }
@@ -234,9 +236,9 @@ func (r *replay) prepare() (Outcome, error) {
 	// large transaction can make the target begin a file by itself, which
 	// makes two for one boundary.
 	overhead := 2 * int64(2048+len(r.want.String()))
-	// The files are the one with the last transaction, one for the position
-	// after a lost connection, and one to get rid of the first. The last one
-	// counts twice, in the target's report and as in flight.
+	// The files are the one with the last transaction, one to get rid of it,
+	// and another one if the connection is lost before anything is in that.
+	// The last one counts twice, in the target's report and as in flight.
 	if bound := r.plan.bound + 4*overhead + relayReserve; bound > r.RelayBudget {
 		return serial(fmt.Errorf("the target's relay log would need %d bytes, more than the %d allowed", bound, r.RelayBudget))
 	}

@@ -193,6 +193,32 @@ func TestStopBoundsWhatIsUnderWay(t *testing.T) {
 	}
 }
 
+// TestBinlogFilters: replica_preserve_commit_order does not hold on a server
+// with filters of its own binlog.
+func TestBinlogFilters(t *testing.T) {
+	columns := []string{"File", "Position", "Binlog_Do_DB", "Binlog_Ignore_DB", "Executed_Gtid_Set"}
+	for name, c := range map[string]struct {
+		columns []string
+		rows    [][]driver.Value
+		err     error
+		want    string
+	}{
+		"none":       {columns, [][]driver.Value{{"b.1", "4", "", "", ""}}, nil, ""},
+		"do":         {columns, [][]driver.Value{{"b.1", "4", "app", "", ""}}, nil, "binlog-do-db"},
+		"ignore":     {columns, [][]driver.Value{{"b.1", "4", "", "tmp,log", ""}}, nil, "binlog-do-db"},
+		"no binlog":  {columns, nil, nil, "not readable"},
+		"no columns": {[]string{"File", "Position"}, [][]driver.Value{{"b.1", "4"}}, nil, "not readable"},
+		"refused":    {columns, nil, errors.New("Access denied; you need (at least one of) the REPLICATION CLIENT"), "REPLICATION CLIENT"},
+	} {
+		r, _ := scripted(t, context.Background(), func(context.Context, string) ([]string, [][]driver.Value, error) {
+			return c.columns, c.rows, c.err
+		})
+		if err := r.target.checkBinlogFilters(context.Background()); (err == nil) != (c.want == "") || err != nil && !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 // TestExamineParallelType: 8.4 still has replica_parallel_type, and DATABASE
 // there lets transactions overtake what they depend on. 9.7 has no such row.
 func TestExamineParallelType(t *testing.T) {
@@ -205,6 +231,9 @@ func TestExamineParallelType(t *testing.T) {
 			}
 			if strings.HasPrefix(query, "SHOW REPLICA STATUS") {
 				return []string{"Channel_Name"}, nil, nil
+			}
+			if query == "SHOW BINARY LOG STATUS" {
+				return []string{"File", "Binlog_Do_DB", "Binlog_Ignore_DB"}, [][]driver.Value{{"b.1", "", ""}}, nil
 			}
 			if !strings.Contains(query, "VARIABLE_NAME='replica_parallel_type' AND VARIABLE_VALUE<>'LOGICAL_CLOCK'") {
 				return nil, nil, fmt.Errorf("unexpected: %s", query)

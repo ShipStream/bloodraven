@@ -291,6 +291,14 @@ func TestShowReplicationChannels(t *testing.T) {
 		if err != nil || (rs != nil) != tc.own || replay != tc.replay || len(s.statements()) != 1 {
 			t.Errorf("%q: %+v, %v, %v after %d statements", tc.channels, rs, replay, err, len(s.statements()))
 		}
+		sess, err := c.PinSession(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pinned, replay, err := sess.(ReplicationChannelsReader).ShowReplicationChannels(context.Background()); err != nil || (pinned != nil) != tc.own || replay != tc.replay {
+			t.Errorf("%q, pinned: %+v, %v, %v", tc.channels, pinned, replay, err)
+		}
+		sess.Close()
 		c.Close()
 	}
 }
@@ -326,6 +334,26 @@ func TestRemoveReplayChannelOnlyFromTheRecordedServer(t *testing.T) {
 		}
 		if log := s.statements(); tc.want != "" && tc.removed && connOf(t, log, identity) != connOf(t, log, stopReplayChannelStatement) {
 			t.Errorf("%s: identified on another connection than the one that removed it", tc.name)
+		}
+
+		// The look before it, which may find nothing to remove.
+		look := newChannelServer()
+		answer := look.answer
+		look.answer = func(q string) driver.Rows {
+			if q == identity {
+				return s.answer(q)
+			}
+			return answer(q)
+		}
+		c = scriptedChecker(look.scriptedServer)
+		if present, err := c.ReplayChannelPresent(context.Background(), tc.want); present || !errors.Is(err, tc.err) {
+			t.Errorf("%s: present %v, err = %v, want %v", tc.name, present, err, tc.err)
+		}
+		c.Close()
+		if log := look.statements(); tc.want != "" && tc.removed && (connOf(t, log, identity) != connOf(t, log, replayChannelBusyQuery) || connOf(t, log, identity) != connOf(t, log, "SHOW REPLICA STATUS")) {
+			t.Errorf("%s: identified on another connection than the one that looked", tc.name)
+		} else if tc.err != nil && len(log) != 1 {
+			t.Errorf("%s: looked at another server: %d statements", tc.name, len(log))
 		}
 	}
 }

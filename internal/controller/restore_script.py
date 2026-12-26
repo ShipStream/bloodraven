@@ -791,20 +791,28 @@ def _verify_pitr_plan(session, cov):
         _fail("PITRCoverageInvalid: cannot check the plan with the server's GTID functions: {}".format(e))
 
 
-def _verify_target_server(session, outcome):
-    """The session is on the server the operator created this Job for. Another
-    one, a new data directory say, is one nobody cleans up after this Job. An
-    operator that does not name it renders no variable."""
+def _other_target_server(session):
+    """Why the session is not known to be on the server the operator created
+    this Job for, "" when it is. Another one, a new data directory say, is one
+    nobody cleans up after this Job. An operator that does not name it renders
+    no variable."""
     want = os.environ.get("BLOODRAVEN_RESTORE_TARGET_SERVER_UUID", "").strip().lower()
     if not want:
-        return
+        return ""
     try:
         row = session.run_sql("SELECT @@server_uuid").fetch_one()
         uuid = "" if row is None or row[0] is None else str(row[0]).strip().lower()
     except Exception as e:  # noqa: BLE001
-        _fail("BLOODRAVEN_RESTORE_TARGET_REPLACED: cannot confirm that the target is the server {} this Job was created for ({}); {}".format(want, e, outcome))
+        return "cannot confirm that the target is the server {} this Job was created for ({})".format(want, e)
     if uuid != want:
-        _fail("BLOODRAVEN_RESTORE_TARGET_REPLACED: the target is the server {}, not {}, which this Job was created for; {}".format(uuid or "unknown", want, outcome))
+        return "the target is the server {}, not {}, which this Job was created for".format(uuid or "unknown", want)
+    return ""
+
+
+def _verify_target_server(session, outcome):
+    other = _other_target_server(session)
+    if other:
+        _fail("BLOODRAVEN_RESTORE_TARGET_REPLACED: {}; {}".format(other, outcome))
 
 
 def _target_local_gtids(session, cov):
@@ -1240,6 +1248,8 @@ def _run_parallel_replay(host, port, user, password, conn, cov_dir, base, settin
         fail("; the operator removes its replication channel {}".format(_REPLAY_CHANNEL))
     try:
         session = mysqlsh.globals.shell.open_session(conn)
+        # Another server's answer says nothing about the one that was replayed.
+        _verify_target_server(session, "what pitr-replay (exit={}) left on that server is not known".format(rc))
         present = _replay_channel_present(session)
     except Exception as e:  # noqa: BLE001
         fail(", but cannot confirm that its replication channel {} is gone ({})".format(_REPLAY_CHANNEL, e))
@@ -1646,6 +1656,15 @@ class _ServerSettings:
         self.relaxed = False  # commit syncing may have been relaxed
         self.channel_unknown = False  # the replay channel may be there
 
+    def _new_session(self):
+        """A session of its own, for a change. The first one may have ended
+        since, and the address may lead to another server."""
+        session = mysqlsh.globals.shell.open_session(self.conn)
+        other = _other_target_server(session)
+        if other:
+            raise RuntimeError(other)
+        return session
+
     def raise_redo(self, session):
         want = self.doc["redoCapacityBytes"] if self.doc else 0
         if not want:
@@ -1703,7 +1722,7 @@ class _ServerSettings:
 
     def _require_redo_log(self, session=None):
         try:
-            self._enable_redo_log(session or mysqlsh.globals.shell.open_session(self.conn))
+            self._enable_redo_log(session or self._new_session())
         except Exception as e:  # noqa: BLE001
             _fail("BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK_FAILED: cannot turn the InnoDB redo log back on: {}".format(e))
 
@@ -1820,7 +1839,7 @@ class _ServerSettings:
             return
         try:
             if session is None:
-                session = mysqlsh.globals.shell.open_session(self.conn)
+                session = self._new_session()
             self.put_back(session)
         except Exception as e:  # noqa: BLE001
             if self.sync_pending:
@@ -1870,7 +1889,7 @@ class _ServerSettings:
                               "the replication channel {} is not confirmed gone".format(_REPLAY_CHANNEL))
             return
         try:
-            session = mysqlsh.globals.shell.open_session(self.conn)
+            session = self._new_session()
             self.put_back(session)
             session.close()
         except Exception as e:  # noqa: BLE001
@@ -2064,6 +2083,7 @@ def main():
             if not parallel:
                 _run_pitr_segments(host_only, port, user, password, coverage, mysqlbinlog)
             session = _open_check_session(conn, "prove the replay (R6)")
+            _verify_target_server(session, "what was replayed is not proven")
             settings.finish(session)
             executed = _verify_pitr_result(session, coverage, local)
             settings.verify_same_boot(session)

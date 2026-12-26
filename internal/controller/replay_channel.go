@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -65,11 +66,17 @@ func (tm *TopologyManager) EnsureReplayChannelRemoved(ctx context.Context, site,
 	if tm.restoreWorkInProgress(&tm.replayChannelRemoval) {
 		return errReplayChannelRemoving
 	}
-	present, err := withMySQLSafetyTimeoutValue(ctx, k.ReplayChannelPresent)
-	if errors.Is(err, mysql.ErrReplayChannelBusy) {
+	present, err := withMySQLSafetyTimeoutValue(ctx, func(ctx context.Context) (bool, error) {
+		return k.ReplayChannelPresent(ctx, serverUUID)
+	})
+	switch {
+	case errors.Is(err, mysql.ErrReplayChannelBusy):
 		return errReplayChannelRemoving
-	}
-	if err != nil {
+	case errors.Is(err, mysql.ErrReplayChannelOtherServer):
+		// Not clean: the recorded server was not asked. A server that was
+		// replaced is found by restoreTargetReplaced.
+		return err
+	case err != nil:
 		return fmt.Errorf("%w: %w", mysql.ErrRestoreSettingsUnread, err)
 	}
 	if !present {
@@ -194,13 +201,7 @@ func (r *MysqlFailoverGroupReconciler) cleanUpFailedInitRestore(ctx context.Cont
 		siteSpecNamed(fg, rs.TargetSite) == nil {
 		return 0
 	}
-	nn, id := client.ObjectKeyFromObject(fg), rs.JobName+"/"+rs.JobUID
-	r.initRestoreCleanupMu.Lock()
-	c := r.initRestoreCleanups[nn]
-	r.initRestoreCleanupMu.Unlock()
-	if c.job != id {
-		c = initRestoreCleanup{job: id}
-	}
+	c := r.initRestoreCleanupOf(fg)
 	if c.done {
 		return 0
 	}
@@ -209,37 +210,53 @@ func (r *MysqlFailoverGroupReconciler) cleanUpFailedInitRestore(ctx context.Cont
 	}
 	logger := log.FromContext(ctx).WithValues("site", rs.TargetSite, "job", rs.JobName)
 	reason, err := r.tryCleanUpInitRestore(log.IntoContext(ctx, logger), fg)
-	c.done, c.tried = reason == "", time.Now()
-	if !c.done && reason != c.reason {
+	r.noteInitRestoreCleanup(fg, reason)
+	if reason == "" {
+		return 0
+	}
+	if reason != c.reason {
 		logger.Info("the failed restore's target is not clean yet; retrying", "reason", reason, "error", fmt.Sprint(err))
 	}
-	c.reason = reason
+	return restoreSettingsRetry
+}
+
+// initRestoreCleanupOf returns how far the cleanup after fg's recorded
+// failure is.
+func (r *MysqlFailoverGroupReconciler) initRestoreCleanupOf(fg *v1beta1.MysqlFailoverGroup) initRestoreCleanup {
+	id := fg.Status.Restore.JobName + "/" + fg.Status.Restore.JobUID
+	r.initRestoreCleanupMu.Lock()
+	defer r.initRestoreCleanupMu.Unlock()
+	if c := r.initRestoreCleanups[client.ObjectKeyFromObject(fg)]; c.job == id {
+		return c
+	}
+	return initRestoreCleanup{job: id}
+}
+
+// noteInitRestoreCleanup records an attempt at it.
+func (r *MysqlFailoverGroupReconciler) noteInitRestoreCleanup(fg *v1beta1.MysqlFailoverGroup, reason string) {
+	c := r.initRestoreCleanupOf(fg)
+	c.done, c.tried, c.reason = reason == "", time.Now(), reason
 	r.initRestoreCleanupMu.Lock()
 	defer r.initRestoreCleanupMu.Unlock()
 	if r.initRestoreCleanups == nil {
 		r.initRestoreCleanups = map[types.NamespacedName]initRestoreCleanup{}
 	}
-	r.initRestoreCleanups[nn] = c
-	if c.done {
-		return 0
-	}
-	return restoreSettingsRetry
+	r.initRestoreCleanups[client.ObjectKeyFromObject(fg)] = c
 }
 
 // settlePreviousInitRestore cleans up after the recorded attempt whose Job is
 // gone, before a retry may replace its record: only the record names the site
 // and the server to clean. Nothing of the new Job is looked at before that.
 // It returns how long to wait, 0 once the target is clean or there is nothing
-// left to clean. The wait is recorded as Pending, with the attempt's identity.
+// left to clean. A recorded failure stays, and says that the retry waits;
+// an attempt without an outcome is recorded as Pending, with its identity.
 func (r *MysqlFailoverGroupReconciler) settlePreviousInitRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (time.Duration, error) {
 	rs := fg.Status.Restore
 	if r.Runner == nil || rs == nil || rs.JobName == "" || siteSpecNamed(fg, rs.TargetSite) == nil {
 		return 0, nil
 	}
-	r.initRestoreCleanupMu.Lock()
-	c := r.initRestoreCleanups[client.ObjectKeyFromObject(fg)]
-	r.initRestoreCleanupMu.Unlock()
-	if c.done && c.job == rs.JobName+"/"+rs.JobUID {
+	failed := rs.Phase == v1beta1.BackupPhaseFailed
+	if failed && r.initRestoreCleanupOf(fg).done {
 		return 0, nil
 	}
 	var live batchv1.Job
@@ -251,22 +268,33 @@ func (r *MysqlFailoverGroupReconciler) settlePreviousInitRestore(ctx context.Con
 	}
 	logger := log.FromContext(ctx).WithValues("site", rs.TargetSite, "job", rs.JobName)
 	reason, err := r.tryCleanUpInitRestore(log.IntoContext(ctx, logger), fg)
+	if failed {
+		// cleanUpFailedInitRestore, later in this pass, does not repeat it.
+		r.noteInitRestoreCleanup(fg, reason)
+	}
 	if reason == "" {
 		return 0, nil
 	}
-	wait, msg := restoreSettingsRetry, fmt.Sprintf("the retry waits until site %s is clean after restore Job %s: %s", rs.TargetSite, rs.JobName, reason)
+	wait := restoreSettingsRetry
 	if reason == reasonPodsNotStopped {
-		wait, msg = restorePodStopRetry, waitingForEarlierRestorePods
+		wait, reason = restorePodStopRetry, waitingForEarlierRestorePods
 	}
-	if rs.Phase != v1beta1.BackupPhasePending || rs.Message != msg {
+	next := &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhasePending, JobName: rs.JobName, JobUID: rs.JobUID, TargetSite: rs.TargetSite, TargetServerUUID: rs.TargetServerUUID}
+	if failed {
+		next = rs.DeepCopy()
+		next.Message, _, _ = strings.Cut(rs.Message, "; "+retryWaitsForSite)
+		next.Message += "; "
+	}
+	next.Message += fmt.Sprintf("%s%s is clean after restore Job %s: %s", retryWaitsForSite, rs.TargetSite, rs.JobName, reason)
+	if (rs.Phase != next.Phase || rs.Message != next.Message) && r.setRestoreStatus(ctx, fg, next) {
 		logger.Info("the retry waits until the previous restore's target is clean", "reason", reason, "error", fmt.Sprint(err))
-		r.setRestoreStatus(ctx, fg, &v1beta1.RestoreStatus{
-			Phase: v1beta1.BackupPhasePending, JobName: rs.JobName, JobUID: rs.JobUID,
-			TargetSite: rs.TargetSite, TargetServerUUID: rs.TargetServerUUID, Message: msg,
-		})
 	}
 	return wait, nil
 }
+
+// retryWaitsForSite begins the message of a retry that waits, after which the
+// message of a recorded failure is its own again.
+const retryWaitsForSite = "the retry waits until site "
 
 // tryCleanUpInitRestore is one attempt. reason is why the target is not known
 // to be clean, "" once there is nothing left to do, which it logs. The redo
@@ -315,6 +343,16 @@ func (r *MysqlFailoverGroupReconciler) tryCleanUpInitRestore(ctx context.Context
 		}
 	}
 	return reason, err
+}
+
+// readReplicationChannels is ShowReplicaStatus, with whether the server has
+// the replay channel. A reader that cannot tell answers false.
+func readReplicationChannels(ctx context.Context, r promotionReader) (*mysql.ReplicaStatus, bool, error) {
+	if c, ok := r.(mysql.ReplicationChannelsReader); ok {
+		return c.ShowReplicationChannels(ctx)
+	}
+	rs, err := r.ShowReplicaStatus(ctx)
+	return rs, false, err
 }
 
 // noteReplayChannel records whether the poll's SHOW REPLICA STATUS listed the

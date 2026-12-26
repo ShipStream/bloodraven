@@ -183,7 +183,7 @@ type stream struct {
 	buf  []byte
 	last time.Time // of the last packet
 
-	name      string // of the current relay log file, "" before the first
+	name      string // of the receiver's position, "" while unknown
 	formatted bool   // the receiver has a FORMAT_DESCRIPTION of this stream
 	pos       int64  // what the receiver has computed as its position
 	checksums bool   // whether the receiver expects them now
@@ -467,7 +467,7 @@ func (st *stream) admitTransaction(ctx context.Context, f *binlogFile, offset, i
 			case idleSince.IsZero():
 				idleSince = o.at
 			}
-			if idle && !fits && !rotated {
+			if idle && !fits && !rotated && o.space+s.overhead <= s.budget {
 				// Everything is executed, but MySQL deletes a file only
 				// when it has moved on to the next one.
 				rotated, idleSince = true, time.Time{}
@@ -583,19 +583,39 @@ func (st *stream) send(raw []byte) error {
 
 // beat sends a heartbeat when nothing was sent for half the period the
 // receiver asked for. Its position must not be below what the receiver has
-// computed. Before the first boundary there is none, so the first heartbeat of
-// a stream that has to wait there is a Rotate. The next ones cost no relay log.
+// computed. A Rotate would set one, but it begins a relay log file, and while
+// nothing is executed none goes away, however often the receiver connects
+// again. So a stream that has to wait before its first boundary goes on with
+// what the receiver says it has, and sends a Rotate only when that is nothing.
 func (st *stream) beat() error {
 	if st.heartbeat <= 0 || time.Since(st.last) < st.heartbeat/2 {
 		return nil
 	}
 	if st.name == "" {
-		return st.rotate(4)
+		st.s.mu.Lock()
+		o := st.s.latest
+		st.s.mu.Unlock()
+		if !o.at.After(st.started) {
+			st.last = time.Now() // nothing to say yet, half a period later again
+			return nil
+		}
+		if o.file == "" {
+			return st.rotate(4)
+		}
+		st.name, st.pos = o.file, o.pos
 	}
 	body := append([]byte{1, byte(len(st.name))}, st.name...)
 	body = append(body, 2, 9, 0xfe)
 	body = binary.LittleEndian.AppendUint64(body, uint64(st.pos)) //nolint:gosec // an offset
-	return st.artificial(replication.HEARTBEAT_LOG_EVENT_V2, append(body, 0))
+	if err := st.artificial(replication.HEARTBEAT_LOG_EVENT_V2, append(body, 0)); err != nil {
+		return err
+	}
+	if st.s.hooks.beat != nil {
+		if err := st.s.hooks.beat(); err != nil {
+			return &connectionError{err}
+		}
+	}
+	return nil
 }
 
 // pause waits, sending heartbeats, until something changed or d is over.

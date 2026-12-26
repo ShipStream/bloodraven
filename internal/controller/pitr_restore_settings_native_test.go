@@ -83,7 +83,7 @@ func TestPITRNativeRestoreSettings(t *testing.T) {
 	}
 
 	// A Job killed mid-replay.
-	lagNativeWait(t, "the server to be up long enough for a relaxed replay", time.Minute, func() bool { return n.uptime() > 4 })
+	lagNativeWait(t, "the server to be up long enough for a relaxed replay", settingsNativeStuck, func() bool { return n.uptime() > 4 })
 	n.freshTarget()
 	open := n.closeGate()
 	job := n.startJob("killed")
@@ -130,7 +130,7 @@ func TestPITRNativeRestoreSettings(t *testing.T) {
 
 	// mysqld killed once the replay's client is done, and back before the
 	// script goes on.
-	lagNativeWait(t, "the server to be up long enough for a relaxed replay", time.Minute, func() bool { return n.uptime() > 4 })
+	lagNativeWait(t, "the server to be up long enough for a relaxed replay", settingsNativeStuck, func() bool { return n.uptime() > 4 })
 	n.freshTarget()
 	job, replayed, goOn := n.startJobHeldAfterReplay("restart")
 	replayed()
@@ -143,7 +143,7 @@ func TestPITRNativeRestoreSettings(t *testing.T) {
 	}
 
 	// A restore that succeeds.
-	lagNativeWait(t, "the server to be up long enough for a relaxed replay", time.Minute, func() bool { return n.uptime() > 4 })
+	lagNativeWait(t, "the server to be up long enough for a relaxed replay", settingsNativeStuck, func() bool { return n.uptime() > 4 })
 	n.freshTarget()
 	n.recordBinlogIO()
 	job = n.startJob("succeeds")
@@ -196,7 +196,7 @@ func TestPITRNativeRestoreRedoLogOff(t *testing.T) {
 	job := n.startJob("load-succeeds")
 	// The replay writes gate.g. The schema is only created now, because the
 	// script keeps the redo log on where it finds one.
-	lagNativeWait(t, "the load without the redo log", time.Minute, func() bool { return n.redoLog() == "OFF" })
+	lagNativeWait(t, "the load without the redo log", settingsNativeStuck, func() bool { return n.redoLog() == "OFF" })
 	target.session("SET sql_log_bin = 0", "CREATE DATABASE gate", "CREATE TABLE gate.g (id INT PRIMARY KEY)", "SET sql_log_bin = 1")
 	out, err := job.wait()
 	n.dockerRun("kill", "-s", "KILL", target.name)
@@ -289,7 +289,7 @@ func TestPITRNativeRestoreWithoutPerformanceSchema(t *testing.T) {
 
 	n.emptyTarget()
 	job := n.startJob("load-succeeds")
-	lagNativeWait(t, "the load without the redo log", time.Minute, func() bool { return n.redoLog() == "OFF" })
+	lagNativeWait(t, "the load without the redo log", settingsNativeStuck, func() bool { return n.redoLog() == "OFF" })
 	target.session("SET sql_log_bin = 0", "CREATE DATABASE gate", "CREATE TABLE gate.g (id INT PRIMARY KEY)", "SET sql_log_bin = 1")
 	if out, err := job.wait(); err != nil || !strings.Contains(out, "BLOODRAVEN_RESTORE_REDO_LOG_DISABLED") || !strings.Contains(out, "BLOODRAVEN_RESTORE_REDO_LOG_ENABLED") ||
 		!strings.Contains(out, "BLOODRAVEN_PITR_RESULT") {
@@ -475,11 +475,16 @@ func (n *settingsNative) operatorPutsBack() error {
 // its redo log back on.
 func (n *settingsNative) waitOperatorPutsBack() error {
 	err := n.operatorPutsBack()
-	for deadline := time.Now().Add(time.Minute); errors.Is(err, errRedoLogEnabling) && time.Now().Before(deadline); err = n.operatorPutsBack() {
+	for deadline := time.Now().Add(settingsNativeStuck); errors.Is(err, errRedoLogEnabling) && time.Now().Before(deadline); err = n.operatorPutsBack() {
 		time.Sleep(time.Second)
 	}
 	return err
 }
+
+// settingsNativeStuck ends a wait for something that takes seconds, and
+// minutes at worst on a slow disk. It only tells that from what never comes, so
+// it proves nothing about how long anything may take.
+const settingsNativeStuck = 5 * time.Minute
 
 type settingsNativeValues struct{ syncBinlog, flush, localInfile, redo string }
 
@@ -701,7 +706,7 @@ func (n *settingsNative) holdLoad(j *settingsNativeJob, during func(*settingsNat
 		t.Fatal(err)
 	}
 	locked := false
-	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(2 * time.Millisecond) {
+	for deadline := time.Now().Add(settingsNativeStuck); ; time.Sleep(2 * time.Millisecond) {
 		select {
 		case err := <-j.done:
 			t.Fatalf("the restore ended before its load was held: %v\n%s", err, j.out.String())
@@ -733,7 +738,7 @@ func (n *settingsNative) holdLoad(j *settingsNativeJob, during func(*settingsNat
 func (n *settingsNative) waitStopped(s *lagNativeServer) string {
 	n.t.Helper()
 	var state []string
-	lagNativeWait(n.t, s.name+" to end", time.Minute, func() bool {
+	lagNativeWait(n.t, s.name+" to end", settingsNativeStuck, func() bool {
 		state = strings.Fields(n.dockerRun("inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", s.name))
 		return len(state) == 2 && state[0] == "false"
 	})
@@ -801,7 +806,7 @@ exit 97
 	j = n.startJob(label, "-v", filepath.Join(dir, "mysql")+":/usr/local/bin/mysql:ro", "-v", hold+":/hold")
 	replayed = func() {
 		n.t.Helper()
-		for deadline := time.Now().Add(3 * time.Minute); ; time.Sleep(100 * time.Millisecond) {
+		for deadline := time.Now().Add(settingsNativeStuck); ; time.Sleep(100 * time.Millisecond) {
 			if _, err := os.Stat(filepath.Join(hold, "replayed")); err == nil {
 				return
 			}
@@ -853,7 +858,7 @@ func (j *settingsNativeJob) wait() (string, error) {
 	select {
 	case err := <-j.done:
 		return j.out.String(), err
-	case <-time.After(3 * time.Minute):
+	case <-time.After(settingsNativeStuck):
 		j.kill()
 		j.n.t.Fatalf("the restore did not end:\n%s", j.out.String())
 		return "", nil
@@ -869,7 +874,7 @@ func (j *settingsNativeJob) kill() {
 
 func (n *settingsNative) waitReplayBlocked(j *settingsNativeJob) {
 	n.t.Helper()
-	for deadline := time.Now().Add(3 * time.Minute); ; time.Sleep(100 * time.Millisecond) {
+	for deadline := time.Now().Add(settingsNativeStuck); ; time.Sleep(100 * time.Millisecond) {
 		select {
 		case err := <-j.done:
 			n.t.Fatalf("the restore ended before the gate: %v\n%s", err, j.out.String())
