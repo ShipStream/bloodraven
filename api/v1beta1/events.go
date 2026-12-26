@@ -910,6 +910,13 @@ const (
 	// to run, and a restart of `mysqld` puts them back too. The operator log
 	// has the error.
 	EventRestoreSettingsNotRestored = "RestoreSettingsNotRestored"
+	// A site has the replication channel `bloodraven_pitr`, through which an
+	// `initFromBackup` restore replays archived binary logs, but no such
+	// restore is in progress. The operator refuses to start, stop, reset or
+	// change replication on the site while the channel is there, so neither
+	// a promotion nor a repair of replication can run on it. The message has
+	// the statements that remove it.
+	EventRestoreReplayChannelOrphaned = "RestoreReplayChannelOrphaned"
 	// Failed to build restore Job spec, or the `backupRef` backup could
 	// not be held for the restore (it is being deleted, or was replaced by
 	// another backup of the same name after the restore pinned it; the

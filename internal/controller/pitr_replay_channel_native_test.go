@@ -1,0 +1,196 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
+
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/mysql"
+)
+
+// TestPITRNativeReplayChannelRemoval is opt-in (BLOODRAVEN_PITR_NATIVE_TEST=1,
+// docker; CI job test-pitr-native). It proves, on a mysql:9.7 server and with
+// the operator's real checker, what the cleanup after a killed restore Job
+// rests on:
+//
+//   - SHOW REPLICA STATUS FOR CHANNEL answers a server without the channel
+//     with error 3074, so a replication statement goes through there, and is
+//     refused where the channel is;
+//   - the channel's source was lost inside a transaction, so STOP REPLICA
+//     waits for a minute: the operator's status reads go on answering, and do
+//     not take the channel for the site's replication;
+//   - an operator that goes away during that STOP leaves it running on the
+//     server; the next one sees that, sends nothing beside it, and finishes
+//     the removal;
+//   - only then do the relaxed settings go back;
+//   - a removal that finds nothing to remove succeeds.
+func TestPITRNativeReplayChannelRemoval(t *testing.T) {
+	docker, image := settingsNativeDocker(t)
+	ctx := context.Background()
+	env := newLagNativeEnv(t, docker, image)
+	source := env.start("source", 101)
+	target := env.start("target", 201, "--sync-binlog=1", "--innodb-flush-log-at-trx-commit=1", "--replica-parallel-workers=4")
+	source.waitUp()
+	target.waitUp()
+
+	fg := fgInitFromMysqlBackup()
+	fg.Spec.MysqlConf = map[string]v1beta1.MysqlConfValue{"sync_binlog": "1", "innodb_flush_log_at_trx_commit": "1"}
+	fg.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseFailed, JobName: "restore", JobUID: "job", TargetSite: "iad",
+		TargetServerUUID: target.query("SELECT @@server_uuid"), CompletionTime: ptrTime(time.Now())}
+	r, c := newReconciler(fg)
+	tm, _ := withFenceRunner(r, c, fg)
+	tm.getSite("iad").mysql = target.checker
+
+	// Without the channel.
+	var refused *mysqldriver.MySQLError
+	if _, err := target.db.ExecContext(ctx, "SHOW REPLICA STATUS FOR CHANNEL '"+mysql.ReplayChannelName+"'"); !errors.As(err, &refused) || refused.Number != 3074 {
+		t.Fatalf("a server without the channel answers %v, want error 3074", err)
+	}
+	if err := target.checker.StopReplica(ctx); err != nil {
+		t.Fatalf("STOP REPLICA on a server without the channel: %v", err)
+	}
+	if err := tm.EnsureReplayChannelRemoved(ctx, "iad", time.Second); err != nil {
+		t.Fatalf("remove an absent channel: %v", err)
+	}
+
+	// The source is lost inside one large transaction.
+	source.exec("CREATE USER repl IDENTIFIED BY '" + lagNativePassword + "'")
+	source.exec("GRANT REPLICATION SLAVE ON *.* TO repl")
+	source.exec("CREATE DATABASE d")
+	source.exec("CREATE TABLE d.t (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(8000))")
+	source.exec("INSERT INTO d.t (v) SELECT REPEAT('x', 8000) FROM information_schema.COLLATIONS LIMIT 250")
+	source.exec("SET GLOBAL binlog_cache_size = 1073741824")
+	source.session("SET cte_max_recursion_depth = 1000", "BEGIN",
+		"INSERT INTO d.t (v) SELECT a.v FROM d.t a JOIN (WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT i FROM n) b", "COMMIT")
+	target.exec(fmt.Sprintf("CHANGE REPLICATION SOURCE TO SOURCE_HOST='%s', SOURCE_USER='repl', SOURCE_PASSWORD='%s', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1, SOURCE_CONNECT_RETRY=60 FOR CHANNEL '%s'",
+		source.alias, lagNativePassword, mysql.ReplayChannelName))
+	target.exec("SET GLOBAL sync_binlog = 0")
+	target.exec("SET GLOBAL innodb_flush_log_at_trx_commit = 2")
+	target.exec("START REPLICA FOR CHANNEL '" + mysql.ReplayChannelName + "'")
+	total := source.query("SELECT SUM(DATA_LENGTH) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'd'")
+	const partly = "SELECT COUNT(*) FROM performance_schema.replication_connection_status WHERE CHANNEL_NAME = '" + mysql.ReplayChannelName + "' " +
+		"AND QUEUEING_TRANSACTION <> '' AND QUEUEING_TRANSACTION_START_QUEUE_TIMESTAMP < NOW(6) - INTERVAL 100000 MICROSECOND"
+	for deadline := time.Now().Add(time.Minute); target.query(partly) == "0"; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no transaction was seen half received (%s bytes on the source)", total)
+		}
+	}
+	if out, err := exec.Command(docker, "kill", "-s", "KILL", source.name).CombinedOutput(); err != nil {
+		t.Fatalf("docker kill: %v\n%s", err, out)
+	}
+	lagNativeWait(t, "the receiver to notice", time.Minute, func() bool {
+		return target.query("SELECT SERVICE_STATE FROM performance_schema.replication_connection_status WHERE CHANNEL_NAME = '"+mysql.ReplayChannelName+"'") != "ON"
+	})
+	if got := target.query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'd'"); got != "1" {
+		t.Fatalf("the replay had not begun (%s tables)", got)
+	}
+
+	// Nothing reaches the channel by accident, and no read takes it for the
+	// site's replication.
+	for name, statement := range map[string]func(context.Context) error{
+		"STOP REPLICA": target.checker.StopReplica, "START REPLICA": target.checker.StartReplica, "RESET REPLICA ALL": target.checker.ResetReplicaAll, "promotion": target.checker.Promote,
+	} {
+		if err := statement(ctx); !errors.Is(err, mysql.ErrReplayChannelPresent) {
+			t.Fatalf("%s beside the channel: %v", name, err)
+		}
+	}
+	reads := func() {
+		t.Helper()
+		start := time.Now()
+		if rs, err := target.checker.ShowReplicaStatus(ctx); err != nil || rs != nil {
+			t.Fatalf("replica status = %+v, %v", rs, err)
+		}
+		if _, err := target.checker.CheckReadOnly(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Fatalf("the status reads took %v", took)
+		}
+	}
+
+	// The first operator starts the removal and goes away.
+	start := time.Now()
+	attempt := func(r *MysqlFailoverGroupReconciler) time.Duration {
+		t.Helper()
+		began := time.Now()
+		wait := r.cleanUpFailedInitRestore(ctx, fg)
+		if took := time.Since(began); took > replayChannelRemoveGrace+4*time.Second {
+			t.Fatalf("one attempt held the reconcile for %v", took)
+		}
+		reads()
+		return wait
+	}
+	if attempt(r) == 0 {
+		t.Fatalf("the channel was gone after %v: its relay log did not end inside a transaction", time.Since(start))
+	}
+	stopping := func() bool {
+		return target.query("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'STOP REPLICA%'") == "1"
+	}
+	if !stopping() {
+		t.Fatal("no STOP REPLICA runs")
+	}
+	tm.retire()
+	tm.abortRestoreWork()
+	tm.joinWork()
+	if !stopping() {
+		t.Fatal("the server gave up STOP REPLICA with its client")
+	}
+
+	// The next operator.
+	checker, err := mysql.NewChecker(fmt.Sprintf("root:%s@tcp(%s)/", lagNativePassword, strings.TrimSpace(strings.SplitN(dockerPort(t, docker, target.name), "\n", 2)[0])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer checker.Close()
+	next := restartedGroupReconciler(c)
+	tm2, _ := withFenceRunner(next, c, fg)
+	tm2.getSite("iad").mysql = checker
+	if _, err := checker.(mysql.ReplayChannelKeeper).ReplayChannelPresent(ctx); !errors.Is(err, mysql.ErrReplayChannelBusy) {
+		t.Fatalf("beside the running STOP: %v, want busy", err)
+	}
+	for attempt(next) != 0 {
+		if time.Since(start) > 4*time.Minute {
+			t.Fatal("the channel was not removed")
+		}
+		if got := target.query("SELECT @@GLOBAL.sync_binlog"); got != "0" && target.query(channelRows) != "0" {
+			t.Fatal("the settings went back beside the channel")
+		}
+		time.Sleep(time.Second)
+		retryCleanup(next, fg)
+	}
+	took := time.Since(start)
+	if took < 30*time.Second {
+		t.Fatalf("the removal took only %v: STOP REPLICA did not wait, and the test proves nothing", took)
+	}
+	t.Logf("the channel was gone and the settings back after %v", took.Round(time.Second))
+	if got := target.query(channelRows); got != "0" {
+		t.Fatalf("%s channels left", got)
+	}
+	if got := target.query("SELECT CONCAT(@@GLOBAL.sync_binlog, @@GLOBAL.innodb_flush_log_at_trx_commit)"); got != "11" {
+		t.Fatalf("the settings read %s", got)
+	}
+	if err := checker.StopReplica(ctx); err != nil {
+		t.Fatalf("STOP REPLICA after the removal: %v", err)
+	}
+	if err := checker.(mysql.ReplayChannelKeeper).RemoveReplayChannel(ctx); err != nil {
+		t.Fatalf("remove it again: %v", err)
+	}
+}
+
+const channelRows = "SELECT COUNT(*) FROM performance_schema.replication_connection_configuration WHERE CHANNEL_NAME = '" + mysql.ReplayChannelName + "'"
+
+func dockerPort(t *testing.T, docker, name string) string {
+	t.Helper()
+	out, err := exec.Command(docker, "port", name, "3306/tcp").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}

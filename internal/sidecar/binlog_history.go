@@ -33,13 +33,8 @@ func (m *LiveMysql) BinlogHistoryReady(ctx context.Context) (bool, error) {
 	if !readOnly {
 		return true, nil
 	}
-	rows, err := m.db.QueryContext(ctx, "SHOW REPLICA STATUS")
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	configured := rows.Next()
-	return configured, rows.Err()
+	channel, err := internalmysql.ReplicaChannelStatus(ctx, m.db)
+	return channel != nil, err
 }
 
 type binlogBaseReader interface {

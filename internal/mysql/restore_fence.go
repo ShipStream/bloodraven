@@ -118,6 +118,9 @@ func (m *checker) MissingReplicaIOStopPrivileges(ctx context.Context) ([]string,
 }
 
 func (m *checker) StopReplicaIOThread(ctx context.Context) error {
+	if err := refuseBesideReplayChannel(ctx, m.db); err != nil {
+		return fmt.Errorf("stop replica io_thread: %w", err)
+	}
 	if _, err := m.db.ExecContext(ctx, "STOP REPLICA IO_THREAD"); err != nil {
 		return fmt.Errorf("stop replica io_thread: %w", err)
 	}

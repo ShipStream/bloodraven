@@ -214,6 +214,9 @@ func setReadOnly(ctx context.Context, r sqlRunner, on bool) error {
 }
 
 func stopReplica(ctx context.Context, r sqlRunner) error {
+	if err := refuseBesideReplayChannel(ctx, r); err != nil {
+		return fmt.Errorf("stop replica: %w", err)
+	}
 	if _, err := r.ExecContext(ctx, "STOP REPLICA"); err != nil {
 		return fmt.Errorf("stop replica: %w", err)
 	}
@@ -221,6 +224,9 @@ func stopReplica(ctx context.Context, r sqlRunner) error {
 }
 
 func resetReplicaAll(ctx context.Context, r sqlRunner) error {
+	if err := refuseBesideReplayChannel(ctx, r); err != nil {
+		return fmt.Errorf("reset replica all: %w", err)
+	}
 	if _, err := r.ExecContext(ctx, "RESET REPLICA ALL"); err != nil {
 		return fmt.Errorf("reset replica all: %w", err)
 	}
@@ -262,6 +268,9 @@ func readGTIDSnapshot(ctx context.Context, r sqlRunner) (GTIDSnapshot, error) {
 }
 
 func startReplica(ctx context.Context, r sqlRunner) error {
+	if err := refuseBesideReplayChannel(ctx, r); err != nil {
+		return fmt.Errorf("start replica: %w", err)
+	}
 	if _, err := r.ExecContext(ctx, "START REPLICA"); err != nil {
 		return fmt.Errorf("start replica: %w", err)
 	}
@@ -269,6 +278,9 @@ func startReplica(ctx context.Context, r sqlRunner) error {
 }
 
 func changeReplicationSource(ctx context.Context, r sqlRunner, opts ReplicationSourceOpts) error {
+	if err := refuseBesideReplayChannel(ctx, r); err != nil {
+		return fmt.Errorf("change replication source: %w", err)
+	}
 	if _, err := r.ExecContext(ctx, changeReplicationSourceSQL(opts)); err != nil {
 		return fmt.Errorf("change replication source: %w", err)
 	}

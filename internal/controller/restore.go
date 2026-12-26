@@ -756,13 +756,8 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	}
 	r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreFailed,
 		"restore Job %s failed: %s. %s", job.Name, rs.Message, initRestoreRecovery(fg))
-	// Best effort: the group stays out of service, and the next Job is not
-	// created before the settings are back. A server that is not the one the
-	// Job loaded, or that does not say, is left alone.
-	if err := r.putBackAfterFailedInitRestore(ctx, fg, targetSite, &job); err != nil {
-		log.FromContext(ctx).Info("could not put the MySQL settings back after the failed restore; retried before the next restore Job",
-			"site", targetSite, "reason", err.Error())
-	}
+	// Every later reconcile goes on with it until it is confirmed.
+	r.cleanUpFailedInitRestore(ctx, fg)
 	// No automatic retry. Operator must delete the Job to re-trigger.
 	return r.noteLostSeedAfterFailure(ctx, fg, &job, targetSite), nil
 }
@@ -1222,7 +1217,7 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJob(ctx context.Context, fg *
 	if err != nil {
 		return nil, err
 	}
-	return r.buildRestoreJobSpec(ctx, fg, restoreJobInputs{
+	job, err := r.buildRestoreJobSpec(ctx, fg, restoreJobInputs{
 		JobName:     restoreJobName(fg.Name, targetSite),
 		TargetSite:  targetSite,
 		CredsName:   credsName,
@@ -1233,6 +1228,10 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJob(ctx context.Context, fg *
 		ExtraEnv:    settingsEnv,
 		FreshTarget: true,
 	})
+	if err != nil || fg.Spec.InitFromBackup.PointInTime == nil {
+		return job, err
+	}
+	return job, offerParallelReplay(fg, targetSite, job)
 }
 
 // backupRefS3CredentialsError reports why an S3 backupRef's profile can no

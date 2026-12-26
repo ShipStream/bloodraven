@@ -529,6 +529,9 @@ func (m *checker) Promote(ctx context.Context) error {
 		"RESET REPLICA ALL",
 		"SET GLOBAL read_only = 0",
 	}
+	if err := refuseBesideReplayChannel(ctx, m.db); err != nil {
+		return fmt.Errorf("promote: %w", err)
+	}
 	for _, s := range stmts {
 		if _, err := m.db.ExecContext(ctx, s); err != nil {
 			return fmt.Errorf("promote (%s): %w", s, err)

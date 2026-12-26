@@ -85,11 +85,17 @@ func (m *checker) SetSuperReadOnly(ctx context.Context, on bool) error {
 	return setSuperReadOnly(ctx, m.db, on)
 }
 
+// KillAppConnections ends the replication threads too, which would hold up a
+// clone into this server, but not beside the replay channel: they apply a
+// restore, and killing one fails it.
 func (m *checker) KillAppConnections(ctx context.Context) (int, error) {
-	rows, err := m.db.QueryContext(ctx,
-		`SELECT id FROM information_schema.processlist
+	query := `SELECT id FROM information_schema.processlist
 		 WHERE id != CONNECTION_ID()
-		 AND command NOT IN ('Binlog Dump', 'Binlog Dump GTID')`)
+		 AND command NOT IN ('Binlog Dump', 'Binlog Dump GTID')`
+	if refuseBesideReplayChannel(ctx, m.db) != nil {
+		query += ` AND user != 'system user'`
+	}
+	rows, err := m.db.QueryContext(ctx, query)
 	if err != nil {
 		return 0, fmt.Errorf("list app connections: %w", err)
 	}
@@ -143,36 +149,9 @@ func (m *checker) ShowReplicaStatus(ctx context.Context) (*ReplicaStatus, error)
 }
 
 func showReplicaStatus(ctx context.Context, r sqlRunner) (*ReplicaStatus, error) {
-	rows, err := r.QueryContext(ctx, "SHOW REPLICA STATUS")
-	if err != nil {
-		return nil, fmt.Errorf("show replica status: %w", err)
-	}
-	defer rows.Close()
-
-	if !rows.Next() {
-		// No replication configured.
-		return nil, nil
-	}
-
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, fmt.Errorf("get columns: %w", err)
-	}
-
-	// Build a slice of interface{} to scan into. We only care about specific columns.
-	values := make([]interface{}, len(cols))
-	for i := range values {
-		values[i] = new(sql.NullString)
-	}
-
-	if err := rows.Scan(values...); err != nil {
-		return nil, fmt.Errorf("scan replica status: %w", err)
-	}
-
-	// Map column name -> value.
-	colMap := make(map[string]sql.NullString, len(cols))
-	for i, col := range cols {
-		colMap[col] = *values[i].(*sql.NullString)
+	colMap, err := ReplicaChannelStatus(ctx, r)
+	if err != nil || colMap == nil {
+		return nil, err
 	}
 
 	rs := &ReplicaStatus{}
@@ -338,6 +317,9 @@ func (m *checker) StartReplica(ctx context.Context) error {
 }
 
 func (m *checker) startReplicaSQLThread(ctx context.Context) error {
+	if err := refuseBesideReplayChannel(ctx, m.db); err != nil {
+		return fmt.Errorf("start replica sql_thread: %w", err)
+	}
 	_, err := m.db.ExecContext(ctx, "START REPLICA SQL_THREAD")
 	if err != nil {
 		return fmt.Errorf("start replica sql_thread: %w", err)

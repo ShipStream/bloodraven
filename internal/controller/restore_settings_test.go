@@ -320,7 +320,8 @@ func TestInitRestoreRetryPutsSettingsBackFirst(t *testing.T) {
 	endRestoreJob(t, c, job, batchv1.JobFailed)
 	seed.settingsErr = fmt.Errorf("%w: connection refused", mysql.ErrRestoreSettingsUnread)
 	rs, _ := stepInitRestore(t, r, c)
-	if rs.Phase != v1beta1.BackupPhaseFailed || len(seed.settingsWanted) != 2 {
+	// The pod could still change them again.
+	if rs.Phase != v1beta1.BackupPhaseFailed || len(seed.settingsWanted) != 1 {
 		t.Fatalf("after the failure: %+v, ensured %d times", rs, len(seed.settingsWanted))
 	}
 	if err := c.Delete(ctx, job); err != nil {
@@ -1305,7 +1306,7 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 		{name: "being turned on, and the server is too busy to answer", held: "i/o timeout",
 			prepare: func(tm *TopologyManager, m *mockMySQL) {
 				m.onEnableRedoLog = never
-				if _, err := tm.startRedoLogEnable(m, "iad"); err != nil {
+				if _, err := tm.startRestoreWork(&tm.redoLogEnable, redoLogEnableTimeout, errRedoLogEnabling, m.EnableRedoLog); err != nil {
 					t.Fatal(err)
 				}
 				m.redoLogErr = errors.New("i/o timeout")
@@ -1379,7 +1380,7 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 			}
 			var logs bytes.Buffer
 			reconcile(log.IntoContext(ctx, logr.FromSlogHandler(slog.NewTextHandler(&logs, nil))))
-			tm.abortRedoLogEnable()
+			tm.abortRestoreWork()
 			tm.joinWork()
 			if held := deployment("iad").Spec.Template.Spec.Containers[0].Image != "mysql:9.7.1"; held != (tc.held != "") {
 				t.Fatalf("held: %v, want %q\n%s", held, tc.held, logs.String())

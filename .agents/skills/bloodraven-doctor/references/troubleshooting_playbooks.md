@@ -2538,6 +2538,45 @@ Planned failovers and maintenance handoffs do not use the promotion's tag and ar
 - Do not restart the operator to clear the hold: the next process checks the same session the same way.
 - Do not set `performance_schema=OFF` (or shrink the attributes buffer) to save memory on a `primary-candidate` site: it disables automatic emergency failover to that site.
 
+## 67. A restore's replication channel `bloodraven_pitr` is left on a server
+
+### Symptoms
+
+- `status.restore.message` says `the replication channel of the binlog replay is being removed; MySQL first waits up to a minute for a transaction it received only in part`, or `the replication channel of the binlog replay could not be removed`.
+- Warning `RestoreReplayChannelOrphaned`, operator WARN `replay channel without a restore` (`site`, `channel`).
+- A replication statement, reclone, repair or promotion on the site fails with `the server has the replay channel bloodraven_pitr, on which a statement without a channel name acts too; it has to be removed first`.
+- `gtid-audit.sh` prints `REPLAY CHANNEL` or `ORPHANED REPLAY CHANNEL`.
+
+### Cause
+
+The Job of an `initFromBackup` restore with `pointInTime` replays the binary logs through this channel and removes it. A Job that is killed cannot. The server then goes on applying what it has received, so the operator removes the channel itself: after the restore's pods have stopped, before it puts the MySQL settings back, before the restore counts as `Succeeded` and before a new restore Job. Without an `initFromBackup` restore in progress it only reports the channel. That takes a channel made by hand, or a clone of a server that had one.
+
+### Diagnose (read-only)
+
+1. `kubectl get mfg <group> -n <ns> -o jsonpath='{.status.restore}'`: `phase`, `message`, `targetSite`, `jobName`.
+2. The channel and its errors: `SHOW REPLICA STATUS FOR CHANNEL 'bloodraven_pitr'\G` on the site. `Source_Host` is the restore pod's IP, `Source_Port` 3307.
+3. Whether a pod of the restore still runs: `kubectl get pods -n <ns> -l app.kubernetes.io/name=mysql-restore,bloodraven.shipstream.io/failover-group=<group>`. The operator waits for it.
+4. The operator log: ERROR `could not remove the replay channel a restore left` (`error`), INFO `the failed restore's target is not clean yet; retrying` (`reason`, `error`).
+
+### Fix (each change needs approval)
+
+- **A restore is in progress or failed** (`phase` is not `Succeeded`): wait. The removal takes up to a minute, and the operator retries every 15 s. If it keeps failing, restore the operator's connection to the site, or its `REPLICATION_SLAVE_ADMIN`, `RELOAD` and `REPLICATION CLIENT` privileges.
+- **Orphaned** (Event `RestoreReplayChannelOrphaned`): once the user has confirmed that nobody replays binary logs into this server on purpose, run on that site exactly these two statements, with the channel name:
+
+  ```sql
+  STOP REPLICA FOR CHANNEL 'bloodraven_pitr';
+  RESET REPLICA ALL FOR CHANNEL 'bloodraven_pitr';
+  ```
+
+  The first can take a minute. The operator logs `orphaned replay channel is gone` within a minute.
+- A failed parallel replay is retried like any failed bootstrap restore. To retry with the serial replay, annotate the group with `bloodraven.shipstream.io/pitr-replay-mode=serial` before the failed Job is deleted.
+
+### What NOT to do
+
+- Do not run `STOP REPLICA`, `START REPLICA` or `RESET REPLICA ALL` without `FOR CHANNEL`: they act on every channel, the site's own replication included.
+- Do not run `START REPLICA` for this channel, and do not accept the data of a failed replay because its GTID set looks complete.
+- Do not set the group's MySQL settings back by hand while the channel is there.
+
 ## Measuring restart cost
 
 ### Symptoms

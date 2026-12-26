@@ -12,7 +12,9 @@ import (
 // its settings, its start time and its GTID set are shared by every session, and
 // log records the order of what changes or proves something. PITR=0 loads
 // the dump only. HOOKS (Python) may change the model before main() runs.
-const pythonSettingsRun = `
+const pythonSettingsRun = pythonSettingsRunModel + pythonSettingsRunMain
+
+const pythonSettingsRunModel = `
 import mysqlsh
 PITR = os.environ.get('PITR', '1') == '1'
 d, cov = base_plan()
@@ -108,6 +110,9 @@ g['time'].sleep = sleep
 g['_verify_pitr_result'] = lambda *a: (log.append('R6'), orig_r6(*a))[1]
 orig_verdict = g['_write_pitr_verdict']
 g['_write_pitr_verdict'] = lambda *a: (log.append('verdict'), orig_verdict(*a))
+`
+
+const pythonSettingsRunMain = `
 os.environ.update({'BLOODRAVEN_MYSQL_HOST': 'db:3306', 'BLOODRAVEN_INPUT_URL': 'src/nightly', 'MYSQL_USER': 'root', 'MYSQL_PASSWORD': 'pw'})
 exec(os.environ.get('HOOKS', ''))
 try:

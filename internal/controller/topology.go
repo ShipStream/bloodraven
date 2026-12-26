@@ -582,6 +582,9 @@ type siteTracker struct {
 	// promotion session there would be discoverable by its tag
 	// (startPromotionSessionProbes). Protected by TopologyManager.mu.
 	promotionSession promotionSessionProbe
+	// replayChannel is the site's latest look for an orphaned replay
+	// channel (startReplayChannelProbes). Protected by TopologyManager.mu.
+	replayChannel replayChannelProbe
 }
 
 // isHealthyReplica reports whether the site is a read-only replica with debounced
@@ -1228,11 +1231,14 @@ type TopologyManager struct {
 	// write and outlive the poll: a bootstrap (clone, replication setup,
 	// keyring hold release) and the background load of the server_uuid
 	// history. joinWork waits for it. So does the work a restore starts
-	// (startRedoLogEnable), which a retired manager refuses.
+	// (startRestoreWork), which a retired manager refuses.
 	detachedWork sync.WaitGroup
 	// redoLogEnable cancels the wait for the ALTER INSTANCE ENABLE INNODB
 	// REDO_LOG that runs now, nil when none does. Protected by mu.
 	redoLogEnable context.CancelFunc
+	// replayChannelRemoval is the same for the removal of a restore's
+	// replay channel. Protected by mu.
+	replayChannelRemoval context.CancelFunc
 	// cloneRecipient serializes a bootstrap's work on its recipient with
 	// the resolution of an emergency promotion attempt naming that site
 	// (clone_recipient_guard.go). Its own mutex; never taken under mu.
@@ -3117,6 +3123,8 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// each primary-candidate site would be discoverable by its tag
 	// (bloodraven_promotion_session_discoverable). Not waited for.
 	tm.startPromotionSessionProbes(ctx)
+	// And whether a restore left its replay channel behind.
+	tm.startReplayChannelProbes(ctx)
 
 	// Emit site state metrics every poll cycle. Delete first so a role
 	// change cannot leave a stale one-hot set under the previous role.

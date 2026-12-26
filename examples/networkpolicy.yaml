@@ -88,3 +88,59 @@ spec:
       ports:
         - protocol: TCP
           port: 9180
+---
+# An initFromBackup restore with pointInTime serves the archived binary logs
+# to the MySQL server it loads: that server connects to the restore pod on TCP
+# 3307. Nothing else connects to a restore pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: orders-mysql-restore-ingress
+  namespace: orders
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mysql-restore
+      app.kubernetes.io/managed-by: bloodraven
+      bloodraven.shipstream.io/failover-group: orders
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mysql
+              app.kubernetes.io/managed-by: bloodraven
+              bloodraven.shipstream.io/failover-group: orders
+      ports:
+        - protocol: TCP
+          port: 3307
+# Where another policy already restricts what the MySQL pods may connect to
+# (policyTypes: Egress), they need this one as well. Do not apply it
+# otherwise: it would be their only egress rule, and cut replication, DNS and
+# the connections to the operator and the binary log archive.
+#
+# ---
+# apiVersion: networking.k8s.io/v1
+# kind: NetworkPolicy
+# metadata:
+#   name: orders-mysql-egress-to-restore
+#   namespace: orders
+# spec:
+#   podSelector:
+#     matchLabels:
+#       app.kubernetes.io/name: mysql
+#       app.kubernetes.io/managed-by: bloodraven
+#       bloodraven.shipstream.io/failover-group: orders
+#   policyTypes:
+#     - Egress
+#   egress:
+#     - to:
+#         - podSelector:
+#             matchLabels:
+#               app.kubernetes.io/name: mysql-restore
+#               app.kubernetes.io/managed-by: bloodraven
+#               bloodraven.shipstream.io/failover-group: orders
+#       ports:
+#         - protocol: TCP
+#           port: 3307
