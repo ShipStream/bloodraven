@@ -105,41 +105,15 @@ func (m *LiveMysql) queryStatus(ctx context.Context) (*StatusInfo, error) {
 	}
 
 	// Query replica status
-	rows, err := m.db.QueryContext(ctx, "SHOW REPLICA STATUS")
+	channel, err := internalmysql.ReplicaChannelStatus(ctx, m.db)
 	if err != nil {
-		return nil, fmt.Errorf("show replica status: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-
-	if rows.Next() {
-		cols, err := rows.Columns()
-		if err != nil {
-			return nil, fmt.Errorf("get replica status columns: %w", err)
-		}
-
-		// Build a map from column name -> value
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, fmt.Errorf("scan replica status: %w", err)
-		}
-
-		colMap := make(map[string]any, len(cols))
-		for i, col := range cols {
-			colMap[col] = vals[i]
-		}
-
-		if v, ok := colMap["Replica_IO_Running"]; ok {
-			info.ReplicaIORunning = asString(v) == "Yes"
-		}
-		if v, ok := colMap["Replica_SQL_Running"]; ok {
-			info.ReplicaSQLRunning = asString(v) == "Yes"
-		}
-		if v, ok := colMap["Seconds_Behind_Source"]; ok && v != nil {
-			if sbs, err := asInt64(v); err == nil {
+	if channel != nil {
+		info.ReplicaIORunning = channel["Replica_IO_Running"].String == "Yes"
+		info.ReplicaSQLRunning = channel["Replica_SQL_Running"].String == "Yes"
+		if v := channel["Seconds_Behind_Source"]; v.Valid {
+			if sbs, err := strconv.ParseInt(v.String, 10, 64); err == nil {
 				info.SecondsBehindSource = &sbs
 			}
 		}
@@ -683,38 +657,4 @@ func (m *LiveMysql) MasterKeyIdentity(ctx context.Context) (masterKeyIdentity, e
 // Close closes the underlying database connection.
 func (m *LiveMysql) Close() error {
 	return m.db.Close()
-}
-
-// asString converts a database value to string.
-func asString(v any) string {
-	if v == nil {
-		return ""
-	}
-	switch val := v.(type) {
-	case []byte:
-		return string(val)
-	case string:
-		return val
-	default:
-		return fmt.Sprintf("%v", val)
-	}
-}
-
-// asInt64 converts a database value to int64.
-func asInt64(v any) (int64, error) {
-	if v == nil {
-		return 0, fmt.Errorf("nil value")
-	}
-	switch val := v.(type) {
-	case []byte:
-		return strconv.ParseInt(string(val), 10, 64)
-	case string:
-		return strconv.ParseInt(val, 10, 64)
-	case int64:
-		return val, nil
-	case uint64:
-		return int64(val), nil
-	default:
-		return 0, fmt.Errorf("unsupported type %T", v)
-	}
 }

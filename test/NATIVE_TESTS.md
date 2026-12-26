@@ -50,6 +50,64 @@ backup lock as soon as the log reads off, which holds the load's DDL. In order:
 a server with `performance_schema=OFF`: a Job killed in its load, the
 operator's put-back, and a restore that succeeds.
 
+### Parallel replay
+
+An `initFromBackup` restore replays through the replication channel
+`bloodraven_pitr`, for which `bloodraven pitr-replay` is the source. What
+`mysqld` makes of the stream it is sent cannot be modelled, so these tests use
+real servers. They rest on how MySQL 9.7 starts a new parallel applier window
+at a new binlog file, drops events with its own `server_id`, applies filters,
+counts and purges its relay log, and stops a channel. Each rule that keeps the
+result right has a control case that breaks it. When a control case stops
+failing, MySQL has changed and the rule needs another look.
+
+- `TestPITRNativeParallelReplay` (`cmd/bloodraven`) plans the binlogs of a real
+  server and replays them into two copies of its backup, serially and in
+  parallel. Rows, routines, triggers, views, events with their status, accounts,
+  grants, `gtid_executed` and the order of the GTIDs must be the source's in
+  both. Then the restored group's own binlogs, which the channel's workers
+  wrote, are planned from a new backup and replayed once more.
+- `TestPITRNativeReplayBoundary` (`internal/pitrreplay`): the last transaction
+  of one file is held by a lock, and the first one of the next file depends on
+  it. The same for a reconnect. Without the rule the rows are wrong and the
+  replay still reports success.
+- `TestPITRNativeReplayServerID`: a target with the `server_id` of the archived
+  events. Without the rewrite it drops them and nothing says so.
+- `TestPITRNativeReplayFilter`: a replication filter makes the replay serial,
+  and so does a filter of the target's own binlog (`--binlog-ignore-db`,
+  `--binlog-do-db`). The control shows that the GTID check alone would have
+  passed.
+- `TestPITRNativeReplayEngines`: a table that is MyISAM on the target makes the
+  replay serial.
+- `TestPITRNativeReplayRelayLog`: the relay log stays within its budget on a
+  file system hardly larger than that, with neighbouring large transactions, a
+  held applier, lost connections and `binlog_encryption=ON`. A connection that
+  is lost again and again while the applier is held, each time after a
+  heartbeat, starts no relay log file: the heartbeats carry the position that
+  the receiver already has.
+- `TestPITRNativeReplayCutInside`: a connection lost inside a transaction ends
+  the replay, because MySQL 9.7.4 does not survive going on. The control
+  accepts only a crash, a stopped applier, or a standstill with a gap in the
+  executed set or workers that wait for a commit.
+- `TestPITRNativeReplayFailures` and `TestPITRNativeReplayKilled`: whatever goes
+  wrong, the exit code says what is left on the target, a `CREATE TABLE ...
+  SELECT` logged as a statement is replayed serially, and after the tool is
+  killed at any step the operator's real checker removes the channel while its
+  other reads go on.
+- `TestPITRNativeReplayChannelRemoval` (`internal/controller`): the operator's
+  removal while `STOP REPLICA` waits its minute for the rest of a transaction,
+  also when the operator goes away in between. Beside the channel `START
+  REPLICA` and `CHANGE REPLICATION SOURCE` are refused.
+- `TestPITRNativePromotionBesideReplayChannel` (`internal/controller`): a
+  replica with such a channel beside its own, stopped or running, is promoted:
+  writable, with no channel left. A promotion that fails after its `STOP
+  REPLICA` starts replication again.
+- `TestPITRNativeParallelRestoreJob` (`internal/controller`) runs `restore.py`
+  with the environment of the rendered Job and the real binary: serial by the
+  annotation, parallel, a killed Job with the operator's cleanup and a retry,
+  and `spec.tls`. A row lock holds the replay while the test reads the channel's
+  workers, so a replay that went the serial way cannot pass.
+
 `TestPITRNativeConfiguredSettings` starts no server. It renders about 260
 `my.cnf` files as the operator does and compares the values the operator would
 put back after a restore with what `mysqld --verbose --help` makes of each file:

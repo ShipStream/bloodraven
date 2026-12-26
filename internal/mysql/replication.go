@@ -142,37 +142,20 @@ func (m *checker) ShowReplicaStatus(ctx context.Context) (*ReplicaStatus, error)
 	return showReplicaStatus(ctx, m.db)
 }
 
+func (m *checker) ShowReplicationChannels(ctx context.Context) (*ReplicaStatus, bool, error) {
+	own, replay, err := replicationChannels(ctx, m.db)
+	return parseReplicaStatus(own), replay, err
+}
+
 func showReplicaStatus(ctx context.Context, r sqlRunner) (*ReplicaStatus, error) {
-	rows, err := r.QueryContext(ctx, "SHOW REPLICA STATUS")
-	if err != nil {
-		return nil, fmt.Errorf("show replica status: %w", err)
-	}
-	defer rows.Close()
+	own, _, err := replicationChannels(ctx, r)
+	return parseReplicaStatus(own), err
+}
 
-	if !rows.Next() {
-		// No replication configured.
-		return nil, nil
-	}
-
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, fmt.Errorf("get columns: %w", err)
-	}
-
-	// Build a slice of interface{} to scan into. We only care about specific columns.
-	values := make([]interface{}, len(cols))
-	for i := range values {
-		values[i] = new(sql.NullString)
-	}
-
-	if err := rows.Scan(values...); err != nil {
-		return nil, fmt.Errorf("scan replica status: %w", err)
-	}
-
-	// Map column name -> value.
-	colMap := make(map[string]sql.NullString, len(cols))
-	for i, col := range cols {
-		colMap[col] = *values[i].(*sql.NullString)
+// parseReplicaStatus reads a row of SHOW REPLICA STATUS, nil for none.
+func parseReplicaStatus(colMap map[string]sql.NullString) *ReplicaStatus {
+	if colMap == nil {
+		return nil
 	}
 
 	rs := &ReplicaStatus{}
@@ -266,7 +249,7 @@ func showReplicaStatus(ctx context.Context, r sqlRunner) (*ReplicaStatus, error)
 		}
 	}
 
-	return rs, nil
+	return rs
 }
 
 func (m *checker) GetGtidExecuted(ctx context.Context) (string, error) {
@@ -334,11 +317,18 @@ func changeReplicationSourceSQL(opts ReplicationSourceOpts) string {
 }
 
 func (m *checker) StartReplica(ctx context.Context) error {
-	return startReplica(ctx, m.db)
+	conn, err := m.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("start replica: %w", err)
+	}
+	defer conn.Close()
+	return startReplica(ctx, conn)
 }
 
+// startReplicaSQLThread names the server's own channel, so a promotion's
+// drain neither starts a replay channel nor is refused beside one.
 func (m *checker) startReplicaSQLThread(ctx context.Context) error {
-	_, err := m.db.ExecContext(ctx, "START REPLICA SQL_THREAD")
+	_, err := m.db.ExecContext(ctx, "START REPLICA SQL_THREAD FOR CHANNEL ''")
 	if err != nil {
 		return fmt.Errorf("start replica sql_thread: %w", err)
 	}

@@ -3,14 +3,17 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -110,11 +113,24 @@ func newTestSecret() *corev1.Secret {
 	}
 }
 
+var lastJobUID atomic.Int64
+
+// createWithJobUID gives every Job its own UID, as an API server does. The
+// fake client leaves it empty, and what is recorded for a Job is told apart by
+// its UID.
+func createWithJobUID(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+	if job, ok := obj.(*batchv1.Job); ok && job.UID == "" {
+		job.UID = types.UID(fmt.Sprintf("job-uid-%d", lastJobUID.Add(1)))
+	}
+	return c.Create(ctx, obj, opts...)
+}
+
 func newReconciler(objs ...client.Object) (*MysqlFailoverGroupReconciler, client.Client) {
 	scheme := testScheme()
 	// Always include the test secret so the reconciler's validation passes.
 	allObjs := withTestPassphraseSecrets(append([]client.Object{newTestSecret()}, objs...))
-	cb := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1beta1.MysqlFailoverGroup{}).WithObjects(allObjs...)
+	cb := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1beta1.MysqlFailoverGroup{}).WithObjects(allObjs...).
+		WithInterceptorFuncs(interceptor.Funcs{Create: createWithJobUID})
 	c := cb.Build()
 	r := &MysqlFailoverGroupReconciler{
 		Client:   c,

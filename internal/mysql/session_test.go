@@ -106,6 +106,7 @@ func TestSession_MethodsRunOnThePinnedServer(t *testing.T) {
 		t.Fatalf("CheckSuperReadOnly after clearing = %v, %v; want false", sro, err)
 	}
 
+	const lookForReplayChannel = "SHOW REPLICA STATUS FOR CHANNEL '" + mysql.ReplayChannelName + "'"
 	want := []string{
 		"SELECT @@read_only",
 		"SELECT @@super_read_only",
@@ -113,7 +114,9 @@ func TestSession_MethodsRunOnThePinnedServer(t *testing.T) {
 		"SHOW REPLICA STATUS",
 		"STOP REPLICA",
 		mysql.SetSessionSQLModeStatement,
+		lookForReplayChannel,
 		"CHANGE REPLICATION SOURCE TO SOURCE_HOST='pdx', SOURCE_USER='repl', SOURCE_PASSWORD='pw', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1",
+		lookForReplayChannel,
 		"START REPLICA",
 		"STOP REPLICA",
 		"RESET REPLICA ALL",

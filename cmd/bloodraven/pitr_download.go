@@ -115,6 +115,12 @@ func runPITRDownload(args []string) {
 		// comes first and the message is bounded; the full error is logged.
 		fail(2, "download site binlogs", err)
 	}
+	if dir := os.Getenv(pitrReplayToolDirEnv); dir != "" {
+		// Without the copy restore.py replays serially.
+		if err := installBackupStampTool(dir); err != nil {
+			logger.Warn("no copy of pitr-replay for the replay", "error", err)
+		}
+	}
 }
 
 // pitrDownloadRequest is everything pitr-download needs besides the store.

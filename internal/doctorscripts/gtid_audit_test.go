@@ -29,6 +29,7 @@ func TestGTIDAuditOwnTransactionsLost(t *testing.T) {
 		// BINARY LOG STATUS row, still what the follower lacks of that
 		// row's set when it is read after its applier's position.
 		channel, primaryLog, still string
+		restorePhase               string // status.restore.phase
 		want, wantNo               []string
 	}{
 		{
@@ -112,6 +113,25 @@ func TestGTIDAuditOwnTransactionsLost(t *testing.T) {
 			wantNo:  []string{"BEHIND, NOT LOST (so far)"},
 		},
 		{
+			name:       "a restore's replay channel is not the follower's replication",
+			missing:    followerUUID + ":91-100",
+			channel:    onChannel("bloodraven_pitr", channelStatus("Yes", "Yes", "source.000009", "4")) + onChannel("", channelStatus("Yes", "Yes", "mysql-bin.000007", "4000")),
+			primaryLog: "mysql-bin.000007\t5000\t\t\t" + primaryUUID + ":1-20,\\n" + followerUUID + ":1-100\n",
+			want: []string{
+				"its applier (mysql-bin.000007:4000) has not reached",
+				"ORPHANED REPLAY CHANNEL: dc2 has the replication channel bloodraven_pitr, but no initFromBackup restore is in progress",
+			},
+			wantNo: []string{"OWN TRANSACTIONS LOST"},
+		},
+		{
+			name:         "only the replay channel of a restore that runs: no replication",
+			missing:      followerUUID + ":91-100",
+			channel:      onChannel("bloodraven_pitr", channelStatus("Yes", "Yes", "source.000009", "4")),
+			restorePhase: "Running",
+			want:         []string{"Its replication from the primary is not running", "REPLAY CHANNEL: dc2 has the replication channel bloodraven_pitr of its initFromBackup restore (status.restore.phase=Running)"},
+			wantNo:       []string{"ORPHANED", "BEHIND, NOT LOST (so far)"},
+		},
+		{
 			name:    "lost and divergent at once",
 			missing: followerUUID + ":91-100",
 			extra:   followerUUID + ":101-105",
@@ -139,6 +159,8 @@ func TestGTIDAuditOwnTransactionsLost(t *testing.T) {
 			e.rule(t, "get pods -n orders *site=dc1 *", "mysql-dc1\t\n", false)
 			e.rule(t, "get pods -n orders *site=dc2 *", "mysql-dc2\t\n", false)
 			e.rule(t, "get pod mysql-dc? -n orders *", "mysql sidecar", false)
+			e.rule(t, fg+"*status.restore.phase*", tc.restorePhase, false)
+			e.rule(t, "exec -n orders mysql-dc1 *SHOW REPLICA STATUS*", "", false)
 			// The primary: the subtraction with its identity and
 			// read_only, the reverse subtraction, read_only, identity.
 			e.rule(t, "exec -n orders mysql-dc1 *SELECT @@server_uuid, @@GLOBAL.read_only*", primaryUUID+"\t0\t"+tc.extra+"\n", false)
@@ -188,4 +210,10 @@ func channelStatus(io, sql, execFile, execPos string) string {
 		"           Replica_IO_Running: " + io + "\n" +
 		"          Replica_SQL_Running: " + sql + "\n" +
 		"          Exec_Source_Log_Pos: " + execPos + "\n"
+}
+
+// onChannel adds the channel's name, which MySQL prints after the fields the
+// audit reads.
+func onChannel(name, status string) string {
+	return status + "                 Channel_Name: " + name + "\n"
 }

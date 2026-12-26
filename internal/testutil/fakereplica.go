@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 
 	"github.com/shipstream/bloodraven/internal/mysql"
 )
@@ -37,6 +40,11 @@ type FakeReplicaState struct {
 	// Configured is false once RESET REPLICA ALL has removed the channel;
 	// SHOW REPLICA STATUS then returns no rows.
 	Configured bool
+	// ReplayChannel is a second channel, bloodraven_pitr, that a restore's
+	// replay left. SHOW REPLICA STATUS lists it first with
+	// ReplayChannelFirst, last otherwise.
+	ReplayChannel      bool
+	ReplayChannelFirst bool
 	// IORunning reports Replica_IO_Running=Yes. IOConnecting reports
 	// "Connecting", the state of a receiver retrying a dead source.
 	IORunning    bool
@@ -231,7 +239,7 @@ func (c *fakeReplicaConn) ExecContext(ctx context.Context, query string, args []
 	case query == mysql.SetSessionSQLModeStatement:
 		// The session-scoped sql_mode pin before a statement that renders
 		// a literal (CHANGE REPLICATION SOURCE); it changes no server state.
-	case query == "START REPLICA SQL_THREAD":
+	case query == "START REPLICA SQL_THREAD FOR CHANNEL ''":
 		if !s.Configured {
 			return nil, errors.New("Error 3080: replica is not configured")
 		}
@@ -310,10 +318,23 @@ func (c *fakeReplicaConn) QueryContext(_ context.Context, query string, args []d
 		if f.onPoll != nil {
 			f.onPoll(f.polls, s)
 		}
-		if !s.Configured {
-			return &fakeRows{cols: replicaStatusColumns}, nil
+		var rows [][]driver.Value
+		if s.Configured {
+			rows = append(rows, append(replicaStatusRow(s), ""))
 		}
-		return &fakeRows{cols: replicaStatusColumns, rows: [][]driver.Value{replicaStatusRow(s)}}, nil
+		if s.ReplayChannel {
+			at := len(rows)
+			if s.ReplayChannelFirst {
+				at = 0
+			}
+			rows = slices.Insert(rows, at, replayChannelRow())
+		}
+		return &fakeRows{cols: replicaStatusColumns, rows: rows}, nil
+	case "SHOW REPLICA STATUS FOR CHANNEL '" + mysql.ReplayChannelName + "'":
+		if !s.ReplayChannel {
+			return nil, &mysqldriver.MySQLError{Number: 3074, Message: "Replica channel '" + mysql.ReplayChannelName + "' does not exist."}
+		}
+		return &fakeRows{cols: replicaStatusColumns, rows: [][]driver.Value{replayChannelRow()}}, nil
 	case "SELECT @@global.gtid_executed":
 		return &fakeRows{cols: []string{"@@global.gtid_executed"}, rows: [][]driver.Value{{s.ExecutedGtidSet}}}, nil
 	case "SHOW BINARY LOG STATUS":
@@ -393,7 +414,14 @@ var replicaStatusColumns = []string{
 	"Last_Errno", "Last_Error", "Seconds_Behind_Source",
 	"Last_IO_Errno", "Last_IO_Error", "Last_SQL_Errno", "Last_SQL_Error",
 	"Retrieved_Gtid_Set", "Executed_Gtid_Set", "Source_UUID",
-	"Relay_Source_Log_File", "Exec_Source_Log_Pos",
+	"Relay_Source_Log_File", "Exec_Source_Log_Pos", "Channel_Name",
+}
+
+// replayChannelRow is a replay that runs: read as the server's replication
+// it would pass for a healthy replica.
+func replayChannelRow() []driver.Value {
+	row := replicaStatusRow(&FakeReplicaState{Configured: true, IORunning: true, SQLRunning: true, SourceHost: "10.0.0.7"})
+	return append(row, mysql.ReplayChannelName)
 }
 
 func binlogPositionValue(s *FakeReplicaState) driver.Value {

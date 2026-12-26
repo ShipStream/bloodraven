@@ -139,6 +139,20 @@ const (
 	// Stability: Public.
 	RevokeDeploymentLeasesAnnotation = "bloodraven.shipstream.io/revoke-deployment-leases"
 
+	// PITRReplayModeAnnotation makes an initFromBackup restore with
+	// pointInTime replay the binary logs one transaction at a time, through
+	// the mysql client, instead of through a replication channel with
+	// several applier threads. The operator already falls back to that by
+	// itself where the parallel replay cannot be used. It is read when the
+	// restore Job is built: after a failed restore, set it before the Job is
+	// deleted for the retry.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: user.
+	// Value: `serial`; anything else is ignored.
+	// Stability: Public.
+	PITRReplayModeAnnotation = "bloodraven.shipstream.io/pitr-replay-mode"
+
 	// RotateKeyringAnnotation triggers an InnoDB master-key rotation on the
 	// named site. The operator refuses to rotate the active primary: rotate
 	// the replicas, run a planned failover, then rotate the former primary.
@@ -469,6 +483,9 @@ const (
 	// Stability: Internal (may change).
 	RestoreTargetServerUUIDAnnotation = "bloodraven.shipstream.io/restore-target-server-uuid"
 )
+
+// Values of PITRReplayModeAnnotation.
+const PITRReplayModeSerial = "serial"
 
 // Keys: Finalizers.
 //

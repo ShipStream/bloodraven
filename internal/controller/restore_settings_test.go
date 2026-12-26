@@ -320,25 +320,26 @@ func TestInitRestoreRetryPutsSettingsBackFirst(t *testing.T) {
 	endRestoreJob(t, c, job, batchv1.JobFailed)
 	seed.settingsErr = fmt.Errorf("%w: connection refused", mysql.ErrRestoreSettingsUnread)
 	rs, _ := stepInitRestore(t, r, c)
-	if rs.Phase != v1beta1.BackupPhaseFailed || len(seed.settingsWanted) != 2 {
+	// The pod could still change them again.
+	if rs.Phase != v1beta1.BackupPhaseFailed || len(seed.settingsWanted) != 1 {
 		t.Fatalf("after the failure: %+v, ensured %d times", rs, len(seed.settingsWanted))
 	}
 	if err := c.Delete(ctx, job); err != nil {
 		t.Fatal(err)
 	}
-	expectPending := func(why string) {
+	expectWait := func(why string) {
 		t.Helper()
 		rs, wait := stepInitRestore(t, r, c)
-		if _, exists := restoreJobExists(t, c, job.Name); exists || rs.Phase != v1beta1.BackupPhasePending || wait == 0 || !strings.Contains(rs.Message, why) {
-			t.Fatalf("restore = %+v, wait %v, Job exists: %v; want Pending: %s", rs, wait, exists, why)
+		if _, exists := restoreJobExists(t, c, job.Name); exists || rs.Phase != v1beta1.BackupPhaseFailed || wait == 0 || !strings.Contains(rs.Message, "the retry waits") || !strings.Contains(rs.Message, why) {
+			t.Fatalf("restore = %+v, wait %v, Job exists: %v; want the failure and why the retry waits: %s", rs, wait, exists, why)
 		}
 	}
-	expectPending("earlier restore Job and its pods")
+	expectWait("earlier restore Job and its pods")
 	pod.Status.Phase = corev1.PodFailed
 	if err := c.Status().Update(ctx, pod); err != nil {
 		t.Fatal(err)
 	}
-	expectPending(reasonNoAnswer)
+	expectWait(reasonNoAnswer)
 	seed.settingsErr = nil
 	rs, _ = stepInitRestore(t, r, c)
 	if _, exists := restoreJobExists(t, c, job.Name); !exists || rs.Phase != v1beta1.BackupPhaseRunning {
@@ -373,7 +374,7 @@ func TestInitRestoreUntunedJobIgnoresUnparsableValue(t *testing.T) {
 	r, c := newReconciler(fg)
 	_, mocks := withFenceRunner(r, c, fg)
 	for _, job := range []*batchv1.Job{{}, nil} {
-		if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", job); err != nil {
+		if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", job); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -382,7 +383,7 @@ func TestInitRestoreUntunedJobIgnoresUnparsableValue(t *testing.T) {
 	}
 	tuned := &batchv1.Job{}
 	tuned.Spec.Template.Spec.Containers = []corev1.Container{{Env: []corev1.EnvVar{{Name: restoreSettingsEnvName, Value: "{}"}}}}
-	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", tuned); err == nil || !strings.Contains(err.Error(), "sync-binlog") {
+	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", tuned); err == nil || !strings.Contains(err.Error(), "sync-binlog") {
 		t.Fatalf("err = %v, want it to name the value", err)
 	}
 }
@@ -1011,6 +1012,12 @@ func TestInitRestoreStaleCacheKeepsTheStoredRecord(t *testing.T) {
 					t.Fatalf("a stale %s was stored over %+v", phase, stored)
 				}
 			}
+			// Nor does an attempt without a Job replace it.
+			for _, phase := range []v1beta1.BackupPhase{v1beta1.BackupPhasePending, v1beta1.BackupPhaseFailed} {
+				if stored := r.setRestoreStatus(ctx, stale.DeepCopy(), &v1beta1.RestoreStatus{Phase: phase, JobName: job.Name, Message: "stale"}); stored != (tc.stored == v1beta1.BackupPhaseFailed) {
+					t.Fatalf("a %s without a Job was stored over a recorded %s: %v", phase, tc.stored, stored)
+				}
+			}
 			// The next Job's status is not that record's business.
 			if !r.setRestoreStatus(ctx, stale.DeepCopy(), &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseRunning, JobName: job.Name, JobUID: "another"}) {
 				t.Fatal("the status of a new Job was refused")
@@ -1106,7 +1113,7 @@ func TestLoadedInitRestoreJobCountsAsTuned(t *testing.T) {
 	fg.Spec.MysqlConf = mysqlConf{"sync_binlog": "often"}
 	r, c := newReconciler(fg)
 	withFenceRunner(r, c, fg)
-	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", loadedInitRestoreJob(fg)); err == nil || !strings.Contains(err.Error(), "sync-binlog") {
+	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", loadedInitRestoreJob(fg)); err == nil || !strings.Contains(err.Error(), "sync-binlog") {
 		t.Fatalf("err = %v, want it to name the value", err)
 	}
 	fg.Status.Restore.CompletionTime = nil
@@ -1196,13 +1203,13 @@ func TestInitRestoreNeedsTheRedoLogToReadOn(t *testing.T) {
 		t.Fatal("the fixture's Jobs do not differ")
 	}
 	for _, known := range []*batchv1.Job{kept, nil} {
-		if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", known); err == nil {
+		if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", known); err == nil {
 			t.Fatalf("no error without an affirmative ON, Job known: %v", known != nil)
 		}
 	}
 	seed.redoLogErr, seed.redoLogOff, seed.redoLogEnables = nil, true, 0
 	seed.settingsErr = fmt.Errorf("%w: i/o timeout", mysql.ErrRestoreSettingsUnread)
-	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", job); err == nil || seed.redoLogEnables != 0 {
+	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", job); err == nil || seed.redoLogEnables != 0 {
 		t.Fatalf("err = %v, redo log statements %d on a server that was not reached", err, seed.redoLogEnables)
 	}
 }
@@ -1305,7 +1312,7 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 		{name: "being turned on, and the server is too busy to answer", held: "i/o timeout",
 			prepare: func(tm *TopologyManager, m *mockMySQL) {
 				m.onEnableRedoLog = never
-				if _, err := tm.startRedoLogEnable(m, "iad"); err != nil {
+				if _, err := tm.startRestoreWork(&tm.redoLogEnable, redoLogEnableTimeout, errRedoLogEnabling, m.EnableRedoLog); err != nil {
 					t.Fatal(err)
 				}
 				m.redoLogErr = errors.New("i/o timeout")
@@ -1379,7 +1386,7 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 			}
 			var logs bytes.Buffer
 			reconcile(log.IntoContext(ctx, logr.FromSlogHandler(slog.NewTextHandler(&logs, nil))))
-			tm.abortRedoLogEnable()
+			tm.abortRestoreWork()
 			tm.joinWork()
 			if held := deployment("iad").Spec.Template.Spec.Containers[0].Image != "mysql:9.7.1"; held != (tc.held != "") {
 				t.Fatalf("held: %v, want %q\n%s", held, tc.held, logs.String())

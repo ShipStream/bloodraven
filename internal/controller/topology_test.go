@@ -106,8 +106,44 @@ type mockMySQL struct {
 	// asked to undo.
 	redoCapacityResets []uint64
 	redoCapacityErr    error
+	// replay channel (mysql.ReplayChannelKeeper)
+	replayChannel         bool
+	replayChannelErr      error
+	replayChannelRemovals int
+	replayChannelServer   string // the server the last removal was for
+	replayChannelAsked    string // the server the last look was for
+	// settingsBesideChannel is set when settings are put back while the
+	// channel is there.
+	settingsBesideChannel bool
+	// onRemoveReplayChannel, when set, runs during RemoveReplayChannel
+	// without m.mu held.
+	onRemoveReplayChannel func(context.Context) error
 	// onEnableRedoLog, when set, runs during EnableRedoLog without m.mu held.
 	onEnableRedoLog func(context.Context) error
+}
+
+func (m *mockMySQL) ReplayChannelPresent(_ context.Context, serverUUID string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.replayChannelAsked = serverUUID
+	return m.replayChannel, m.replayChannelErr
+}
+
+func (m *mockMySQL) RemoveReplayChannel(ctx context.Context, serverUUID string) error {
+	m.mu.Lock()
+	m.replayChannelRemovals++
+	m.replayChannelServer = serverUUID
+	hook := m.onRemoveReplayChannel
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.replayChannel = false
+	return nil
 }
 
 func (m *mockMySQL) RedoLogEnabled(context.Context) (bool, error) {
@@ -143,6 +179,7 @@ func (m *mockMySQL) EnsureRestoreSettings(_ context.Context, want mysql.RestoreS
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.settingsWanted = append(m.settingsWanted, want)
+	m.settingsBesideChannel = m.settingsBesideChannel || m.replayChannel
 	m.settingsAtOffline = append(m.settingsAtOffline, m.offlineMode)
 	return nil, m.settingsErr
 }

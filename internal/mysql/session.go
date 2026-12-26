@@ -109,6 +109,11 @@ func (s *connSession) ShowReplicaStatus(ctx context.Context) (*ReplicaStatus, er
 	return showReplicaStatus(ctx, s.conn)
 }
 
+func (s *connSession) ShowReplicationChannels(ctx context.Context) (*ReplicaStatus, bool, error) {
+	own, replay, err := replicationChannels(ctx, s.conn)
+	return parseReplicaStatus(own), replay, err
+}
+
 func (s *connSession) ReadGTIDSnapshot(ctx context.Context) (GTIDSnapshot, error) {
 	return readGTIDSnapshot(ctx, s.conn)
 }
@@ -261,15 +266,21 @@ func readGTIDSnapshot(ctx context.Context, r sqlRunner) (GTIDSnapshot, error) {
 	return snap, nil
 }
 
-func startReplica(ctx context.Context, r sqlRunner) error {
-	if _, err := r.ExecContext(ctx, "START REPLICA"); err != nil {
+func startReplica(ctx context.Context, conn *sql.Conn) error {
+	if err := refuseBesideReplayChannel(ctx, conn); err != nil {
+		return fmt.Errorf("start replica: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "START REPLICA"); err != nil {
 		return fmt.Errorf("start replica: %w", err)
 	}
 	return nil
 }
 
-func changeReplicationSource(ctx context.Context, r sqlRunner, opts ReplicationSourceOpts) error {
-	if _, err := r.ExecContext(ctx, changeReplicationSourceSQL(opts)); err != nil {
+func changeReplicationSource(ctx context.Context, conn *sql.Conn, opts ReplicationSourceOpts) error {
+	if err := refuseBesideReplayChannel(ctx, conn); err != nil {
+		return fmt.Errorf("change replication source: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, changeReplicationSourceSQL(opts)); err != nil {
 		return fmt.Errorf("change replication source: %w", err)
 	}
 	return nil

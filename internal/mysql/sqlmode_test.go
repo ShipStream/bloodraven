@@ -25,6 +25,8 @@ type scriptedServer struct {
 	closed map[int]bool
 	// fail returns an error for a statement before it runs.
 	fail func(stmt string) error
+	// answer, when set, returns a query's rows, nil for the default answer.
+	answer func(query string) driver.Rows
 }
 
 type scriptedStmt struct {
@@ -102,6 +104,14 @@ func (c *scriptedConn) ExecContext(_ context.Context, q string, _ []driver.Named
 func (c *scriptedConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
 	if err := c.record(q); err != nil {
 		return nil, err
+	}
+	if c.s.answer != nil {
+		if rows := c.s.answer(q); rows != nil {
+			return rows, nil
+		}
+	}
+	if q == replayChannelStatusQuery {
+		return nil, &mysqldriver.MySQLError{Number: noSuchChannelCode, Message: "Replica channel '" + ReplayChannelName + "' does not exist."}
 	}
 	return &oneValueRows{v: int64(1)}, nil
 }
@@ -193,7 +203,7 @@ func TestChangeReplicationSourcePinsSQLMode(t *testing.T) {
 		}
 		log := srv.statements()
 		id := connOf(t, log, "CHANGE REPLICATION SOURCE")
-		want := []string{SetSessionSQLModeStatement, changeReplicationSourceSQL(opts)}
+		want := []string{SetSessionSQLModeStatement, replayChannelStatusQuery, changeReplicationSourceSQL(opts)}
 		if got := stmtsOn(log, id); !slices.Equal(got, want) {
 			t.Fatalf("statements on the CHANGE connection = %q; want %q", got, want)
 		}
@@ -235,7 +245,11 @@ func TestChangeReplicationSourcePinsSQLMode(t *testing.T) {
 		}
 		log := srv.statements()
 		id := connOf(t, log, "STOP REPLICA")
-		want := []string{"STOP REPLICA", SetSessionSQLModeStatement, changeReplicationSourceSQL(opts), "START REPLICA"}
+		want := []string{
+			"STOP REPLICA",
+			SetSessionSQLModeStatement, replayChannelStatusQuery, changeReplicationSourceSQL(opts),
+			replayChannelStatusQuery, "START REPLICA",
+		}
 		if got := stmtsOn(log, id); !slices.Equal(got, want) {
 			t.Fatalf("session statements = %q; want %q", got, want)
 		}

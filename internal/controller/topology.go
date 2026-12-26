@@ -582,6 +582,10 @@ type siteTracker struct {
 	// promotion session there would be discoverable by its tag
 	// (startPromotionSessionProbes). Protected by TopologyManager.mu.
 	promotionSession promotionSessionProbe
+	// replayChannelOrphan is whether the site was last seen with a replay
+	// channel that no restore owns (noteReplayChannel). Protected by
+	// TopologyManager.mu.
+	replayChannelOrphan bool
 }
 
 // isHealthyReplica reports whether the site is a read-only replica with debounced
@@ -1228,11 +1232,14 @@ type TopologyManager struct {
 	// write and outlive the poll: a bootstrap (clone, replication setup,
 	// keyring hold release) and the background load of the server_uuid
 	// history. joinWork waits for it. So does the work a restore starts
-	// (startRedoLogEnable), which a retired manager refuses.
+	// (startRestoreWork), which a retired manager refuses.
 	detachedWork sync.WaitGroup
 	// redoLogEnable cancels the wait for the ALTER INSTANCE ENABLE INNODB
 	// REDO_LOG that runs now, nil when none does. Protected by mu.
 	redoLogEnable context.CancelFunc
+	// replayChannelRemoval is the same for the removal of a restore's
+	// replay channel. Protected by mu.
+	replayChannelRemoval context.CancelFunc
 	// cloneRecipient serializes a bootstrap's work on its recipient with
 	// the resolution of an emergency promotion attempt naming that site
 	// (clone_recipient_guard.go). Its own mutex; never taken under mu.
@@ -3158,8 +3165,11 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			continue
 		}
 		replCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		rs, err := tm.sites[i].mysql.ShowReplicaStatus(replCtx)
+		rs, replay, err := readReplicationChannels(replCtx, tm.sites[i].mysql)
 		cancel()
+		if err == nil {
+			tm.noteReplayChannel(i, replay)
+		}
 		if err != nil {
 			tm.logger.Warn("failed to check replica status", "site", tm.sites[i].name, "error", err)
 			tm.mu.Lock()
@@ -4398,9 +4408,31 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		// succeeded, so only its seed holds the restored data. Promoting
 		// any other site would record it as the failover target, and once
 		// the restore succeeded the group would serve that empty server.
-		if seed := tm.initRestoreSeedSite(); seed != "" && candidate.name != seed {
+		seed := tm.initRestoreSeedSite()
+		if seed != "" && candidate.name != seed {
 			tm.logger.Warn("promotion refused: the initFromBackup restore has not succeeded and only its seed holds the restored data",
 				"site", candidate.name, "seed", seed)
+			return
+		}
+		// The seed that wins a split brain is writable and stays the primary:
+		// the losers are fenced, and that is all. Its promotion would end a
+		// binlog replay that runs on it (RESET REPLICA ALL), and record a
+		// failover to data that the retry of a failed restore replaces, after
+		// which no seed is chosen again. The next poll decides again while a
+		// loser is not observed fenced: fenceReturningOldPrimary leaves servers
+		// without data alone.
+		if seed != "" && splitBrainWinner {
+			tm.logger.Info("split-brain auto-resolve: the seed of the unfinished initFromBackup restore stays the primary without a promotion",
+				"site", seed)
+			tm.mu.Lock()
+			tm.splitBrainHeld = ""
+			tm.mu.Unlock()
+			for i := range tm.sites {
+				if s := &tm.sites[i]; s.name != seed && s.isPromotable() && s.state == state.StateWritable {
+					tm.armCrossSiteRetryFor(CrossSiteRetryFenceGate)
+					break
+				}
+			}
 			return
 		}
 		if !candidate.isPromotable() {
