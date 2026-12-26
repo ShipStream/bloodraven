@@ -20,11 +20,16 @@ const ReplayChannelName = "bloodraven_pitr"
 // client gave up, so what it leaves behind is not known until it ends.
 var ErrReplayChannelBusy = errors.New("another session is still changing the replay channel " + ReplayChannelName)
 
-// ErrReplayChannelPresent refuses a replication statement without a channel
-// name on a server that has the replay channel: it would act on that channel
-// too, and a START would let a replay go on that nothing watches.
-var ErrReplayChannelPresent = errors.New("the server has the replay channel " + ReplayChannelName + ", on which a statement without a channel name acts too; " +
+// ErrReplayChannelPresent refuses START REPLICA and CHANGE REPLICATION SOURCE
+// on a server that has the replay channel: without a channel name, a START
+// lets a replay go on that nothing watches.
+var ErrReplayChannelPresent = errors.New("the server has the replay channel " + ReplayChannelName + ", which a START REPLICA would start too; " +
 	"it has to be removed first (" + RemoveReplayChannelStatements + ")")
+
+// ErrReplayChannelOtherServer means that the connection which was to remove
+// the replay channel reached another server than the restore loaded. Nothing
+// was changed there.
+var ErrReplayChannelOtherServer = errors.New("the address now reaches another server than the restore loaded")
 
 // RemoveReplayChannelStatements is how an administrator removes the channel.
 const RemoveReplayChannelStatements = stopReplayChannelStatement + "; " + resetReplayChannelStatement
@@ -37,12 +42,23 @@ type ReplayChannelKeeper interface {
 	// ErrReplayChannelBusy while a session changes the channel, because the
 	// answer would not last.
 	ReplayChannelPresent(ctx context.Context) (bool, error)
-	// RemoveReplayChannel is the function of that name. It can take more
-	// than a minute, so ctx is the only bound.
-	RemoveReplayChannel(ctx context.Context) error
+	// RemoveReplayChannel is the function of that name, on the server with
+	// serverUUID only (ErrReplayChannelOtherServer); "" is any. It can take
+	// more than a minute, so ctx is the only bound.
+	RemoveReplayChannel(ctx context.Context, serverUUID string) error
 }
 
-var _ ReplayChannelKeeper = (*checker)(nil)
+// ReplicationChannelsReader is ShowReplicaStatus that also reports whether
+// the same answer lists the replay channel. The production checker
+// implements it.
+type ReplicationChannelsReader interface {
+	ShowReplicationChannels(ctx context.Context) (own *ReplicaStatus, replay bool, err error)
+}
+
+var (
+	_ ReplayChannelKeeper       = (*checker)(nil)
+	_ ReplicationChannelsReader = (*checker)(nil)
+)
 
 const (
 	replayChannelBusyQuery = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() " +
@@ -58,16 +74,8 @@ const (
 // ReplayChannelPresent reports whether the server has the replay channel,
 // running or not. Without an error, false means that it is absent.
 func ReplayChannelPresent(ctx context.Context, q RowsQuerier) (bool, error) {
-	rows, err := replicaStatusRows(ctx, q)
-	if err != nil {
-		return false, err
-	}
-	for _, row := range rows {
-		if isReplayChannel(row) {
-			return true, nil
-		}
-	}
-	return false, nil
+	_, replay, err := replicationChannels(ctx, q)
+	return replay, err
 }
 
 // RemoveReplayChannel stops the replay channel, removes it with its relay
@@ -121,20 +129,30 @@ func (m *checker) ReplayChannelPresent(ctx context.Context) (bool, error) {
 }
 
 // RemoveReplayChannel runs on the clone pool, which has no read deadline.
-func (m *checker) RemoveReplayChannel(ctx context.Context) error {
+func (m *checker) RemoveReplayChannel(ctx context.Context, serverUUID string) error {
 	conn, err := m.cloneDB.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("connect to remove the replay channel: %w", err)
 	}
 	defer conn.Close()
+	if serverUUID != "" {
+		snap, err := readGTIDSnapshot(ctx, conn)
+		if err != nil {
+			return fmt.Errorf("identify the server to remove the replay channel from: %w", err)
+		}
+		if snap.ServerUUID != serverUUID {
+			return fmt.Errorf("%w: server_uuid %s, not %s", ErrReplayChannelOtherServer, snap.ServerUUID, serverUUID)
+		}
+	}
 	return RemoveReplayChannel(ctx, conn)
 }
 
-// refuseBesideReplayChannel guards every replication statement without a
-// channel name: it returns ErrReplayChannelPresent on a server that has the
-// replay channel, and an error when that cannot be read.
-func refuseBesideReplayChannel(ctx context.Context, q RowsQuerier) error {
-	rows, err := q.QueryContext(ctx, replayChannelStatusQuery)
+// refuseBesideReplayChannel guards START REPLICA and CHANGE REPLICATION
+// SOURCE, on the connection that sends them: it returns
+// ErrReplayChannelPresent on a server that has the replay channel, and an
+// error when that cannot be read.
+func refuseBesideReplayChannel(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, replayChannelStatusQuery)
 	if err == nil {
 		present := rows.Next()
 		err = errors.Join(rows.Err(), rows.Close())
@@ -153,39 +171,27 @@ func noSuchChannel(err error) bool {
 	return errors.As(err, &refused) && refused.Number == noSuchChannelCode
 }
 
-func isReplayChannel(row map[string]sql.NullString) bool {
-	return strings.EqualFold(row["Channel_Name"].String, ReplayChannelName)
-}
-
 // ReplicaChannelStatus is the row of SHOW REPLICA STATUS of the server's
 // replication channel, by column name, nil when it has none. The replay
 // channel is no replication and is skipped.
 func ReplicaChannelStatus(ctx context.Context, q RowsQuerier) (map[string]sql.NullString, error) {
-	rows, err := replicaStatusRows(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		if !isReplayChannel(row) {
-			return row, nil
-		}
-	}
-	return nil, nil
+	own, _, err := replicationChannels(ctx, q)
+	return own, err
 }
 
-// replicaStatusRows returns every row of SHOW REPLICA STATUS by column name,
-// one for each replication channel, the replay channel included.
-func replicaStatusRows(ctx context.Context, q RowsQuerier) ([]map[string]sql.NullString, error) {
+// replicationChannels reads SHOW REPLICA STATUS, which has one row for each
+// channel. own is the first row that is not the replay channel's, by column
+// name, nil when there is none; replay reports whether that channel is listed.
+func replicationChannels(ctx context.Context, q RowsQuerier) (own map[string]sql.NullString, replay bool, err error) {
 	rows, err := q.QueryContext(ctx, "SHOW REPLICA STATUS")
 	if err != nil {
-		return nil, fmt.Errorf("show replica status: %w", err)
+		return nil, false, fmt.Errorf("show replica status: %w", err)
 	}
 	defer rows.Close()
 	cols, err := rows.Columns()
 	if err != nil {
-		return nil, fmt.Errorf("get columns: %w", err)
+		return nil, false, fmt.Errorf("get columns: %w", err)
 	}
-	var out []map[string]sql.NullString
 	for rows.Next() {
 		values := make([]sql.NullString, len(cols))
 		dest := make([]any, len(cols))
@@ -193,17 +199,21 @@ func replicaStatusRows(ctx context.Context, q RowsQuerier) ([]map[string]sql.Nul
 			dest[i] = &values[i]
 		}
 		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("scan replica status: %w", err)
+			return nil, false, fmt.Errorf("scan replica status: %w", err)
 		}
 		row := make(map[string]sql.NullString, len(cols))
 		for i, col := range cols {
 			row[col] = values[i]
 		}
-		out = append(out, row)
+		if strings.EqualFold(row["Channel_Name"].String, ReplayChannelName) {
+			replay = true
+		} else if own == nil {
+			own = row
+		}
 	}
 	// Without this a connection lost half-way reads as "no channel".
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read replica status: %w", err)
+		return nil, false, fmt.Errorf("read replica status: %w", err)
 	}
-	return out, nil
+	return own, replay, nil
 }

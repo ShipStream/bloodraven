@@ -374,7 +374,7 @@ func TestInitRestoreUntunedJobIgnoresUnparsableValue(t *testing.T) {
 	r, c := newReconciler(fg)
 	_, mocks := withFenceRunner(r, c, fg)
 	for _, job := range []*batchv1.Job{{}, nil} {
-		if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", job); err != nil {
+		if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", job); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -383,7 +383,7 @@ func TestInitRestoreUntunedJobIgnoresUnparsableValue(t *testing.T) {
 	}
 	tuned := &batchv1.Job{}
 	tuned.Spec.Template.Spec.Containers = []corev1.Container{{Env: []corev1.EnvVar{{Name: restoreSettingsEnvName, Value: "{}"}}}}
-	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", tuned); err == nil || !strings.Contains(err.Error(), "sync-binlog") {
+	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", tuned); err == nil || !strings.Contains(err.Error(), "sync-binlog") {
 		t.Fatalf("err = %v, want it to name the value", err)
 	}
 }
@@ -1107,7 +1107,7 @@ func TestLoadedInitRestoreJobCountsAsTuned(t *testing.T) {
 	fg.Spec.MysqlConf = mysqlConf{"sync_binlog": "often"}
 	r, c := newReconciler(fg)
 	withFenceRunner(r, c, fg)
-	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", loadedInitRestoreJob(fg)); err == nil || !strings.Contains(err.Error(), "sync-binlog") {
+	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", loadedInitRestoreJob(fg)); err == nil || !strings.Contains(err.Error(), "sync-binlog") {
 		t.Fatalf("err = %v, want it to name the value", err)
 	}
 	fg.Status.Restore.CompletionTime = nil
@@ -1197,13 +1197,13 @@ func TestInitRestoreNeedsTheRedoLogToReadOn(t *testing.T) {
 		t.Fatal("the fixture's Jobs do not differ")
 	}
 	for _, known := range []*batchv1.Job{kept, nil} {
-		if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", known); err == nil {
+		if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", known); err == nil {
 			t.Fatalf("no error without an affirmative ON, Job known: %v", known != nil)
 		}
 	}
 	seed.redoLogErr, seed.redoLogOff, seed.redoLogEnables = nil, true, 0
 	seed.settingsErr = fmt.Errorf("%w: i/o timeout", mysql.ErrRestoreSettingsUnread)
-	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", job); err == nil || seed.redoLogEnables != 0 {
+	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", job); err == nil || seed.redoLogEnables != 0 {
 		t.Fatalf("err = %v, redo log statements %d on a server that was not reached", err, seed.redoLogEnables)
 	}
 }

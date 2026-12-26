@@ -85,17 +85,11 @@ func (m *checker) SetSuperReadOnly(ctx context.Context, on bool) error {
 	return setSuperReadOnly(ctx, m.db, on)
 }
 
-// KillAppConnections ends the replication threads too, which would hold up a
-// clone into this server, but not beside the replay channel: they apply a
-// restore, and killing one fails it.
 func (m *checker) KillAppConnections(ctx context.Context) (int, error) {
-	query := `SELECT id FROM information_schema.processlist
+	rows, err := m.db.QueryContext(ctx,
+		`SELECT id FROM information_schema.processlist
 		 WHERE id != CONNECTION_ID()
-		 AND command NOT IN ('Binlog Dump', 'Binlog Dump GTID')`
-	if refuseBesideReplayChannel(ctx, m.db) != nil {
-		query += ` AND user != 'system user'`
-	}
-	rows, err := m.db.QueryContext(ctx, query)
+		 AND command NOT IN ('Binlog Dump', 'Binlog Dump GTID')`)
 	if err != nil {
 		return 0, fmt.Errorf("list app connections: %w", err)
 	}
@@ -148,10 +142,20 @@ func (m *checker) ShowReplicaStatus(ctx context.Context) (*ReplicaStatus, error)
 	return showReplicaStatus(ctx, m.db)
 }
 
+func (m *checker) ShowReplicationChannels(ctx context.Context) (*ReplicaStatus, bool, error) {
+	own, replay, err := replicationChannels(ctx, m.db)
+	return parseReplicaStatus(own), replay, err
+}
+
 func showReplicaStatus(ctx context.Context, r sqlRunner) (*ReplicaStatus, error) {
-	colMap, err := ReplicaChannelStatus(ctx, r)
-	if err != nil || colMap == nil {
-		return nil, err
+	own, _, err := replicationChannels(ctx, r)
+	return parseReplicaStatus(own), err
+}
+
+// parseReplicaStatus reads a row of SHOW REPLICA STATUS, nil for none.
+func parseReplicaStatus(colMap map[string]sql.NullString) *ReplicaStatus {
+	if colMap == nil {
+		return nil
 	}
 
 	rs := &ReplicaStatus{}
@@ -245,7 +249,7 @@ func showReplicaStatus(ctx context.Context, r sqlRunner) (*ReplicaStatus, error)
 		}
 	}
 
-	return rs, nil
+	return rs
 }
 
 func (m *checker) GetGtidExecuted(ctx context.Context) (string, error) {
@@ -313,14 +317,18 @@ func changeReplicationSourceSQL(opts ReplicationSourceOpts) string {
 }
 
 func (m *checker) StartReplica(ctx context.Context) error {
-	return startReplica(ctx, m.db)
+	conn, err := m.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("start replica: %w", err)
+	}
+	defer conn.Close()
+	return startReplica(ctx, conn)
 }
 
+// startReplicaSQLThread names the server's own channel, so a promotion's
+// drain neither starts a replay channel nor is refused beside one.
 func (m *checker) startReplicaSQLThread(ctx context.Context) error {
-	if err := refuseBesideReplayChannel(ctx, m.db); err != nil {
-		return fmt.Errorf("start replica sql_thread: %w", err)
-	}
-	_, err := m.db.ExecContext(ctx, "START REPLICA SQL_THREAD")
+	_, err := m.db.ExecContext(ctx, "START REPLICA SQL_THREAD FOR CHANNEL ''")
 	if err != nil {
 		return fmt.Errorf("start replica sql_thread: %w", err)
 	}

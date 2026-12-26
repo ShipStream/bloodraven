@@ -88,7 +88,12 @@ failing, MySQL has changed and the rule needs another look.
   other reads go on.
 - `TestPITRNativeReplayChannelRemoval` (`internal/controller`): the operator's
   removal while `STOP REPLICA` waits its minute for the rest of a transaction,
-  also when the operator goes away in between.
+  also when the operator goes away in between. Beside the channel `START
+  REPLICA` and `CHANGE REPLICATION SOURCE` are refused.
+- `TestPITRNativePromotionBesideReplayChannel` (`internal/controller`): a
+  replica with such a channel beside its own, stopped or running, is promoted:
+  writable, with no channel left. A promotion that fails after its `STOP
+  REPLICA` starts replication again.
 - `TestPITRNativeParallelRestoreJob` (`internal/controller`) runs `restore.py`
   with the environment of the rendered Job and the real binary: serial by the
   annotation, parallel, a killed Job with the operator's cleanup and a retry,

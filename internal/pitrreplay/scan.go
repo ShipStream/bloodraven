@@ -334,12 +334,19 @@ var (
 	savepointStatement = regexp.MustCompile(`(?is)^\s*(ROLLBACK\s+TO|(RELEASE\s+)?SAVEPOINT)\b`)
 	// Every mention of an engine has to be followed by InnoDB. That a column
 	// or a comment can also be called engine costs a serial replay at most.
-	engineWord      = regexp.MustCompile(`(?i)\bENGINE\b`)
-	innoDB          = regexp.MustCompile("(?i)^\\s*=?\\s*['\"`]?INNODB\\b")
-	renameOrLike    = regexp.MustCompile(`(?i)\b(RENAME|LIKE)\b`)
-	createSelect    = regexp.MustCompile(`(?is)^\s*CREATE\s+TABLE\b.*\bSTART\s+TRANSACTION\s*$`)
-	rowStatement    = regexp.MustCompile(`(?is)^\s*(INSERT|UPDATE|DELETE|REPLACE|LOAD|WITH|CALL)\b`)
-	createTemporary = regexp.MustCompile(`(?is)^\s*CREATE\s+TEMPORARY\b`)
+	engineWord   = regexp.MustCompile(`(?i)\bENGINE\b`)
+	innoDB       = regexp.MustCompile("(?i)^\\s*=?\\s*['\"`]?INNODB\\b")
+	renameOrLike = regexp.MustCompile(`(?i)\b(RENAME|LIKE)\b`)
+	// What a version comment has in it is executed.
+	versionComment = regexp.MustCompile(`/\*!\d*`)
+	leadingComment = regexp.MustCompile(`(?s)^(\s|/\*.*?\*/|\*/|#[^\n]*(\n|$)|--([^\S\n][^\n]*)?(\n|$))+`)
+	// The statements that a binlog in row format has outside BEGIN.
+	definition = regexp.MustCompile(`(?i)^(CREATE|ALTER|DROP|RENAME|TRUNCATE|GRANT|REVOKE|SET\s+PASSWORD|SET\s+DEFAULT\s+ROLE|ANALYZE|OPTIMIZE|FLUSH)\b`)
+	temporary  = regexp.MustCompile(`(?i)\bTEMPORARY\b`)
+	// CREATE TEMPORARY TABLES is a privilege, which the operator grants to
+	// tenants.
+	privileges   = regexp.MustCompile(`(?i)^(GRANT|REVOKE)\b`)
+	createSelect = regexp.MustCompile(`(?is)^\s*CREATE\s+TABLE\b.*\bSTART\s+TRANSACTION\s*$`)
 	// A statement that starts with these words creates no event, whatever
 	// its columns are called.
 	tableStatement = regexp.MustCompile(`(?is)^\s*(CREATE|ALTER)\s+TABLE\b`)
@@ -363,6 +370,9 @@ func (t *transaction) step(kind replication.EventType, body []byte) error {
 		query, err := queryText(body, t.queryPostHeader)
 		if err != nil {
 			return t.refuse("has an undecodable statement: %w", err)
+		}
+		if code := binary.LittleEndian.Uint16(body[9:]); code != 0 {
+			return t.refuse("has a statement that ended with error %d where it was logged", code)
 		}
 		return t.query(query)
 	case replication.TABLE_MAP_EVENT, replication.ROWS_QUERY_EVENT, replication.PARTIAL_UPDATE_ROWS_EVENT,
@@ -429,6 +439,10 @@ func (t *transaction) query(query []byte) error {
 		return nil
 	}
 	t.data = true
+	// Comments inside the statement stay, because to tell them from strings
+	// takes the sql_mode. The rules below look for words anywhere, or refuse
+	// what does not begin as they expect.
+	query = leadingComment.ReplaceAll(versionComment.ReplaceAll(query, []byte(" ")), nil)
 	for _, at := range engineWord.FindAllIndex(query, -1) {
 		if !innoDB.Match(query[at[1]:]) {
 			return t.refuse("may name an engine other than InnoDB")
@@ -439,8 +453,9 @@ func (t *transaction) query(query []byte) error {
 		// The applier stores a scheduled event as disabled on a replica.
 		return t.refuse("may create or alter a scheduled event")
 	}
-	if createTemporary.Match(query) || rowStatement.Match(query) || t.state == begun && !createSelect.Match(query) {
-		return t.refuse("is not in row format")
+	if t.state == begun && !createSelect.Match(query) || t.state == opened && !definition.Match(query) ||
+		temporary.Match(query) && !privileges.Match(query) {
+		return t.refuse("has a statement that is not in row format, or not one this replay knows")
 	}
 	if t.state == opened {
 		t.state = statement

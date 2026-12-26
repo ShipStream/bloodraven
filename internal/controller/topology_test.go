@@ -110,6 +110,7 @@ type mockMySQL struct {
 	replayChannel         bool
 	replayChannelErr      error
 	replayChannelRemovals int
+	replayChannelServer   string // the server the last removal was for
 	// settingsBesideChannel is set when settings are put back while the
 	// channel is there.
 	settingsBesideChannel bool
@@ -126,9 +127,10 @@ func (m *mockMySQL) ReplayChannelPresent(context.Context) (bool, error) {
 	return m.replayChannel, m.replayChannelErr
 }
 
-func (m *mockMySQL) RemoveReplayChannel(ctx context.Context) error {
+func (m *mockMySQL) RemoveReplayChannel(ctx context.Context, serverUUID string) error {
 	m.mu.Lock()
 	m.replayChannelRemovals++
+	m.replayChannelServer = serverUUID
 	hook := m.onRemoveReplayChannel
 	m.mu.Unlock()
 	if hook != nil {

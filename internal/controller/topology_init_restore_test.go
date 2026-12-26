@@ -145,6 +145,34 @@ func TestPromotion_RefusedForNonSeedDuringInitRestore(t *testing.T) {
 	}
 }
 
+// The one promotion of an unfinished restore: its seed was fenced, and a peer
+// does not answer. The promotion's STOP REPLICA and RESET REPLICA ALL end a
+// replay channel on the seed. That takes nothing from the restore: the replay
+// ends itself on a server that turns read-only, so its Job failed before.
+func TestPromotion_OfTheFencedInitRestoreSeed(t *testing.T) {
+	seed, peer := &mockMySQL{readOnly: false}, &mockMySQL{readOnly: true}
+	tm, _, _ := newTestTopologyManager(seed, peer)
+	tm.SetAutoBootstrapSuppressed(true)
+	tm.SetInitRestoreSeed("dc1")
+	pollN(tm, 2)
+	state := func() (readOnly, stopped, reset bool) {
+		seed.mu.Lock()
+		defer seed.mu.Unlock()
+		return seed.readOnly, seed.stopReplicaCalls > 0, seed.resetReplicaCalls > 0
+	}
+	if _, stopped, reset := state(); stopped || reset {
+		t.Fatal("the writable seed's channels were touched")
+	}
+	seed.mu.Lock()
+	seed.readOnly, seed.superReadOnly = true, true
+	seed.mu.Unlock()
+	peer.setError(errors.New("connection refused"))
+	pollN(tm, 6)
+	if readOnly, stopped, reset := state(); readOnly || !stopped || !reset {
+		t.Fatalf("read-only %v, STOP %v, RESET ALL %v; want the seed promoted", readOnly, stopped, reset)
+	}
+}
+
 // TestPromotion_RefusedBeforeTheInitRestoreSeedIsPublished: in a group
 // created with initFromBackup the pods of the sites do not start together.
 // A site that answers read-only while the others have not answered yet is

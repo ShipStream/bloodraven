@@ -384,11 +384,13 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 		hooks     hooks
 		streams   int
 		failure   string
+		hold      time.Duration // of the applier, 10 s when 0
 	}{
 		{name: "one connection", streams: 1},
 		{name: "encrypted", encrypted: true, hooks: hooks{before: cutBefore(48, 2)}, streams: 3},
 		{name: "lost twice before a large transaction", hooks: hooks{before: cutBefore(48, 2)}, streams: 3},
 		{name: "lost twice before the first large transaction", hooks: hooks{before: cutBefore(47, 2)}, streams: 3},
+		{name: "lost before a long wait", hooks: hooks{before: cutBefore(47, 1)}, streams: 2, hold: 45 * time.Second},
 		{name: "lost inside a large transaction", hooks: hooks{event: cutInside(47)}, streams: 1, failure: "lost inside a transaction"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -407,6 +409,19 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 
 			peak := peakUsage(t, target, "/relay")
 			n := &nativeRun{t: t, target: target, coverage: coverage, budget: budget, hooks: c.hooks}
+			hold := c.hold
+			if hold == 0 {
+				hold = 10 * time.Second
+			} else {
+				was := stalledAfter
+				stalledAfter = 15 * time.Second
+				defer func() { stalledAfter = was }()
+			}
+			files := make(chan string, 2)
+			countFiles := func() {
+				out, err := exec.Command("docker", "exec", target.Name, "sh", "-c", "ls /relay | grep -vc index").CombinedOutput()
+				files <- fmt.Sprintf("%s%v", out, err)
+			}
 			var held atomic.Bool
 			n.hooks.event = func(i int64, raw []byte) error {
 				// The table is there once the first rows are due.
@@ -414,7 +429,9 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 					replaytest.Wait(t, "the table", time.Minute, func() bool {
 						return target.Value("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_NAME = 'b'") == "1"
 					})
-					time.AfterFunc(10*time.Second, lockRow(t, target, "SELECT * FROM f.b FOR UPDATE"))
+					release := lockRow(t, target, "SELECT * FROM f.b FOR UPDATE")
+					time.AfterFunc(hold*2/3, countFiles)
+					time.AfterFunc(hold, func() { countFiles(); release() })
 				}
 				if c.hooks.event != nil {
 					return c.hooks.event(i, raw)
@@ -431,6 +448,18 @@ func TestPITRNativeReplayRelayLog(t *testing.T) {
 			}
 			if got := strings.Count(n.log.String(), "the target asks for the replay"); got != c.streams {
 				t.Errorf("the target was served %d times:\n%s", got, n.log.String())
+			}
+			if c.hold != 0 {
+				// While nothing is executed no relay log file goes away, so
+				// a stream that waits must not begin any.
+				before, after := <-files, <-files
+				t.Logf("relay log files during the wait: %q, %q", before, after)
+				if before != after || !strings.HasSuffix(after, "<nil>") {
+					t.Error("their number grew")
+				}
+				if log := n.log.String(); !strings.Contains(log, "BLOODRAVEN_PITR_PARALLEL_STALLED executed=") || !strings.Contains(log, "Workers: 1 ") {
+					t.Errorf("no word of the standstill:\n%s", log)
+				}
 			}
 			survived(t, target)
 			used := peak()
@@ -517,12 +546,23 @@ func TestPITRNativeReplayCutInside(t *testing.T) {
 				}
 				cancel()
 			}()
+			began := time.Now()
 			outcome, err := n.run(ctx)
+			// Any other failure would say nothing about the rule.
+			if log := n.log.String(); strings.Count(log, "the target asks for the replay") < 2 {
+				t.Fatalf("the target did not come back for the rest: outcome %d, %v\n%s", outcome, err, log)
+			}
+			for wait := time.Now().Add(5 * time.Second); !crashed() && outcome != Replayed && time.Now().Before(wait); {
+				time.Sleep(200 * time.Millisecond) // for the log
+			}
 			if crashed() {
 				t.Log("mysqld crashed")
 				return
 			}
 			if outcome != Replayed {
+				if err == nil || time.Since(began) < 2*time.Minute && !strings.Contains(err.Error(), "the applier stopped") {
+					t.Fatalf("neither a crash nor a standstill: outcome %d, %v\n%s", outcome, err, n.log.String())
+				}
 				t.Logf("the replay did not end: outcome %d, %v; executed %s", outcome, err, target.Executed())
 				return
 			}
@@ -574,6 +614,14 @@ func TestPITRNativeReplayFailures(t *testing.T) {
 	})
 	run("another gtid_executed", func(t *testing.T) {
 		(&nativeRun{t: t, target: target, coverage: coverage, change: func(o *Options) { o.Base = pitrplan.MustParseSet(sidA + ":1") }}).want(ctx, Serial, "gtid_executed is")
+	})
+	run("small relay log files", func(t *testing.T) {
+		defer target.Exec("SET GLOBAL max_binlog_size = 1073741824", "SET GLOBAL max_relay_log_size = 0")
+		for _, setting := range []string{"max_binlog_size = 33554432", "max_relay_log_size = 1048576"} {
+			target.Exec("SET GLOBAL " + setting)
+			(&nativeRun{t: t, target: target, coverage: coverage}).want(ctx, Serial, "max_relay_log_size, or max_binlog_size")
+			target.Exec("SET GLOBAL max_binlog_size = 1073741824")
+		}
 	})
 	run("fenced before", func(t *testing.T) {
 		target.Exec("SET GLOBAL super_read_only = ON")
@@ -756,7 +804,7 @@ func TestPITRNativeReplayKilled(t *testing.T) {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
-				removed <- keeper.RemoveReplayChannel(ctx)
+				removed <- keeper.RemoveReplayChannel(ctx, "")
 			}()
 			for running := true; running; {
 				select {

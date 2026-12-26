@@ -621,6 +621,10 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 		}
 		loaded := loadedInitRestoreJob(live)
 		if loaded == nil {
+			if wait, err := r.settlePreviousInitRestore(ctx, live); wait > 0 || err != nil {
+				*fg = *live
+				return wait, err
+			}
 			return r.createRestoreJob(ctx, fg, target, ready, wait, refuse)
 		}
 		*fg = *live

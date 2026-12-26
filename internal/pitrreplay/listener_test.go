@@ -180,44 +180,90 @@ func TestListenerLimitsUnauthenticatedConnections(t *testing.T) {
 
 // TestListenerStreams goes through the whole dialogue of a replica, and ends
 // it from both sides.
+// dump asks for the stream as a target does that has what testSource's base has.
+func dump(t *testing.T, s *source, addr string, change func([]byte) []byte) *client.Conn {
+	t.Helper()
+	p, err := client.Connect(addr, s.user, s.password, "", func(c *client.Conn) error {
+		c.SetTLSConfig(&tls.Config{InsecureSkipVerify: true})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	for _, q := range []string{"SET NAMES utf8mb4", "SET @master_heartbeat_period = 1000000000, @source_heartbeat_period = 1000000000", "SET @source_binlog_checksum = @@global.binlog_checksum"} {
+		if _, err := p.Execute(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set := append(binary.LittleEndian.AppendUint64(nil, 1), 0xcc, 0xcc, 0xcc, 0xcc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3)
+	for _, v := range []uint64{1, 1, 10} {
+		set = binary.LittleEndian.AppendUint64(set, v)
+	}
+	b := []byte{0, 0, 0, 0, mysql.COM_BINLOG_DUMP_GTID, binlogDumpHeartbeatV2, 0, 9, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0}
+	b = append(binary.LittleEndian.AppendUint32(b, uint32(len(set))), set...)
+	p.ResetSequence()
+	if err := p.WritePacket(change(b)); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestListenerReplacesABlockedStream: a target that comes back over a new
+// connection, while what is written to the old one goes nowhere, does not wait
+// until the old one fails by itself.
+func TestListenerReplacesABlockedStream(t *testing.T) {
+	s := testSource(scanned(t, "", binlogtest.File{ServerID: 101, Txns: rowTxns(sidA, 1, 60, 101, 1<<20)}.MustBytes()), 1<<30)
+	certificate, err := selfSigned()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.listen(0, "9.7.0", certificate); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.close)
+	addr := fmt.Sprintf("127.0.0.1:%d", s.listener.Addr().(*net.TCPAddr).Port)
+	testReplica(t, s, 0) // reports, and gets nothing
+	same := func(b []byte) []byte { return b }
+	dump(t, s, addr, same) // reads nothing
+	var sent int64
+	var since time.Time
+	waitFor(t, "a write that blocks", func() bool {
+		if now := s.progress().sent; now != sent {
+			sent, since = now, time.Now()
+		}
+		return sent > 0 && time.Since(since) > time.Second
+	})
+	if sent == s.plan.transactions {
+		t.Fatal("nothing blocked")
+	}
+	answer := make(chan string, 1)
+	second := dump(t, s, addr, same)
+	go func() {
+		b, err := second.ReadPacket()
+		answer <- fmt.Sprintf("%q, %v", b, err)
+	}()
+	select {
+	case got := <-answer:
+		if !strings.Contains(got, "lost inside a transaction") {
+			t.Fatal(got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the new connection waits for the old one")
+	}
+}
+
 func TestListenerStreams(t *testing.T) {
 	s, addr, log := testListener(t)
 	r := testReplica(t, s, 0)
-	dump := func(change func([]byte) []byte) *client.Conn {
-		t.Helper()
-		p, err := client.Connect(addr, s.user, s.password, "", func(c *client.Conn) error {
-			c.SetTLSConfig(&tls.Config{InsecureSkipVerify: true})
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = p.Close() })
-		for _, q := range []string{"SET NAMES utf8mb4", "SET @master_heartbeat_period = 1000000000, @source_heartbeat_period = 1000000000", "SET @source_binlog_checksum = @@global.binlog_checksum"} {
-			if _, err := p.Execute(q); err != nil {
-				t.Fatal(err)
-			}
-		}
-		set := append(binary.LittleEndian.AppendUint64(nil, 1), 0xcc, 0xcc, 0xcc, 0xcc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3)
-		for _, v := range []uint64{1, 1, 10} {
-			set = binary.LittleEndian.AppendUint64(set, v)
-		}
-		b := []byte{0, 0, 0, 0, mysql.COM_BINLOG_DUMP_GTID, binlogDumpHeartbeatV2, 0, 9, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0}
-		b = append(binary.LittleEndian.AppendUint32(b, uint32(len(set))), set...)
-		p.ResetSequence()
-		if err := p.WritePacket(change(b)); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	first, err := dump(func(b []byte) []byte { return b[:len(b)-3] }).ReadPacket()
+	first, err := dump(t, s, addr, func(b []byte) []byte { return b[:len(b)-3] }).ReadPacket()
 	if err != nil || first[0] != 0xff || !strings.Contains(string(first), "malformed") {
 		t.Fatalf("a cut off request: %q, %v", first, err)
 	}
 	if s.progress().admitted {
 		t.Fatal("a malformed request was admitted")
 	}
-	p := dump(func(b []byte) []byte { return b })
+	p := dump(t, s, addr, func(b []byte) []byte { return b })
 	for len(r.got()) < 5 {
 		b, err := p.ReadPacket()
 		if err != nil || b[0] != 0 {

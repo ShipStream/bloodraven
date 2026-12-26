@@ -2544,12 +2544,14 @@ Planned failovers and maintenance handoffs do not use the promotion's tag and ar
 
 - `status.restore.message` says `the replication channel of the binlog replay is being removed; MySQL first waits up to a minute for a transaction it received only in part`, or `the replication channel of the binlog replay could not be removed`.
 - Warning `RestoreReplayChannelOrphaned`, operator WARN `replay channel without a restore` (`site`, `channel`).
-- A replication statement, reclone, repair or promotion on the site fails with `the server has the replay channel bloodraven_pitr, on which a statement without a channel name acts too; it has to be removed first`.
+- Configuring or starting the site's own replication (after a reclone, a recovery or a repair) fails with `the server has the replay channel bloodraven_pitr, which a START REPLICA would start too; it has to be removed first`.
+- `status.restore` is `Pending` with `the retry waits until site <s> is clean after restore Job <j>: <reason>`: the Job was deleted before the operator had cleaned up after it.
+- The restore Job's log has `BLOODRAVEN_PITR_PARALLEL_STALLED executed=<n> of <n> transactions, and none in the last 10m0s ... Workers: ...`: the replay itself does not move.
 - `gtid-audit.sh` prints `REPLAY CHANNEL` or `ORPHANED REPLAY CHANNEL`.
 
 ### Cause
 
-The Job of an `initFromBackup` restore with `pointInTime` replays the binary logs through this channel and removes it. A Job that is killed cannot. The server then goes on applying what it has received, so the operator removes the channel itself: after the restore's pods have stopped, before it puts the MySQL settings back, before the restore counts as `Succeeded` and before a new restore Job. Without an `initFromBackup` restore in progress it only reports the channel. That takes a channel made by hand, or a clone of a server that had one.
+The Job of an `initFromBackup` restore with `pointInTime` replays the binary logs through this channel and removes it. A Job that is killed cannot. The server then goes on applying what it has received, so the operator removes the channel itself: after the restore's pods have stopped, before it puts the MySQL settings back, before the restore counts as `Succeeded` and before a new restore Job. Without an `initFromBackup` restore in progress it only reports the channel. That takes a channel made by hand, or a clone of a server that had one. A promotion of such a site is not refused: it removes every replication channel, this one included, for which `STOP REPLICA` can take up to a minute longer. The operator sees an orphan on read-only sites only; `gtid-audit.sh` also looks on the active one.
 
 ### Diagnose (read-only)
 
@@ -2561,6 +2563,9 @@ The Job of an `initFromBackup` restore with `pointInTime` replays the binary log
 ### Fix (each change needs approval)
 
 - **A restore is in progress or failed** (`phase` is not `Succeeded`): wait. The removal takes up to a minute, and the operator retries every 15 s. If it keeps failing, restore the operator's connection to the site, or its `REPLICATION_SLAVE_ADMIN`, `RELOAD` and `REPLICATION CLIENT` privileges.
+- **`the operator's MySQL account lacks the REPLICATION CLIENT privilege`** in the message: grant it to the account of `spec.credentials.operatorSecretName`. A restore with `pointInTime` requires it; the operator goes on by itself.
+- **The replay does not move** (`BLOODRAVEN_PITR_PARALLEL_STALLED`, logged once after 10 minutes without a finished transaction): compare its `Workers:` list with `SHOW PROCESSLIST` on the target. A worker that builds an index or changes many rows is only slow: wait, but check that the Job's `activeDeadlineSeconds` (`spec.backup.activeDeadlineSeconds`, 2 hours by default) leaves enough time, because the Job is stopped then. If every busy worker waits for another one (`Waiting for preceding transaction to commit`) and nothing changes for several minutes, the replay hangs. Nothing ends it before the deadline: delete the Job, let the operator remove the channel, empty the target and retry, with the annotation `bloodraven.shipstream.io/pitr-replay-mode=serial`.
+- **The removal does not finish** (the message stays for more than 5 minutes, and the operator can reach the site): `STOP REPLICA` waits for a transaction that a worker is still applying. Look at it with `SELECT WORKER_ID, APPLYING_TRANSACTION, APPLYING_TRANSACTION_START_APPLY_TIMESTAMP, LAST_ERROR_MESSAGE FROM performance_schema.replication_applier_status_by_worker WHERE CHANNEL_NAME = 'bloodraven_pitr'` and `SHOW PROCESSLIST`. A long `ALTER TABLE` or a large transaction that makes progress ends by itself. If nothing moves, the data of this attempt is of no use anyway: empty the target (delete the group's MySQL pods and PVCs together, only while the restore never succeeded) and delete the failed Job, as after any failed bootstrap restore. The new server has no channel.
 - **Orphaned** (Event `RestoreReplayChannelOrphaned`): once the user has confirmed that nobody replays binary logs into this server on purpose, run on that site exactly these two statements, with the channel name:
 
   ```sql
@@ -2568,7 +2573,7 @@ The Job of an `initFromBackup` restore with `pointInTime` replays the binary log
   RESET REPLICA ALL FOR CHANNEL 'bloodraven_pitr';
   ```
 
-  The first can take a minute. The operator logs `orphaned replay channel is gone` within a minute.
+  The first can take a minute. The operator then logs `orphaned replay channel is gone`.
 - A failed parallel replay is retried like any failed bootstrap restore. To retry with the serial replay, annotate the group with `bloodraven.shipstream.io/pitr-replay-mode=serial` before the failed Job is deleted.
 
 ### What NOT to do

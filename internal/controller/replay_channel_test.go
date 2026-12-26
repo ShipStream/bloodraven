@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -35,6 +36,28 @@ func setReplayChannel(m *mockMySQL, removal func(context.Context) error) {
 	m.replayChannel, m.onRemoveReplayChannel = true, removal
 }
 
+// replayFixture is initSettingsFixtureWith for a restore with pointInTime,
+// which alone can leave a replay channel.
+func replayFixture(t *testing.T, prepare func(*TopologyManager, *mockMySQL)) (*MysqlFailoverGroupReconciler, client.Client, *mockMySQL, *batchv1.Job) {
+	t.Helper()
+	SetOperatorImageDefaults("bloodraven:test", "bloodraven")
+	t.Cleanup(func() { SetOperatorImageDefaults("", "") })
+	r, c, seed, job := initSettingsFixtureWith(t, prepare)
+	fg := fetchGroup(t, c, "lion")
+	fg.Spec.InitFromBackup.PointInTime = &v1beta1.PointInTimeSpec{StopTime: stopAt(outcomeStop), ArchiveProfileName: addSourceArchiveProfile(fg)}
+	bindings := fg.Status.PITRArchiveBindings
+	if err := c.Update(context.Background(), fg); err != nil {
+		t.Fatal(err)
+	}
+	fg.Status.PITRArchiveBindings = bindings
+	if err := c.Status().Update(context.Background(), fg); err != nil {
+		t.Fatal(err)
+	}
+	return r, c, seed, job
+}
+
+func noPreparation(*TopologyManager, *mockMySQL) {}
+
 func replayChannelState(m *mockMySQL) (present bool, removals int, settingsBeside bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -45,7 +68,7 @@ func replayChannelState(m *mockMySQL) (present bool, removals int, settingsBesid
 // get its settings back.
 func TestInitRestoreRemovesReplayChannelBeforeItSucceeds(t *testing.T) {
 	for _, deleted := range []bool{false, true} {
-		r, c, seed, job := initSettingsFixture(t)
+		r, c, seed, job := replayFixture(t, noPreparation)
 		setReplayChannel(seed, func(context.Context) error { return errors.New("access denied") })
 		endRestoreJob(t, c, job, batchv1.JobComplete)
 		rs, wait := stepInitRestore(t, r, c)
@@ -70,7 +93,7 @@ func TestInitRestoreRemovesReplayChannelBeforeItSucceeds(t *testing.T) {
 }
 
 func TestInitRestoreRetryRemovesReplayChannelFirst(t *testing.T) {
-	r, c, seed, job := initSettingsFixture(t)
+	r, c, seed, job := replayFixture(t, noPreparation)
 	setReplayChannel(seed, func(context.Context) error { return errors.New("access denied") })
 	endRestoreJob(t, c, job, batchv1.JobFailed)
 	stepInitRestore(t, r, c)
@@ -100,6 +123,139 @@ func TestInitRestoreRetryRemovesReplayChannelFirst(t *testing.T) {
 	}
 }
 
+// The record of an attempt whose Job was deleted is all that names the
+// server to clean, so it stays until that is done, whether or not the new Job
+// could be built, and across an operator restart.
+func TestInitRestoreRetryKeepsTheRecordUntilTheTargetIsClean(t *testing.T) {
+	ctx := context.Background()
+	uuidChecker := func(tm *TopologyManager, seed *mockMySQL) {
+		tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: seed, uuid: func() (string, error) { return "server-a", nil }}
+	}
+	r, c, seed, job := replayFixture(t, uuidChecker)
+	down := fmt.Errorf("%w: connection refused", mysql.ErrRestoreSettingsUnread)
+	setReplayChannel(seed, nil)
+	seed.replayChannelErr = down
+	fg := fetchGroup(t, c, "lion")
+	for i := range fg.Status.PITRArchiveBindings {
+		b := &fg.Status.PITRArchiveBindings[i]
+		b.State, b.Reason = v1beta1.PITRArchiveBindingRefused, v1beta1.PITRArchiveBindingReasonKeyMismatch
+	}
+	if err := c.Status().Update(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	endRestoreJob(t, c, job, batchv1.JobFailed)
+	stepInitRestore(t, r, c)
+	if err := c.Delete(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	waits := func(when string) {
+		t.Helper()
+		rs, wait := stepInitRestore(t, r, c)
+		if rs.Phase != v1beta1.BackupPhasePending || wait == 0 || rs.JobName != job.Name || rs.JobUID != string(job.UID) ||
+			rs.TargetSite != "iad" || rs.TargetServerUUID != "server-a" || !strings.Contains(rs.Message, reasonNoAnswer) {
+			t.Fatalf("%s: %+v, wait %v", when, rs, wait)
+		}
+	}
+	waits("the server is down")
+	waits("still down")
+
+	r = restartedGroupReconciler(c)
+	tm, mocks := withFenceRunner(r, c, fetchGroup(t, c, "lion"))
+	seed = mocks["iad"]
+	uuidChecker(tm, seed)
+	setReplayChannel(seed, nil)
+	seed.replayChannelErr = down
+	waits("after an operator restart")
+
+	seed.replayChannelErr = nil
+	rs, _ := stepInitRestore(t, r, c)
+	if present, removals, beside := replayChannelState(seed); present || beside || removals != 1 || seed.replayChannelServer != "server-a" || len(seed.settingsWanted) != 1 {
+		t.Fatalf("channel %v, %d removals on %q, settings put back beside it %v, %d times", present, removals, seed.replayChannelServer, beside, len(seed.settingsWanted))
+	}
+	if rs.Phase != v1beta1.BackupPhasePending || rs.JobName != "" || !strings.Contains(rs.Message, string(v1beta1.PITRArchiveBindingReasonKeyMismatch)) {
+		t.Fatalf("the retry waits for its archive: %+v", rs)
+	}
+}
+
+// Nothing is left to clean on another server, and the retry goes on there.
+func TestInitRestoreRetryLeavesAnotherServerAlone(t *testing.T) {
+	var server atomic.Value
+	server.Store("server-a")
+	r, c, seed, job := replayFixture(t, func(tm *TopologyManager, seed *mockMySQL) {
+		tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: seed, uuid: func() (string, error) { return server.Load().(string), nil }}
+	})
+	setReplayChannel(seed, func(context.Context) error { return mysql.ErrReplayChannelOtherServer })
+	endRestoreJob(t, c, job, batchv1.JobFailed)
+	stepInitRestore(t, r, c)
+	if seed.replayChannelServer != "server-a" {
+		t.Fatalf("the removal was for server %q", seed.replayChannelServer)
+	}
+	if err := c.Delete(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	server.Store("server-b")
+	setReplayChannel(seed, nil)
+	seed.mu.Lock()
+	seed.replayChannel, seed.replayChannelRemovals = false, 0
+	seed.mu.Unlock()
+	rs, _ := stepInitRestore(t, r, c)
+	if _, removals, _ := replayChannelState(seed); removals != 0 || rs.Phase != v1beta1.BackupPhaseRunning || rs.TargetServerUUID != "server-b" {
+		t.Fatalf("%d removals, restore = %+v", removals, rs)
+	}
+	// Each Job, with pointInTime or without, checks which server it reaches.
+	retried, _ := restoreJobExists(t, c, job.Name)
+	for uuid, job := range map[string]*batchv1.Job{"server-a": job, "server-b": retried} {
+		if got := envMap(job.Spec.Template.Spec.Containers[0].Env)["BLOODRAVEN_RESTORE_TARGET_SERVER_UUID"]; got != uuid {
+			t.Fatalf("the Job for %s was told %q", uuid, got)
+		}
+	}
+}
+
+// Without pointInTime no Job ever makes the channel, so nothing asks for it,
+// and the account needs no privilege for that.
+func TestRestoreWithoutPointInTimeNeverReadsTheReplayChannel(t *testing.T) {
+	r, c, seed, job := initSettingsFixtureWith(t, func(_ *TopologyManager, seed *mockMySQL) {
+		seed.replayChannel, seed.replayChannelErr = true, &mysqldriver.MySQLError{Number: 1227}
+	})
+	endRestoreJob(t, c, job, batchv1.JobComplete)
+	rs, _ := stepInitRestore(t, r, c)
+	if _, removals, _ := replayChannelState(seed); removals != 0 || rs.Phase != v1beta1.BackupPhaseSucceeded {
+		t.Fatalf("%d removals, restore = %+v", removals, rs)
+	}
+}
+
+func TestReplayChannelReasonNamesThePrivilege(t *testing.T) {
+	refused := func(n uint16) error { return &mysqldriver.MySQLError{Number: n, Message: "denied"} }
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("%w: %w", mysql.ErrRestoreSettingsUnread, refused(1227)), reasonNoReplicationClient},
+		{fmt.Errorf("%w: %w", mysql.ErrRestoreSettingsUnread, refused(1142)), reasonNoReplicationClient},
+		{fmt.Errorf("%w: %w", mysql.ErrRestoreSettingsUnread, refused(1040)), reasonNoAnswer},
+		// STOP REPLICA needs another privilege.
+		{refused(1227), reasonReplayChannel},
+	} {
+		if got := replayChannelReason(tc.err); got != tc.want {
+			t.Errorf("%v: %q, want %q", tc.err, got, tc.want)
+		}
+	}
+
+	r, c, _, job := replayFixture(t, noPreparation)
+	endRestoreJob(t, c, job, batchv1.JobFailed)
+	stepInitRestore(t, r, c)
+	if err := c.Delete(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	r = restartedGroupReconciler(c)
+	_, mocks := withFenceRunner(r, c, fetchGroup(t, c, "lion"))
+	seed := mocks["iad"]
+	seed.replayChannelErr = refused(1227)
+	if rs, _ := stepInitRestore(t, r, c); rs.Phase != v1beta1.BackupPhasePending || !strings.Contains(rs.Message, "REPLICATION CLIENT") {
+		t.Fatalf("restore = %+v", rs)
+	}
+}
+
 // retryCleanup makes the cleanup due again.
 func retryCleanup(r *MysqlFailoverGroupReconciler, fg *v1beta1.MysqlFailoverGroup) {
 	r.initRestoreCleanupMu.Lock()
@@ -114,7 +270,7 @@ func retryCleanup(r *MysqlFailoverGroupReconciler, fg *v1beta1.MysqlFailoverGrou
 // tells about it.
 func TestFailedInitRestoreIsCleanedUpUntilConfirmed(t *testing.T) {
 	ctx := context.Background()
-	r, c, seed, job := initSettingsFixture(t)
+	r, c, seed, job := replayFixture(t, noPreparation)
 	setReplayChannel(seed, func(context.Context) error { return errors.New("access denied") })
 	endRestoreJob(t, c, job, batchv1.JobFailed)
 	failed, _ := stepInitRestore(t, r, c)
@@ -161,7 +317,7 @@ func TestFailedInitRestoreIsCleanedUpUntilConfirmed(t *testing.T) {
 // While a pod of the restore may still run, a removal would not last.
 func TestFailedInitRestoreCleanupWaitsForThePods(t *testing.T) {
 	ctx := context.Background()
-	r, c, seed, job := initSettingsFixture(t)
+	r, c, seed, job := replayFixture(t, noPreparation)
 	setReplayChannel(seed, nil)
 	pod := jobPodFor(job, "restore-pod", corev1.PodRunning, job.Labels)
 	if err := c.Create(ctx, pod); err != nil {
@@ -189,7 +345,7 @@ func TestFailedInitRestoreCleanupWaitsForThePods(t *testing.T) {
 func TestFailedInitRestoreCleanupLeavesAnotherServerAlone(t *testing.T) {
 	var server atomic.Value
 	server.Store("server-a")
-	r, c, seed, job := initSettingsFixtureWith(t, func(tm *TopologyManager, seed *mockMySQL) {
+	r, c, seed, job := replayFixture(t, func(tm *TopologyManager, seed *mockMySQL) {
 		tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: seed, uuid: func() (string, error) { return server.Load().(string), nil }}
 	})
 	setReplayChannel(seed, nil)
@@ -219,6 +375,10 @@ func TestFailedInitRestoreCleanupHoldsNothingUp(t *testing.T) {
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: fg.Namespace, UID: "job"},
 		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}}}
 	if err := c.Create(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	live.Spec.InitFromBackup.PointInTime = &v1beta1.PointInTimeSpec{StopTime: stopAt(outcomeStop)}
+	if err := c.Update(ctx, live); err != nil {
 		t.Fatal(err)
 	}
 	live.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseFailed, JobName: "restore", JobUID: "job", TargetSite: "iad", CompletionTime: ptrTime(time.Now())}
@@ -259,7 +419,7 @@ func TestEnsureReplayChannelRemoved(t *testing.T) {
 
 	t.Run("absent", func(t *testing.T) {
 		tm, mocks := fenceTopologyManager(fg)
-		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", grace); err != nil {
+		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); err != nil {
 			t.Fatal(err)
 		}
 		if _, removals, _ := replayChannelState(mocks["iad"]); removals != 0 {
@@ -269,11 +429,11 @@ func TestEnsureReplayChannelRemoved(t *testing.T) {
 	t.Run("unreadable and busy", func(t *testing.T) {
 		tm, mocks := fenceTopologyManager(fg)
 		mocks["iad"].replayChannelErr = errors.New("connection refused")
-		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", grace); err == nil || !errors.Is(err, mysql.ErrRestoreSettingsUnread) {
+		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); err == nil || !errors.Is(err, mysql.ErrRestoreSettingsUnread) {
 			t.Fatalf("err = %v", err)
 		}
 		mocks["iad"].replayChannelErr = mysql.ErrReplayChannelBusy
-		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", grace); !errors.Is(err, errReplayChannelRemoving) {
+		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); !errors.Is(err, errReplayChannelRemoving) {
 			t.Fatalf("err = %v", err)
 		}
 		if _, removals, _ := replayChannelState(mocks["iad"]); removals != 0 {
@@ -285,7 +445,7 @@ func TestEnsureReplayChannelRemoved(t *testing.T) {
 		release := make(chan struct{})
 		setReplayChannel(mocks["iad"], func(context.Context) error { <-release; return nil })
 		for range 3 {
-			if err := tm.EnsureReplayChannelRemoved(ctx, "iad", grace); !errors.Is(err, errReplayChannelRemoving) {
+			if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); !errors.Is(err, errReplayChannelRemoving) {
 				t.Fatalf("err = %v", err)
 			}
 			// The STOP may read as done while the RESET is still to come.
@@ -295,7 +455,7 @@ func TestEnsureReplayChannelRemoved(t *testing.T) {
 		}
 		close(release)
 		tm.joinWork()
-		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", grace); err != nil {
+		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); err != nil {
 			t.Fatal(err)
 		}
 		if _, removals, _ := replayChannelState(mocks["iad"]); removals != 1 {
@@ -315,7 +475,7 @@ func TestEnsureReplayChannelRemoved(t *testing.T) {
 		})
 		short, cancel := context.WithTimeout(ctx, grace)
 		defer cancel()
-		if err := tm.EnsureReplayChannelRemoved(short, "iad", time.Minute); !errors.Is(err, context.DeadlineExceeded) {
+		if err := tm.EnsureReplayChannelRemoved(short, "iad", "", time.Minute); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v", err)
 		}
 		close(release)
@@ -327,13 +487,13 @@ func TestEnsureReplayChannelRemoved(t *testing.T) {
 	t.Run("a retired manager", func(t *testing.T) {
 		tm, mocks := fenceTopologyManager(fg)
 		setReplayChannel(mocks["iad"], never)
-		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", grace); !errors.Is(err, errReplayChannelRemoving) {
+		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); !errors.Is(err, errReplayChannelRemoving) {
 			t.Fatalf("err = %v", err)
 		}
 		tm.retire()
 		tm.abortRestoreWork()
 		tm.joinWork()
-		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", grace); err == nil || errors.Is(err, errReplayChannelRemoving) {
+		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); err == nil || errors.Is(err, errReplayChannelRemoving) {
 			t.Fatalf("err = %v, want a refusal", err)
 		}
 		if _, removals, _ := replayChannelState(mocks["iad"]); removals != 1 {
@@ -342,43 +502,63 @@ func TestEnsureReplayChannelRemoved(t *testing.T) {
 	})
 }
 
-// Status reads skip the channel, so one Event tells about an orphan. A
-// restore in flight owns the channel.
+// channelsMockMySQL is a mockMySQL whose SHOW REPLICA STATUS tells about the
+// replay channel, as the production checker's does.
+type channelsMockMySQL struct {
+	*mockMySQL
+	reads int
+}
+
+func (m *channelsMockMySQL) ShowReplicationChannels(ctx context.Context) (*mysql.ReplicaStatus, bool, error) {
+	m.reads++
+	if m.replayChannelErr != nil {
+		return nil, false, m.replayChannelErr
+	}
+	rs, err := m.ShowReplicaStatus(ctx)
+	return rs, m.replayChannel, err
+}
+
+func (m *channelsMockMySQL) ReplayChannelPresent(context.Context) (bool, error) {
+	panic("the poll asks the server again")
+}
+
+// Status reads skip the channel, so one Event tells about an orphan, from
+// the read the poll does anyway. A restore in flight owns the channel.
 func TestReplayChannelOrphanEvent(t *testing.T) {
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
-	seed, peer := &mockMySQL{}, &mockMySQL{readOnly: true}
-	tm := NewTopologyManagerWithClock(testTopologyConfig(), []mysql.Checker{seed, peer}, NewFailoverController(testLogger()), nil, nil,
+	peer := &channelsMockMySQL{mockMySQL: &mockMySQL{readOnly: true, replicaStatusVal: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true}}}
+	tm := NewTopologyManagerWithClock(testTopologyConfig(), []mysql.Checker{&mockMySQL{}, peer}, NewFailoverController(testLogger()), nil, nil,
 		BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), clk)
 	rec := record.NewFakeRecorder(20)
 	tm.SetAttemptEvents(rec, &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Name: "lion", Namespace: "ns"}})
-	probe := func(want int, why string) {
+	for range 3 {
+		tm.Poll(context.Background())
+	}
+	poll := func(want int, why string) {
 		t.Helper()
-		clk.Advance(replayChannelProbeInterval)
-		tm.startReplayChannelProbes(context.Background())
-		tm.detachedWork.Wait()
-		if got := drainEventsMatching(rec, v1beta1.EventRestoreReplayChannelOrphaned); got != want {
-			t.Fatalf("%s: %d Events, want %d", why, got, want)
+		reads := peer.reads
+		tm.Poll(context.Background())
+		if got := drainEventsMatching(rec, v1beta1.EventRestoreReplayChannelOrphaned); got != want || peer.reads != reads+1 {
+			t.Fatalf("%s: %d Events, want %d, from %d reads", why, got, want, peer.reads-reads)
 		}
 	}
-	probe(0, "no channel")
-	setReplayChannel(seed, nil)
+	poll(0, "no channel")
+	peer.replayChannel = true
 	tm.SetAutoBootstrapSuppressed(true)
-	probe(0, "during a restore")
+	poll(0, "during a restore")
 	tm.SetAutoBootstrapSuppressed(false)
-	probe(1, "an orphan")
-	probe(0, "the same orphan")
-	seed.mu.Lock()
-	seed.replayChannelErr = &mysqldriver.MySQLError{Number: 1040}
-	seed.mu.Unlock()
-	probe(0, "unreadable")
-	seed.mu.Lock()
-	seed.replayChannelErr, seed.replayChannel = nil, false
-	seed.mu.Unlock()
-	probe(0, "gone")
-	setReplayChannel(seed, nil)
-	probe(1, "another orphan")
-	if _, removals, _ := replayChannelState(seed); removals != 0 {
-		t.Fatal("the probe removed a channel")
+	poll(1, "an orphan")
+	poll(0, "the same orphan")
+	peer.replayChannelErr = &mysqldriver.MySQLError{Number: 1040}
+	poll(0, "unreadable")
+	peer.replayChannelErr = nil
+	poll(0, "readable again")
+	peer.replayChannel = false
+	poll(0, "gone")
+	peer.replayChannel = true
+	poll(1, "another orphan")
+	if _, removals, _ := replayChannelState(peer.mockMySQL); removals != 0 {
+		t.Fatal("the poll removed a channel")
 	}
 }
 
@@ -536,7 +716,7 @@ func TestFailedInitRestoreCleanupResetsRedoCapacity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var server atomic.Value
 			server.Store("server-a")
-			r, c, seed, job := initSettingsFixtureWith(t, func(tm *TopologyManager, seed *mockMySQL) {
+			r, c, seed, job := replayFixture(t, func(tm *TopologyManager, seed *mockMySQL) {
 				tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: seed, uuid: func() (string, error) { return server.Load().(string), nil }}
 			})
 			endRestoreJob(t, c, job, batchv1.JobFailed)

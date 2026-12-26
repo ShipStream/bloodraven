@@ -27,6 +27,8 @@ def popen(cmd, **kw):
     log.append('tool@%d/%d' % (S.vars['sync_binlog'], S.vars['innodb_flush_log_at_trx_commit']))
     return REAL_POPEN(cmd, **kw)
 g['subprocess'].Popen = popen
+# Sessions of the model name themselves; from then on they are all on one server.
+g['setUUID'] = lambda uuid: setattr(ServerSession, 'uuid', property(lambda s: uuid, lambda s, v: None))
 model_sql = ServerSession.run_sql
 def run_sql(self, sql, args=None):
     if os.path.exists(STATE + '/executed'): S.executed = open(STATE + '/executed').read()
@@ -87,6 +89,7 @@ func TestRestoreScriptParallelReplay(t *testing.T) {
 		term              string // the failure's termination message; "" = success
 		out               string
 		toolMustNotRun    bool
+		onlyLog           bool // an empty log means that nothing was changed
 	}{
 		{name: "replayed", tool: toolReplays, log: untilReplay + " | " + putBack + " | " + proof, vars: "1/1/100"},
 		{name: "without a settings document the boot is proven all the same", tool: toolReplays, noSettings: true,
@@ -137,16 +140,16 @@ func TestRestoreScriptParallelReplay(t *testing.T) {
 		{name: "a setting is missing: serial", env: map[string]string{"POD_IP": ""}, vars: "1/1/100", toolMustNotRun: true, out: `BLOODRAVEN_PITR_SERIAL reason="POD_IP is not set"`},
 		{name: "the tool cannot be started: serial", env: map[string]string{"BLOODRAVEN_PITR_REPLAY_TOOL": "/nonexistent/bloodraven"},
 			log: untilReplay + " | replay@0/2 | " + putBack + " | " + proof, vars: "1/1/100", toolMustNotRun: true, out: `BLOODRAVEN_PITR_SERIAL reason="cannot start pitr-replay: `},
-		{name: "unreadable channels before the load: serial", hooks: "S.refuse['SHOW REPLICA']=1", vars: "1/1/100", toolMustNotRun: true,
-			out: `BLOODRAVEN_PITR_SERIAL reason="cannot read the target's replication channels: Access denied`},
+		{name: "unreadable channels fail before the load", hooks: "S.refuse['SHOW REPLICA']=1", vars: "1/1/100", toolMustNotRun: true, onlyLog: true,
+			term: failed + "cannot read the target's replication channels, which needs REPLICATION CLIENT; nothing was loaded: Access denied"},
 		{name: "an account that could not remove the channel: serial", hooks: "S.refuse['RESET REPLICA']=1", vars: "1/1/100", toolMustNotRun: true,
 			out: `BLOODRAVEN_PITR_SERIAL reason="this account cannot remove a replication channel: Access denied`},
 		{name: "a channel from before fails before the load", hooks: "open(STATE + '/channel', 'w').close()",
-			log: "", vars: "1/1/100", toolMustNotRun: true, term: failed + "the target has the replication channel bloodraven_pitr of an earlier restore; nothing was loaded"},
+			vars: "1/1/100", toolMustNotRun: true, onlyLog: true, term: failed + "the target has the replication channel bloodraven_pitr of an earlier restore; nothing was loaded"},
 		{name: "a channel that has already filled the target is named first", hooks: "open(STATE + '/channel', 'w').close(); open(STATE + '/executed', 'w').write(cov['lineage'])",
-			log: "", vars: "1/1/100", toolMustNotRun: true, term: failed + "the target has the replication channel bloodraven_pitr of an earlier restore; nothing was loaded"},
+			vars: "1/1/100", toolMustNotRun: true, onlyLog: true, term: failed + "the target has the replication channel bloodraven_pitr of an earlier restore; nothing was loaded"},
 		{name: "a channel from before fails a serial restore too", hooks: "open(STATE + '/channel', 'w').close()", env: map[string]string{"BLOODRAVEN_PITR_REPLAY_MODE": "serial"},
-			log: "", vars: "1/1/100", toolMustNotRun: true, term: failed + "the target has the replication channel"},
+			vars: "1/1/100", toolMustNotRun: true, onlyLog: true, term: failed + "the target has the replication channel"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := map[string]string{"HOOKS": tc.hooks}
@@ -158,7 +161,7 @@ func TestRestoreScriptParallelReplay(t *testing.T) {
 			if (err != nil) != (tc.term != "") || !strings.HasPrefix(term, tc.term) {
 				t.Fatalf("err=%v term=%q, want %q: %s", err, term, tc.term, out)
 			}
-			if (tc.log != "" || strings.HasSuffix(tc.term, "nothing was loaded")) && !strings.Contains(out, "LOG="+tc.log+"\n") {
+			if (tc.log != "" || tc.onlyLog) && !strings.Contains(out, "LOG="+tc.log+"\n") {
 				t.Errorf("order:\n%s\nwant %s", out, tc.log)
 			}
 			if !strings.Contains(out, "VARS="+tc.vars+"\n") {
@@ -175,6 +178,49 @@ func TestRestoreScriptParallelReplay(t *testing.T) {
 			}
 			if tc.vars == "0/2/4096" && strings.Contains(out, "BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK\n") {
 				t.Errorf("claimed to have put back what is left: %s", out)
+			}
+		})
+	}
+}
+
+// BLOODRAVEN_RESTORE_TARGET_SERVER_UUID names the server the operator created
+// the Job for. A restore that reaches another one, before the load or after
+// it, stops there.
+func TestRestoreScriptTargetServer(t *testing.T) {
+	const (
+		name     = "os.environ['BLOODRAVEN_RESTORE_TARGET_SERVER_UUID'] = TARGET.upper(); "
+		replaced = "load = mysqlsh.globals.util.load_dump\ndef other(*a):\n    load(*a)\n    g['setUUID'](A)\nmysqlsh.globals.util.load_dump = other\n"
+		other    = "BLOODRAVEN_RESTORE_TARGET_REPLACED: the target is the server aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa, not eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee, which this Job was created for; "
+		unread   = "BLOODRAVEN_RESTORE_TARGET_REPLACED: cannot confirm that the target is the server eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+	)
+	for _, tc := range []struct {
+		name, hooks, term string
+		log               string // "-" = nothing was changed
+		env               map[string]string
+		noReplay          bool
+	}{
+		{name: "the same server", hooks: name},
+		{name: "the same server, without a replay", hooks: name, noReplay: true},
+		{name: "another server before the load", hooks: name + "g['setUUID'](A)", term: other + "nothing was loaded", log: "-"},
+		{name: "another server without a replay", hooks: name + "g['setUUID'](A)", noReplay: true, term: other + "nothing was loaded", log: "-"},
+		{name: "the server is asked before its channels", hooks: name + "g['setUUID'](A); open(STATE + '/channel', 'w').close()", term: other, log: "-"},
+		{name: "it does not say", hooks: name + "S.refuse['SELECT @@server_uuid'] = 1", term: unread, log: "-"},
+		{name: "another server after the load", hooks: name + "\n" + replaced, term: other + "nothing was replayed", log: "load@100"},
+		{name: "another server after the load, serial", hooks: name + "\n" + replaced, env: map[string]string{"BLOODRAVEN_PITR_REPLAY_MODE": "serial"}, term: other + "nothing was replayed", log: "load@100"},
+		{name: "an operator that names none", hooks: "g['setUUID']('99999999-9999-9999-9999-999999999999')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{"HOOKS": tc.hooks}
+			maps.Copy(env, tc.env)
+			if tc.noReplay { // the operator then sets no replay mode either
+				env["HOOKS"], env["BLOODRAVEN_PITR_REPLAY_MODE"] = "del os.environ['BLOODRAVEN_PITR_MODE']; "+tc.hooks, ""
+			}
+			out, term, _, err := runParallelScript(t, toolReplays, env)
+			if (err != nil) != (tc.term != "") || !strings.HasPrefix(term, tc.term) {
+				t.Fatalf("err=%v term=%q, want %q: %s", err, term, tc.term, out)
+			}
+			if tc.log != "" && !strings.Contains(out, "LOG="+strings.TrimPrefix(tc.log, "-")+"\n") {
+				t.Errorf("want LOG=%s:\n%s", tc.log, out)
 			}
 		})
 	}

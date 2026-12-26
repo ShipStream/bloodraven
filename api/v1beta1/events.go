@@ -912,10 +912,10 @@ const (
 	EventRestoreSettingsNotRestored = "RestoreSettingsNotRestored"
 	// A site has the replication channel `bloodraven_pitr`, through which an
 	// `initFromBackup` restore replays archived binary logs, but no such
-	// restore is in progress. The operator refuses to start, stop, reset or
-	// change replication on the site while the channel is there, so neither
-	// a promotion nor a repair of replication can run on it. The message has
-	// the statements that remove it.
+	// restore is in progress. The operator does not start replication on the
+	// site or change its source while the channel is there, so a repair of
+	// replication waits. A promotion of the site is not held up, and removes
+	// the channel. The message has the statements that remove it.
 	EventRestoreReplayChannelOrphaned = "RestoreReplayChannelOrphaned"
 	// Failed to build restore Job spec, or the `backupRef` backup could
 	// not be held for the restore (it is being deleted, or was replaced by

@@ -141,7 +141,7 @@ func TestRemoveReplayChannel(t *testing.T) {
 			}
 			c := scriptedChecker(s.scriptedServer)
 			defer c.Close()
-			err := c.RemoveReplayChannel(context.Background())
+			err := c.RemoveReplayChannel(context.Background(), "")
 			if tc.err == "" && err != nil || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
 				t.Fatalf("err = %v, want %q", err, tc.err)
 			}
@@ -179,20 +179,18 @@ func TestReplicaStatusSkipsReplayChannel(t *testing.T) {
 	}
 }
 
-// Without a channel name these act on every channel: a START would let an
-// orphaned replay go on.
-func TestReplicationStatementsAreRefusedBesideReplayChannel(t *testing.T) {
+// Without a channel name a START would let an orphaned replay go on. The
+// look for the channel and the statement run on one connection: another one
+// may reach another server.
+func TestStartAndChangeAreRefusedBesideReplayChannel(t *testing.T) {
 	ctx := context.Background()
-	calls := map[string]func(*checker) error{
-		"STOP REPLICA":              func(c *checker) error { return c.StopReplica(ctx) },
+	for stmt, call := range map[string]func(*checker) error{
 		"START REPLICA":             func(c *checker) error { return c.StartReplica(ctx) },
-		"RESET REPLICA ALL":         func(c *checker) error { return c.ResetReplicaAll(ctx) },
 		"CHANGE REPLICATION SOURCE": func(c *checker) error { return c.ChangeReplicationSource(ctx, ReplicationSourceOpts{Host: "pdx"}) },
-		"STOP REPLICA ":             func(c *checker) error { return c.Promote(ctx) },
-		"START REPLICA SQL_THREAD":  func(c *checker) error { return c.startReplicaSQLThread(ctx) },
-		"STOP REPLICA IO_THREAD":    func(c *checker) error { return c.StopReplicaIOThread(ctx) },
-	}
-	for stmt, call := range calls {
+	} {
+		changes := func(s *channelServer) []string {
+			return slices.DeleteFunc(s.changes(), func(q string) bool { return q == SetSessionSQLModeStatement })
+		}
 		s := newChannelServer("", ReplayChannelName)
 		c := scriptedChecker(s.scriptedServer)
 		if err := call(c); !errors.Is(err, ErrReplayChannelPresent) || !strings.Contains(err.Error(), RemoveReplayChannelStatements) {
@@ -207,8 +205,27 @@ func TestReplicationStatementsAreRefusedBesideReplayChannel(t *testing.T) {
 		if err := call(c); err == nil || errors.Is(err, ErrReplayChannelPresent) {
 			t.Errorf("%s with an unreadable channel: err = %v", stmt, err)
 		}
-		if got := slices.DeleteFunc(s.changes(), func(q string) bool { return q == SetSessionSQLModeStatement }); len(got) != 0 {
+		if got := changes(s); len(got) != 0 {
 			t.Errorf("%s: sent %q", stmt, got)
+		}
+		c.Close()
+
+		// The connection breaks after the look. The pool would send the
+		// statement on a new one.
+		s = newChannelServer("")
+		s.fail = func(q string) error {
+			if strings.HasPrefix(q, stmt) {
+				return driver.ErrBadConn
+			}
+			return nil
+		}
+		c = scriptedChecker(s.scriptedServer)
+		if err := call(c); err == nil {
+			t.Errorf("%s on a broken connection: no error", stmt)
+		}
+		log := s.statements()
+		if got := changes(s); len(got) != 1 || connOf(t, log, got[0]) != connOf(t, log, replayChannelStatusQuery) {
+			t.Errorf("%s on a broken connection: sent %q", stmt, got)
 		}
 		c.Close()
 
@@ -217,41 +234,98 @@ func TestReplicationStatementsAreRefusedBesideReplayChannel(t *testing.T) {
 		if err := call(c); err != nil {
 			t.Errorf("%s without the channel: %v", stmt, err)
 		}
-		if got := s.changes(); !slices.ContainsFunc(got, func(q string) bool { return strings.HasPrefix(q, strings.TrimSpace(stmt)) }) {
+		if got := changes(s); len(got) != 1 || !strings.HasPrefix(got[0], stmt) {
 			t.Errorf("%s without the channel: sent %q", stmt, got)
 		}
 		c.Close()
 	}
 }
 
-func TestKillAppConnectionsSparesTheReplay(t *testing.T) {
-	for _, tc := range []struct {
-		channels []string
-		readErr  bool
-		spares   bool
+// What a promotion sends removes an orphan with the replication it ends, so
+// none of it looks for one, and an orphan never costs a group its primary.
+func TestPromotionStatementsIgnoreReplayChannel(t *testing.T) {
+	ctx := context.Background()
+	kill := func(c *checker) error { _, err := c.KillAppConnections(ctx); return err }
+	for name, tc := range map[string]struct {
+		call func(*checker) error
+		want []string
 	}{
-		{channels: []string{""}},
-		{channels: []string{"", ReplayChannelName}, spares: true},
-		{channels: []string{""}, readErr: true, spares: true},
+		"StopReplica":           {func(c *checker) error { return c.StopReplica(ctx) }, []string{"STOP REPLICA"}},
+		"ResetReplicaAll":       {func(c *checker) error { return c.ResetReplicaAll(ctx) }, []string{"RESET REPLICA ALL"}},
+		"Promote":               {func(c *checker) error { return c.Promote(ctx) }, []string{"STOP REPLICA", "RESET REPLICA ALL", "SET GLOBAL read_only = 0"}},
+		"StopReplicaIOThread":   {func(c *checker) error { return c.StopReplicaIOThread(ctx) }, []string{"STOP REPLICA IO_THREAD"}},
+		"startReplicaSQLThread": {func(c *checker) error { return c.startReplicaSQLThread(ctx) }, []string{"START REPLICA SQL_THREAD FOR CHANNEL ''"}},
+		"KillAppConnections":    {kill, []string{"KILL 1"}},
 	} {
-		s := newChannelServer(tc.channels...)
-		if tc.readErr {
-			s.fail = func(q string) error {
-				if q == replayChannelStatusQuery {
-					return errors.New("invalid connection")
-				}
-				return nil
-			}
-		}
+		s := newChannelServer("", ReplayChannelName)
 		c := scriptedChecker(s.scriptedServer)
-		if _, err := c.KillAppConnections(context.Background()); err != nil {
-			t.Fatal(err)
+		if err := tc.call(c); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 		c.Close()
-		log := s.statements()
-		i := slices.IndexFunc(log, func(st scriptedStmt) bool { return strings.Contains(st.stmt, "information_schema.processlist") })
-		if i < 0 || strings.Contains(log[i].stmt, "user != 'system user'") != tc.spares {
-			t.Errorf("%q, unreadable %v: spares the replication threads: %v", tc.channels, tc.readErr, !tc.spares)
+		if got := s.changes(); !slices.Equal(got, tc.want) {
+			t.Errorf("%s sent %q, want %q", name, got, tc.want)
+		}
+		if slices.ContainsFunc(s.statements(), func(st scriptedStmt) bool {
+			return strings.HasPrefix(st.stmt, "SHOW") || strings.Contains(st.stmt, "system user")
+		}) {
+			t.Errorf("%s looked for the channel: %v", name, s.statements())
+		}
+	}
+}
+
+// One answer tells about both.
+func TestShowReplicationChannels(t *testing.T) {
+	for _, tc := range []struct {
+		channels    []string
+		own, replay bool
+	}{
+		{nil, false, false},
+		{[]string{""}, true, false},
+		{[]string{ReplayChannelName}, false, true},
+		{[]string{ReplayChannelName, ""}, true, true},
+	} {
+		s := newChannelServer(tc.channels...)
+		c := scriptedChecker(s.scriptedServer)
+		rs, replay, err := c.ShowReplicationChannels(context.Background())
+		if err != nil || (rs != nil) != tc.own || replay != tc.replay || len(s.statements()) != 1 {
+			t.Errorf("%q: %+v, %v, %v after %d statements", tc.channels, rs, replay, err, len(s.statements()))
+		}
+		c.Close()
+	}
+}
+
+// The address may reach another server by the time the removal runs. Its
+// channel is not the restore's to remove.
+func TestRemoveReplayChannelOnlyFromTheRecordedServer(t *testing.T) {
+	const identity = "SELECT @@server_uuid, @@global.gtid_executed"
+	for _, tc := range []struct {
+		name, want string
+		err        error
+		removed    bool
+	}{
+		{name: "the recorded server", want: "server-a", removed: true},
+		{name: "none recorded", removed: true},
+		{name: "another server", want: "server-b", err: ErrReplayChannelOtherServer},
+	} {
+		s := newChannelServer(ReplayChannelName)
+		channels := s.answer
+		s.answer = func(q string) driver.Rows {
+			if q == identity {
+				return &valueRows{cols: []string{"u", "g"}, rows: [][]driver.Value{{"server-a", ""}}}
+			}
+			return channels(q)
+		}
+		c := scriptedChecker(s.scriptedServer)
+		if err := c.RemoveReplayChannel(context.Background(), tc.want); !errors.Is(err, tc.err) {
+			t.Errorf("%s: err = %v, want %v", tc.name, err, tc.err)
+		}
+		c.Close()
+		if got := len(s.changes()) != 0; got != tc.removed {
+			t.Errorf("%s: sent %q", tc.name, s.changes())
+		}
+		if log := s.statements(); tc.want != "" && tc.removed && connOf(t, log, identity) != connOf(t, log, stopReplayChannelStatement) {
+			t.Errorf("%s: identified on another connection than the one that removed it", tc.name)
 		}
 	}
 }
@@ -267,13 +341,13 @@ func TestRemoveReplayChannelRunsOnTheClonePool(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if err := c.RemoveReplayChannel(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	if err := c.RemoveReplayChannel(ctx, ""); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want it to wait for the clone pool's connection", err)
 	}
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RemoveReplayChannel(context.Background()); err != nil {
+	if err := c.RemoveReplayChannel(context.Background(), ""); err != nil {
 		t.Fatal(err)
 	}
 }

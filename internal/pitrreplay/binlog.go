@@ -255,6 +255,9 @@ func decodeGTIDSet(data []byte) (pitrplan.Set, error) {
 	tagged := head[7] == 1
 	var count uint64
 	if tagged {
+		if head[0] != 1 {
+			return nil, fmt.Errorf("unknown GTID set format %d", head[0])
+		}
 		count = binary.LittleEndian.Uint64(append(append([]byte(nil), head[1:7]...), 0, 0))
 	} else {
 		count = binary.LittleEndian.Uint64(head)

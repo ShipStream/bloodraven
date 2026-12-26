@@ -128,6 +128,7 @@ type facts struct {
 	version          string
 	workers          string
 	maxPacket        int64
+	relayFile        int64 // bytes after which it begins a new one by itself
 	heartbeatSeconds float64
 }
 
@@ -172,11 +173,14 @@ func (t *target) examine(ctx context.Context, tolerate bool) (facts, error) {
 	}
 	v, err := t.values(ctx, "@@GLOBAL.server_id", "@@GLOBAL.version", "@@GLOBAL.replica_parallel_workers",
 		"@@GLOBAL.replica_max_allowed_packet", "@@GLOBAL.replica_net_timeout", filterCount,
-		"(SELECT COUNT(*) FROM performance_schema.replication_connection_configuration)")
+		"(SELECT COUNT(*) FROM performance_schema.replication_connection_configuration)",
+		"IF(@@GLOBAL.max_relay_log_size=0, @@GLOBAL.max_binlog_size, @@GLOBAL.max_relay_log_size)",
+		// Not every version has the variable.
+		"(SELECT COUNT(*) FROM performance_schema.global_variables WHERE VARIABLE_NAME='replica_parallel_type' AND VARIABLE_VALUE<>'LOGICAL_CLOCK')")
 	if err != nil {
 		return f, err
 	}
-	var numbers [7]int64
+	var numbers [9]int64
 	for i, s := range v {
 		if i == 1 {
 			continue
@@ -186,10 +190,13 @@ func (t *target) examine(ctx context.Context, tolerate bool) (facts, error) {
 		}
 	}
 	f.serverID, f.version, f.workers, f.maxPacket = uint32(numbers[0]), v[1], v[2], numbers[3] //nolint:gosec // a server_id
+	f.relayFile = numbers[7]
 	f.heartbeatSeconds = min(5, float64(numbers[4])/2)
 	switch {
 	case numbers[2] < 2:
 		return f, fmt.Errorf("replica_parallel_workers is %s", f.workers)
+	case numbers[8] != 0:
+		return f, errors.New("replica_parallel_type is not LOGICAL_CLOCK: transactions could overtake what they depend on")
 	case numbers[5] != 0 && !tolerate:
 		return f, errFilters
 	case numbers[6] != 0:
@@ -365,6 +372,16 @@ func (t *target) workerError(ctx context.Context) string {
 		"WHERE CHANNEL_NAME='"+channel+"' AND LAST_ERROR_NUMBER<>0 ORDER BY LAST_ERROR_TIMESTAMP LIMIT 1)")
 	if err != nil {
 		return ""
+	}
+	return v[0]
+}
+
+// workers says what the applier's workers are doing.
+func (t *target) workers(ctx context.Context) string {
+	v, err := t.values(ctx, "(SELECT COALESCE(GROUP_CONCAT(CONCAT(w.WORKER_ID, ' ', IF(w.APPLYING_TRANSACTION='', 'idle', w.APPLYING_TRANSACTION), ' (', COALESCE(t.PROCESSLIST_STATE, 'no state'), ')') "+
+		"ORDER BY w.WORKER_ID SEPARATOR ', '), 'none') FROM performance_schema.replication_applier_status_by_worker w LEFT JOIN performance_schema.threads t USING (THREAD_ID) WHERE w.CHANNEL_NAME='"+channel+"')")
+	if err != nil {
+		return "unreadable: " + err.Error()
 	}
 	return v[0]
 }

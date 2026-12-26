@@ -791,6 +791,22 @@ def _verify_pitr_plan(session, cov):
         _fail("PITRCoverageInvalid: cannot check the plan with the server's GTID functions: {}".format(e))
 
 
+def _verify_target_server(session, outcome):
+    """The session is on the server the operator created this Job for. Another
+    one, a new data directory say, is one nobody cleans up after this Job. An
+    operator that does not name it renders no variable."""
+    want = os.environ.get("BLOODRAVEN_RESTORE_TARGET_SERVER_UUID", "").strip().lower()
+    if not want:
+        return
+    try:
+        row = session.run_sql("SELECT @@server_uuid").fetch_one()
+        uuid = "" if row is None or row[0] is None else str(row[0]).strip().lower()
+    except Exception as e:  # noqa: BLE001
+        _fail("BLOODRAVEN_RESTORE_TARGET_REPLACED: cannot confirm that the target is the server {} this Job was created for ({}); {}".format(want, e, outcome))
+    if uuid != want:
+        _fail("BLOODRAVEN_RESTORE_TARGET_REPLACED: the target is the server {}, not {}, which this Job was created for; {}".format(uuid or "unknown", want, outcome))
+
+
 def _target_local_gtids(session, cov):
     """The target's own history before the load (F004). A fresh restore
     target may already hold transactions it executed itself: the image's
@@ -1100,15 +1116,13 @@ def _replay_channel_present(session):
 
 def _refuse_replay_channel(session):
     """Before the load. The operator removes such a channel before it creates
-    the Job; one that is there now can change the target at any time. Returns
-    why the replay cannot use a channel, or None."""
+    the Job; one that is there now can change the target at any time."""
     try:
         present = _replay_channel_present(session)
     except Exception as e:  # noqa: BLE001
-        return "cannot read the target's replication channels: {}".format(e)
+        _fail("BLOODRAVEN_PITR_FAILED: cannot read the target's replication channels, which needs REPLICATION CLIENT; nothing was loaded: {}".format(e))
     if present:
         _fail("BLOODRAVEN_PITR_FAILED: the target has the replication channel {} of an earlier restore; nothing was loaded".format(_REPLAY_CHANNEL))
-    return None
 
 
 def _cannot_remove_channel(session):
@@ -2002,13 +2016,14 @@ def main():
     mysqlsh.globals.shell.connect(conn)
 
     session = mysqlsh.globals.session
+    _verify_target_server(session, "nothing was loaded")
     # Set only for initFromBackup, the one restore that ever creates the
     # channel. It comes first: with the channel there, what the target holds
     # is not final, and emptying it would not help.
     replay_mode = os.environ.get("BLOODRAVEN_PITR_REPLAY_MODE", "").strip()
     serial_reason = None
     if replay_mode:
-        serial_reason = _refuse_replay_channel(session)
+        _refuse_replay_channel(session)
         if replay_mode != "parallel":
             serial_reason = "the replay mode is {}".format(replay_mode)
     local = ""
@@ -2031,6 +2046,7 @@ def main():
             settings.finish()
         else:
             check = _open_check_session(conn, "prove the loaded baseline (R2)")
+            _verify_target_server(check, "nothing was replayed")
             base = _verify_pitr_baseline(check, coverage, local)
             _print_pitr_findings(coverage)
             if coverage["segments"]:

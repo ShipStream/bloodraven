@@ -16,9 +16,10 @@ import (
 )
 
 // The replay channel a restore left runs like a healthy replica's. Status
-// reads must not take it for one, and nothing may promote the server or start
-// its replication while it is there.
-func TestReplayChannelIsNoReplicaAndBlocksPromotion(t *testing.T) {
+// reads must not take it for one, and nothing may start the server's
+// replication while it is there. A promotion goes through and removes it: an
+// orphan must not cost a group its primary.
+func TestReplayChannelIsNoReplicaAndDoesNotBlockPromotion(t *testing.T) {
 	const gtid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10"
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	for _, tc := range []struct {
@@ -59,20 +60,14 @@ func TestReplayChannelIsNoReplicaAndBlocksPromotion(t *testing.T) {
 				t.Fatalf("snapshot = %+v, want replicating %v", snap.Sites, tc.wantReplicate)
 			}
 
-			_, err := controller.NewFailoverController(logger).Execute(ctx, checker, nil, "peer")
-			if !errors.Is(err, mysql.ErrReplayChannelPresent) {
-				t.Fatalf("promotion: err = %v", err)
+			if err := checker.StartReplica(ctx); !errors.Is(err, mysql.ErrReplayChannelPresent) {
+				t.Fatalf("start replication: err = %v", err)
 			}
-			if st := site.State(); !st.ReadOnly || !st.SuperReadOnly || !st.ReplayChannel || st.Configured != tc.channel {
-				t.Fatalf("the refused promotion changed the server: %+v", st)
-			}
-
-			site.Mutate(func(s *testutil.FakeReplicaState) { s.ReplayChannel = false })
 			if _, err := controller.NewFailoverController(logger).Execute(ctx, checker, nil, "peer"); err != nil {
-				t.Fatalf("promotion without the channel: %v", err)
+				t.Fatalf("promotion: %v", err)
 			}
-			if site.State().ReadOnly {
-				t.Fatal("not promoted")
+			if st := site.State(); st.ReadOnly || st.SuperReadOnly || st.ReplayChannel || st.Configured {
+				t.Fatalf("after the promotion: %+v", st)
 			}
 		})
 	}

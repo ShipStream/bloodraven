@@ -176,7 +176,7 @@ func serveAll(t *testing.T, s *source, r *replica, have pitrplan.Set) error {
 	defer cancel(nil)
 	end := errors.New("test is over")
 	result := make(chan error, 1)
-	go func() { result <- s.serve(ctx, have, time.Second, r.write) }()
+	go func() { result <- s.serve(ctx, have, time.Second, r.write, func() {}) }()
 	for {
 		select {
 		case err := <-result:
@@ -269,7 +269,7 @@ func TestStreamResumes(t *testing.T) {
 				t.Errorf("%s after %d: %v", c.have, c.sent, err)
 			}
 			// It stays refused.
-			if err := s.serve(context.Background(), s.base, 0, r.write); err == nil {
+			if err := s.serve(context.Background(), s.base, 0, r.write, func() {}); err == nil {
 				t.Errorf("%s: a second try was served", c.have)
 			}
 			continue
@@ -282,7 +282,7 @@ func TestStreamResumes(t *testing.T) {
 		}
 	}
 	s := testSource(p, 16<<20)
-	if err := s.serve(context.Background(), pitrplan.Set{}, 0, testReplica(t, s, 0).write); err == nil || !strings.Contains(err.Error(), "lacks some") {
+	if err := s.serve(context.Background(), pitrplan.Set{}, 0, testReplica(t, s, 0).write, func() {}); err == nil || !strings.Contains(err.Error(), "lacks some") {
 		t.Errorf("a target without its own transactions: %v", err)
 	}
 }
@@ -437,7 +437,7 @@ func TestStreamEndsWhenCutInsideATransaction(t *testing.T) {
 	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := s.serve(ctx, s.base.Union(pitrplan.MustParseSet(sidA+":1-5")), time.Second, r.write)
+	err := s.serve(ctx, s.base.Union(pitrplan.MustParseSet(sidA+":1-5")), time.Second, r.write, func() {})
 	for _, want := range []string{"lost inside a transaction", "Empty the target and retry", "bloodraven.shipstream.io/pitr-replay-mode: serial"} {
 		if err == nil || s.progress().err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%v, want %q", err, want)
@@ -517,7 +517,7 @@ func TestStreamHeartbeats(t *testing.T) {
 	r.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
-	go func() { result <- s.serve(ctx, s.base, 20*time.Millisecond, r.write) }()
+	go func() { result <- s.serve(ctx, s.base, 20*time.Millisecond, r.write, func() {}) }()
 	beats := func(n int) func() bool {
 		return func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.beats >= n }
 	}
@@ -534,12 +534,136 @@ func TestStreamHeartbeats(t *testing.T) {
 	<-result
 }
 
+// TestStreamWaitsAfterAReconnect: a stream that has to wait before its first
+// transaction gives the target one position. Every Rotate is a relay log file
+// that stays until something is executed, when there may be no room for it.
+func TestStreamWaitsAfterAReconnect(t *testing.T) {
+	const budget = 16 << 20
+	data := binlogtest.File{ServerID: 101, Txns: rowTxns(sidA, 1, 12, 101, 3<<20)}.MustBytes()
+	small := binlogtest.File{ServerID: 101, Txns: rowTxns(sidA, 1, 6, 101, 100)}.MustBytes()
+	for name, c := range map[string]struct {
+		data []byte
+		done bool // everything arrived before the connection was lost
+	}{"at a closed gate": {data, false}, "with everything received": {small, true}} {
+		t.Run(name, func(t *testing.T) {
+			s := testSource(scanned(t, "", c.data), budget)
+			r := testReplica(t, s, 0)
+			r.mu.Lock()
+			r.hold = true
+			r.mu.Unlock()
+			for range 2 {
+				have := s.base
+				for _, g := range r.got() {
+					have = have.Union(pitrplan.MustParseSet(g))
+				}
+				r.mu.Lock()
+				rotates := len(r.names)
+				r.beats = 0
+				r.mu.Unlock()
+				reconnect := !have.Equal(s.base)
+				ctx, cancel := context.WithCancelCause(context.Background())
+				result := make(chan error, 1)
+				go func() { result <- s.serve(ctx, have, 10*time.Millisecond, r.write, func() {}) }()
+				waitFor(t, "heartbeats", func() bool {
+					p := s.progress()
+					r.mu.Lock()
+					defer r.mu.Unlock()
+					return r.beats >= 20 && (p.waiting || p.done)
+				})
+				if p := s.progress(); p.done != c.done {
+					t.Fatalf("done is %v", p.done)
+				}
+				r.mu.Lock()
+				rotates = len(r.names) - rotates
+				r.mu.Unlock()
+				if reconnect && rotates != 1 {
+					t.Errorf("%d Rotates while it waited", rotates)
+				}
+				cancel(&connectionError{errors.New("cut by the test")})
+				<-result
+			}
+			r.mu.Lock()
+			r.hold = false
+			r.mu.Unlock()
+			have := s.base
+			for _, g := range r.got() {
+				have = have.Union(pitrplan.MustParseSet(g))
+			}
+			if err := serveAll(t, s, r, have); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(r.got()); int64(got) != s.plan.transactions {
+				t.Errorf("%d transactions arrived", got)
+			}
+			if r.largest > budget {
+				t.Errorf("the relay log grew to %d bytes", r.largest)
+			}
+		})
+	}
+}
+
+// TestFirstBoundaryNeedsRoom: the relay log file that a new stream begins
+// starts with a set that can be large.
+func TestFirstBoundaryNeedsRoom(t *testing.T) {
+	const budget, size = 16 << 20, 3 << 20
+	s := testSource(scanned(t, "", binlogtest.File{ServerID: 101, Txns: rowTxns(sidA, 1, 2, 101, size)}.MustBytes()), budget)
+	s.overhead, s.sent = 2<<20, 1
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan replication.EventType, 100)
+	result := make(chan error, 1)
+	go func() {
+		result <- s.serve(ctx, s.base.Union(pitrplan.MustParseSet(sidA+":1")), 0, func(b []byte) error {
+			events <- replication.EventType(b[headroom:][kindOffset])
+			return nil
+		}, func() {})
+	}()
+	waitFor(t, "the stream", func() bool { return s.progress().admitted })
+	// The first transaction is not executed yet, so there is something to
+	// wait for.
+	space := int64(budget - s.plan.size(2) - relayReserve - s.overhead + 1)
+	s.observe(observation{at: time.Now(), space: space})
+	select {
+	case kind := <-events:
+		t.Fatalf("%s with too little room", kind)
+	case <-time.After(300 * time.Millisecond):
+	}
+	s.observe(observation{at: time.Now(), space: space - 1})
+	waitFor(t, "the transaction", func() bool { return s.progress().done })
+	cancel()
+	<-result
+}
+
+// TestAdmissionEndsWithTheDeadline: the replay that did not start in time is
+// repeated serially, so the target must not get a stream just after.
+func TestAdmissionEndsWithTheDeadline(t *testing.T) {
+	s := testSource(scanned(t, "", binlogtest.File{ServerID: 101, Txns: rowTxns(sidA, 1, 5, 101, 10)}.MustBytes()), 16<<20)
+	r := testReplica(t, s, 0)
+	s.expect(time.Now().Add(-time.Millisecond))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.serve(ctx, s.base, time.Second, r.write, func() {}); !errors.Is(err, errRefused) || s.progress().admitted || !s.refuse() {
+		t.Fatalf("a stream after the deadline: %v", err)
+	}
+	// It is for the first stream only.
+	s = testSource(s.plan, 16<<20)
+	r = testReplica(t, s, 0)
+	s.expect(time.Now().Add(time.Minute))
+	if err := serveAll(t, s, r, s.base); err != nil {
+		t.Fatal(err)
+	}
+	s.expect(time.Now().Add(-time.Millisecond))
+	if err := serveAll(t, s, r, s.base.Union(s.plan.gtids)); err != nil {
+		t.Fatalf("a reconnect after the deadline: %v", err)
+	}
+}
+
 func TestStreamDrainEndsAtATransaction(t *testing.T) {
 	s := testSource(scanned(t, "", binlogtest.File{ServerID: 101, Txns: rowTxns(sidA, 1, 200, 101, 10)}.MustBytes()), 16<<20)
 	r := testReplica(t, s, 0)
 	r.slow = 2 * time.Millisecond
 	result := make(chan error, 1)
-	go func() { result <- s.serve(context.Background(), s.base, time.Second, r.write) }()
+	go func() { result <- s.serve(context.Background(), s.base, time.Second, r.write, func() {}) }()
 	waitFor(t, "some transactions", func() bool { return len(r.got()) > 3 })
 	s.drain(10 * time.Second)
 	if err := <-result; !errors.Is(err, errDraining) {
@@ -548,7 +672,7 @@ func TestStreamDrainEndsAtATransaction(t *testing.T) {
 	if r.open != "" || len(r.gtids) >= 200 || s.progress().err != nil {
 		t.Fatalf("ended inside %q after %d transactions: %v", r.open, len(r.gtids), s.progress().err)
 	}
-	if err := s.serve(context.Background(), s.base, 0, r.write); !errors.Is(err, errRefused) {
+	if err := s.serve(context.Background(), s.base, 0, r.write, func() {}); !errors.Is(err, errRefused) {
 		t.Fatalf("a stream after the drain: %v", err)
 	}
 }
@@ -561,7 +685,7 @@ func TestOneStreamAtATime(t *testing.T) {
 	s.closed = false
 	r := testReplica(t, s, 0)
 	first := make(chan error, 1)
-	go func() { first <- s.serve(context.Background(), s.base, time.Second, r.write) }()
+	go func() { first <- s.serve(context.Background(), s.base, time.Second, r.write, func() {}) }()
 	waitFor(t, "the first stream", func() bool { return s.progress().done })
 	if s.refuse() {
 		t.Fatal("refused after a stream was started")

@@ -465,7 +465,7 @@ func newSettingsNative(t *testing.T, flags ...string) *settingsNative {
 // operatorPutsBack is the operator's part, through the real checker.
 func (n *settingsNative) operatorPutsBack() error {
 	ctx := context.Background()
-	if err := n.r.ensureInitRestoreSettings(ctx, n.fg, "iad", n.job); err != nil {
+	if err := n.r.ensureInitRestoreSettings(ctx, n.fg, "iad", "", n.job); err != nil {
 		return err
 	}
 	return n.r.Runner.ResetRedoLogCapacity(ctx, client.ObjectKeyFromObject(n.fg), "iad", raisedRedoLogCapacity(n.fg, "iad", n.job))

@@ -246,7 +246,7 @@ func TestChangeReplicationSourcePinsSQLMode(t *testing.T) {
 		log := srv.statements()
 		id := connOf(t, log, "STOP REPLICA")
 		want := []string{
-			replayChannelStatusQuery, "STOP REPLICA",
+			"STOP REPLICA",
 			SetSessionSQLModeStatement, replayChannelStatusQuery, changeReplicationSourceSQL(opts),
 			replayChannelStatusQuery, "START REPLICA",
 		}

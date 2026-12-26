@@ -201,6 +201,14 @@ func parallelWorkload(t *testing.T, s *replaytest.Server) {
 				"INSERT INTO parts VALUES (1, 1), (2, 20)", "ALTER TABLE parts TRUNCATE PARTITION a", "RENAME TABLE parts TO renamed", "CREATE TABLE gone (id INT)", "INSERT INTO gone VALUES (1)", "DROP TABLE gone",
 				"TRUNCATE TABLE app.copy_of", "CREATE DATABASE brief", "DROP DATABASE brief", "ALTER DATABASE other COLLATE utf8mb4_0900_ai_ci",
 				"INSERT INTO app.event (event, v) VALUES (2, 2)"},
+			// What an application does every day must not cost the parallel
+			// replay. Temporary tables are not in a binlog in row format.
+			{"USE app", "CREATE TEMPORARY TABLE scratch SELECT id, amount FROM orders LIMIT 50", "INSERT INTO scratch VALUES (0, 1)",
+				"INSERT INTO audit (what) SELECT CONCAT('scratch ', id) FROM scratch", "DROP TEMPORARY TABLE scratch", "DROP TEMPORARY TABLE IF EXISTS scratch, never",
+				"CREATE TEMPORARY TABLE left_over (id INT) ENGINE=MEMORY", "START TRANSACTION", "INSERT INTO left_over VALUES (1)", "INSERT INTO audit (what) SELECT id FROM left_over",
+				"DROP TEMPORARY TABLE IF EXISTS never", "COMMIT"},
+			{"USE app", "/* migration=42 */ CREATE TABLE commented (id INT)", "-- a line\nALTER TABLE commented /* inside */ ADD COLUMN v INT", "ANALYZE TABLE orders", "OPTIMIZE TABLE flat",
+				"SET PASSWORD FOR 'app'@'%' = 'secret-2'", "GRANT CREATE TEMPORARY TABLES ON app.* TO 'app'@'%'", "FLUSH TABLES"},
 		} {
 			s.Exec(group...)
 			time.Sleep(300 * time.Millisecond)

@@ -292,13 +292,10 @@ func (h *handler) dump(data []byte) error {
 		}
 		cancel(&connectionError{err})
 	}()
-	// A write that blocks ends with the connection only.
-	stop := context.AfterFunc(ctx, func() { _ = h.raw.Close() })
-	defer stop()
 	err = h.s.serve(ctx, have, h.heartbeat, func(event []byte) error {
 		event[headroom-1] = 0 // OK
 		return h.conn.WritePacket(event)
-	})
+	}, func() { _ = h.raw.Close() })
 	h.s.logf("the stream ended: %v", err)
 	var broken *connectionError
 	if errors.As(err, &broken) || errors.Is(err, errDraining) || errors.Is(err, errReplaced) {

@@ -34,9 +34,6 @@ const (
 	replayChannelRemoveTimeout = 10 * time.Minute
 	// replayChannelRemoveGrace is how long a reconcile waits for it.
 	replayChannelRemoveGrace = 3 * time.Second
-	// replayChannelProbeInterval is how often the poll looks for a channel
-	// that no restore owns.
-	replayChannelProbeInterval = time.Minute
 )
 
 // errReplayChannelRemoving means the channel's removal still runs, which is
@@ -51,8 +48,10 @@ func restoreWorkRunning(err error) bool {
 
 // EnsureReplayChannelRemoved returns nil once site has no replay channel. It
 // starts removing one, one attempt at a time, waits for grace at most and
-// returns errReplayChannelRemoving while the removal runs.
-func (tm *TopologyManager) EnsureReplayChannelRemoved(ctx context.Context, site string, grace time.Duration) error {
+// returns errReplayChannelRemoving while the removal runs. serverUUID is the
+// server the restore loaded, the only one a channel is removed from, "" when
+// that is not recorded.
+func (tm *TopologyManager) EnsureReplayChannelRemoved(ctx context.Context, site, serverUUID string, grace time.Duration) error {
 	s := tm.getSite(site)
 	if s == nil {
 		return fmt.Errorf("unknown site %q", site)
@@ -78,7 +77,7 @@ func (tm *TopologyManager) EnsureReplayChannelRemoved(ctx context.Context, site 
 	}
 	done, err := tm.startRestoreWork(&tm.replayChannelRemoval, replayChannelRemoveTimeout, errReplayChannelRemoving, func(ctx context.Context) error {
 		start := time.Now()
-		err := k.RemoveReplayChannel(ctx)
+		err := k.RemoveReplayChannel(ctx, serverUUID)
 		switch {
 		case err == nil:
 			tm.logger.Warn("removed the replay channel a restore left", "site", site, "channel", mysql.ReplayChannelName, "duration", time.Since(start).String())
@@ -95,12 +94,12 @@ func (tm *TopologyManager) EnsureReplayChannelRemoved(ctx context.Context, site 
 
 // EnsureReplayChannelRemoved is the TopologyManager method on the group's
 // running manager.
-func (r *TopologyManagerRunner) EnsureReplayChannelRemoved(ctx context.Context, nn types.NamespacedName, site string, grace time.Duration) error {
+func (r *TopologyManagerRunner) EnsureReplayChannelRemoved(ctx context.Context, nn types.NamespacedName, site, serverUUID string, grace time.Duration) error {
 	tm, err := r.restoreFenceManager(nn)
 	if err != nil {
 		return err
 	}
-	return tm.EnsureReplayChannelRemoved(ctx, site, grace)
+	return tm.EnsureReplayChannelRemoved(ctx, site, serverUUID, grace)
 }
 
 // startRestoreWork runs work in the background and returns the channel its
@@ -209,7 +208,7 @@ func (r *MysqlFailoverGroupReconciler) cleanUpFailedInitRestore(ctx context.Cont
 		return left
 	}
 	logger := log.FromContext(ctx).WithValues("site", rs.TargetSite, "job", rs.JobName)
-	reason, err := r.tryCleanUpFailedInitRestore(log.IntoContext(ctx, logger), fg)
+	reason, err := r.tryCleanUpInitRestore(log.IntoContext(ctx, logger), fg)
 	c.done, c.tried = reason == "", time.Now()
 	if !c.done && reason != c.reason {
 		logger.Info("the failed restore's target is not clean yet; retrying", "reason", reason, "error", fmt.Sprint(err))
@@ -227,10 +226,52 @@ func (r *MysqlFailoverGroupReconciler) cleanUpFailedInitRestore(ctx context.Cont
 	return restoreSettingsRetry
 }
 
-// tryCleanUpFailedInitRestore is one attempt. reason is why the target is not
-// known to be clean, "" once there is nothing left to do, which it logs. The
-// redo log capacity is no reason: only space on the volume depends on it.
-func (r *MysqlFailoverGroupReconciler) tryCleanUpFailedInitRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (reason string, err error) {
+// settlePreviousInitRestore cleans up after the recorded attempt whose Job is
+// gone, before a retry may replace its record: only the record names the site
+// and the server to clean. Nothing of the new Job is looked at before that.
+// It returns how long to wait, 0 once the target is clean or there is nothing
+// left to clean. The wait is recorded as Pending, with the attempt's identity.
+func (r *MysqlFailoverGroupReconciler) settlePreviousInitRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (time.Duration, error) {
+	rs := fg.Status.Restore
+	if r.Runner == nil || rs == nil || rs.JobName == "" || siteSpecNamed(fg, rs.TargetSite) == nil {
+		return 0, nil
+	}
+	r.initRestoreCleanupMu.Lock()
+	c := r.initRestoreCleanups[client.ObjectKeyFromObject(fg)]
+	r.initRestoreCleanupMu.Unlock()
+	if c.done && c.job == rs.JobName+"/"+rs.JobUID {
+		return 0, nil
+	}
+	var live batchv1.Job
+	if err := r.restoreHoldReader().Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: rs.JobName}, &live); err == nil && live.DeletionTimestamp.IsZero() {
+		// Not in the cache yet.
+		return restorePodStopRetry, nil
+	} else if client.IgnoreNotFound(err) != nil {
+		return 0, fmt.Errorf("get restore job: %w", err)
+	}
+	logger := log.FromContext(ctx).WithValues("site", rs.TargetSite, "job", rs.JobName)
+	reason, err := r.tryCleanUpInitRestore(log.IntoContext(ctx, logger), fg)
+	if reason == "" {
+		return 0, nil
+	}
+	wait, msg := restoreSettingsRetry, fmt.Sprintf("the retry waits until site %s is clean after restore Job %s: %s", rs.TargetSite, rs.JobName, reason)
+	if reason == reasonPodsNotStopped {
+		wait, msg = restorePodStopRetry, waitingForEarlierRestorePods
+	}
+	if rs.Phase != v1beta1.BackupPhasePending || rs.Message != msg {
+		logger.Info("the retry waits until the previous restore's target is clean", "reason", reason, "error", fmt.Sprint(err))
+		r.setRestoreStatus(ctx, fg, &v1beta1.RestoreStatus{
+			Phase: v1beta1.BackupPhasePending, JobName: rs.JobName, JobUID: rs.JobUID,
+			TargetSite: rs.TargetSite, TargetServerUUID: rs.TargetServerUUID, Message: msg,
+		})
+	}
+	return wait, nil
+}
+
+// tryCleanUpInitRestore is one attempt. reason is why the target is not known
+// to be clean, "" once there is nothing left to do, which it logs. The redo
+// log capacity is no reason: only space on the volume depends on it.
+func (r *MysqlFailoverGroupReconciler) tryCleanUpInitRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (reason string, err error) {
 	rs := fg.Status.Restore
 	stopped, err := restoreExecutionStopped(ctx, r.restoreHoldReader(), fg.Namespace, fg.Name)
 	if err != nil || !stopped {
@@ -251,7 +292,7 @@ func (r *MysqlFailoverGroupReconciler) tryCleanUpFailedInitRestore(ctx context.C
 		return nothingLeft(lost)
 	}
 	if err == nil {
-		err = r.ensureInitRestoreSettings(ctx, fg, rs.TargetSite, job)
+		err = r.ensureInitRestoreSettings(ctx, fg, rs.TargetSite, rs.TargetServerUUID, job)
 	}
 	if err == nil {
 		if err := r.Runner.ResetRedoLogCapacity(ctx, client.ObjectKeyFromObject(fg), rs.TargetSite, raisedRedoLogCapacity(fg, rs.TargetSite, job)); err != nil {
@@ -276,54 +317,17 @@ func (r *MysqlFailoverGroupReconciler) tryCleanUpFailedInitRestore(ctx context.C
 	return reason, err
 }
 
-// replayChannelProbe is a site's latest look for the replay channel.
-// Protected by TopologyManager.mu.
-type replayChannelProbe struct {
-	inFlight bool
-	at       time.Time
-	orphan   bool
-}
-
-// startReplayChannelProbes looks for the replay channel on every site that
-// answered this poll's probe, at most every replayChannelProbeInterval, while
-// no initFromBackup restore is in flight. The poll does not wait for it.
-// Status reads skip the channel, so nothing else would show an orphan.
-func (tm *TopologyManager) startReplayChannelProbes(ctx context.Context) {
-	now := tm.clock.Now()
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
-	if tm.autoBootstrapSuppressed {
-		return
-	}
-	for i := range tm.sites {
-		site := &tm.sites[i]
-		k, ok := site.mysql.(mysql.ReplayChannelKeeper)
-		if !ok || site.probeFailed || site.replayChannel.inFlight ||
-			!site.replayChannel.at.IsZero() && now.Sub(site.replayChannel.at) < replayChannelProbeInterval {
-			continue
-		}
-		site.replayChannel.inFlight, site.replayChannel.at = true, now
-		tm.detachedWork.Add(1)
-		go func(i int) {
-			defer tm.detachedWork.Done()
-			present, err := withMySQLSafetyTimeoutValue(ctx, k.ReplayChannelPresent)
-			tm.recordReplayChannelProbe(i, present, err)
-		}(i)
-	}
-}
-
-// recordReplayChannelProbe raises one Warning Event when an orphan is found.
-// A failed read changes nothing.
-func (tm *TopologyManager) recordReplayChannelProbe(i int, present bool, err error) {
+// noteReplayChannel records whether the poll's SHOW REPLICA STATUS listed the
+// replay channel on site i, and raises one Warning Event when an orphan
+// appears. An unfinished initFromBackup restore owns the channel.
+func (tm *TopologyManager) noteReplayChannel(i int, present bool) {
 	tm.mu.Lock()
 	site := &tm.sites[i]
-	p := &site.replayChannel
-	p.inFlight = false
-	if err != nil || tm.autoBootstrapSuppressed || p.orphan == present {
+	if tm.autoBootstrapSuppressed || site.replayChannelOrphan == present {
 		tm.mu.Unlock()
 		return
 	}
-	p.orphan = present
+	site.replayChannelOrphan = present
 	name := site.name
 	tm.mu.Unlock()
 	if !present {
@@ -334,7 +338,7 @@ func (tm *TopologyManager) recordReplayChannelProbe(i int, present bool, err err
 	if tm.attempt.recorder != nil && tm.attempt.object != nil {
 		tm.attempt.recorder.Eventf(tm.attempt.object, corev1.EventTypeWarning, v1beta1.EventRestoreReplayChannelOrphaned,
 			"site %s has the replication channel %s of a restore's binlog replay, but no initFromBackup restore is in progress. "+
-				"The operator refuses to start, stop, reset or change replication on the site while it is there. To remove it, run on that site: %s",
+				"The operator does not start replication on the site or change its source while it is there. To remove it, run on that site: %s",
 			name, mysql.ReplayChannelName, mysql.RemoveReplayChannelStatements)
 	}
 }

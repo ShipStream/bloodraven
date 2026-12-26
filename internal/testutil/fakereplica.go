@@ -239,7 +239,7 @@ func (c *fakeReplicaConn) ExecContext(ctx context.Context, query string, args []
 	case query == mysql.SetSessionSQLModeStatement:
 		// The session-scoped sql_mode pin before a statement that renders
 		// a literal (CHANGE REPLICATION SOURCE); it changes no server state.
-	case query == "START REPLICA SQL_THREAD":
+	case query == "START REPLICA SQL_THREAD FOR CHANNEL ''":
 		if !s.Configured {
 			return nil, errors.New("Error 3080: replica is not configured")
 		}

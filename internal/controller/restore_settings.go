@@ -45,6 +45,10 @@ import (
 // Without it the script tunes nothing.
 const restoreSettingsEnvName = "BLOODRAVEN_RESTORE_SETTINGS"
 
+// restoreTargetServerUUIDEnvName tells restore.py which server the Job was
+// created to load. It refuses another one.
+const restoreTargetServerUUIDEnvName = "BLOODRAVEN_RESTORE_TARGET_SERVER_UUID"
+
 const (
 	restoreSettingsVersion = 1
 
@@ -497,10 +501,14 @@ const (
 	reasonNoAnswer      = "the MySQL server did not answer"
 	reasonNotTaken      = "the server did not take a setting"
 	reasonReplayChannel = "the replication channel of the binlog replay could not be removed"
-	reasonRedoLogNotOn  = "InnoDB's redo log is not confirmed to be back on"
-	seeOperatorLogError = "the operator log has the error"
+	// reasonNoReplicationClient names the privilege, which the server's
+	// refusal of SHOW REPLICA STATUS is about.
+	reasonNoReplicationClient = "the operator's MySQL account lacks the REPLICATION CLIENT privilege, which a restore with pointInTime needs to see its replication channel"
+	reasonRedoLogNotOn        = "InnoDB's redo log is not confirmed to be back on"
+	seeOperatorLogError       = "the operator log has the error"
 	// reasonPodsNotStopped qualifies a put-back that may not last.
-	reasonPodsNotStopped = "the restore's pods are not confirmed to have stopped, so one may still change them"
+	reasonPodsNotStopped         = "the restore's pods are not confirmed to have stopped, so one may still change them"
+	waitingForEarlierRestorePods = "waiting for an earlier restore Job and its pods to stop"
 )
 
 // restoreSettingsReason is the fixed text for an EnsureRestoreSettings error.
@@ -518,14 +526,15 @@ func restoreSettingsReason(err error) string {
 // may have changed, once the replay channel is gone: a replay that still
 // applies runs under these settings. The caller has established that nothing
 // of the restore runs any more. job is the Job that ran, nil when none is
-// known. The error satisfies restoreWorkRunning when the server is only busy
-// with it, and is a *restoreSettingsNotBack otherwise.
+// known, and serverUUID the server it was created to load, "" when that is
+// not recorded. The error satisfies restoreWorkRunning when the server is only
+// busy with it, and is a *restoreSettingsNotBack otherwise.
 //
 // A my.cnf value that cannot be put back is an error only after a tuned Job:
 // a Job built under such a value never is. The redo log has to read ON
 // whatever ran: an earlier Job the operator no longer knows may have turned
 // it off.
-func (r *MysqlFailoverGroupReconciler) ensureInitRestoreSettings(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string, job *batchv1.Job) error {
+func (r *MysqlFailoverGroupReconciler) ensureInitRestoreSettings(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site, serverUUID string, job *batchv1.Job) error {
 	if r.Runner == nil {
 		return nil
 	}
@@ -534,14 +543,13 @@ func (r *MysqlFailoverGroupReconciler) ensureInitRestoreSettings(ctx context.Con
 		cfgErr = nil
 	}
 	nn := client.ObjectKeyFromObject(fg)
-	if err := r.Runner.EnsureReplayChannelRemoved(ctx, nn, site, replayChannelRemoveGrace); restoreWorkRunning(err) {
-		return err
-	} else if err != nil {
-		reason := reasonReplayChannel
-		if errors.Is(err, errNoTopologyManager) || errors.Is(err, mysql.ErrRestoreSettingsUnread) {
-			reason = restoreSettingsReason(err)
+	// Only a replay to a point in time ever makes the channel.
+	if fg.Spec.InitFromBackup != nil && fg.Spec.InitFromBackup.PointInTime != nil {
+		if err := r.Runner.EnsureReplayChannelRemoved(ctx, nn, site, serverUUID, replayChannelRemoveGrace); restoreWorkRunning(err) {
+			return err
+		} else if err != nil {
+			return &restoreSettingsNotBack{replayChannelReason(err), err}
 		}
-		return &restoreSettingsNotBack{reason, err}
 	}
 	err := r.Runner.EnsureRestoreSettings(ctx, nn, site, cfg.bootstrap())
 	if errors.Is(err, errNoTopologyManager) || errors.Is(err, mysql.ErrRestoreSettingsUnread) {
@@ -564,6 +572,26 @@ func (r *MysqlFailoverGroupReconciler) ensureInitRestoreSettings(ctx context.Con
 	}
 	return nil
 }
+
+// replayChannelReason is the fixed text for an EnsureReplayChannelRemoved
+// error.
+func replayChannelReason(err error) string {
+	var refused *mysqldriver.MySQLError
+	switch {
+	case errors.Is(err, mysql.ErrRestoreSettingsUnread) && errors.As(err, &refused) &&
+		(refused.Number == specificAccessDeniedCode || refused.Number == tableAccessDeniedCode):
+		return reasonNoReplicationClient
+	case errors.Is(err, errNoTopologyManager), errors.Is(err, mysql.ErrRestoreSettingsUnread):
+		return restoreSettingsReason(err)
+	}
+	return reasonReplayChannel
+}
+
+// MySQL's answers to a statement the account has no privilege for.
+const (
+	specificAccessDeniedCode = 1227
+	tableAccessDeniedCode    = 1142
+)
 
 // raisedRedoLogCapacity is the redo log capacity the full load of job set on
 // site, or, when job is gone (nil), the one it would set now. 0 is none.
@@ -708,7 +736,7 @@ func (r *MysqlFailoverGroupReconciler) settleInitRestoreSettings(ctx context.Con
 	loaded := job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation]
 	lost, err = r.restoreTargetReplaced(ctx, fg, loaded, site)
 	if err == nil && lost == "" {
-		err = r.ensureInitRestoreSettings(ctx, fg, site, job)
+		err = r.ensureInitRestoreSettings(ctx, fg, site, loaded, job)
 	}
 	if err == nil && lost == "" {
 		lost, err = r.restoreTargetReplaced(ctx, fg, loaded, site)
@@ -878,8 +906,8 @@ func (r *MysqlFailoverGroupReconciler) noteInitRestoreWaiting(ctx context.Contex
 // prepareInitRestoreSettings runs before the restore Job built is created
 // against site: an earlier attempt's pod must not run beside the new one,
 // and what that attempt changed is put back first. It records on built which
-// server it is about to load. It returns how long the Job has to wait, 0 when
-// it may be created now.
+// server it is about to load, for its own check too. It returns how long the
+// Job has to wait, 0 when it may be created now.
 func (r *MysqlFailoverGroupReconciler) prepareInitRestoreSettings(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string, built *batchv1.Job) (time.Duration, error) {
 	if r.Runner == nil {
 		return 0, nil
@@ -898,11 +926,11 @@ func (r *MysqlFailoverGroupReconciler) prepareInitRestoreSettings(ctx context.Co
 		return 0, err
 	}
 	if !stopped {
-		r.setRestorePending(ctx, fg, site, "waiting for an earlier restore Job and its pods to stop")
+		r.setRestorePending(ctx, fg, site, waitingForEarlierRestorePods)
 		return restorePodStopRetry, nil
 	}
 	nn := client.ObjectKeyFromObject(fg)
-	err = r.ensureInitRestoreSettings(ctx, fg, site, nil)
+	err = r.ensureInitRestoreSettings(ctx, fg, site, "", nil)
 	if err == nil {
 		if err := r.Runner.ResetRedoLogCapacity(ctx, nn, site, raisedRedoLogCapacity(fg, site, nil)); err != nil {
 			log.FromContext(ctx).Error(err, "the redo log capacity an earlier restore raised is not back; the restore goes on", "site", site)
@@ -910,6 +938,8 @@ func (r *MysqlFailoverGroupReconciler) prepareInitRestoreSettings(ctx context.Co
 		var uuid string
 		if uuid, err = r.Runner.restoreTargetServerUUID(ctx, nn, site); uuid != "" {
 			metav1.SetMetaDataAnnotation(&built.ObjectMeta, v1beta1.RestoreTargetServerUUIDAnnotation, uuid)
+			c := &built.Spec.Template.Spec.Containers[0]
+			c.Env = append(c.Env, corev1.EnvVar{Name: restoreTargetServerUUIDEnvName, Value: uuid})
 		}
 	}
 	if err != nil {

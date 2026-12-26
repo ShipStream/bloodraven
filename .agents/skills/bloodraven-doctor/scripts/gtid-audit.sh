@@ -179,7 +179,7 @@ report_replay_channel() {
         echo "      The restore Job or the operator removes it. Do not touch it, and do not run a STOP, START or RESET REPLICA without a channel name here."
     else
         echo "   🟠 ORPHANED REPLAY CHANNEL: $site has the replication channel $REPLAY_CHANNEL, but no initFromBackup restore is in progress."
-        echo "      The operator refuses replication statements and a promotion on this site until it is gone (Event RestoreReplayChannelOrphaned, playbook 67)."
+        echo "      The operator does not configure or start replication on this site until it is gone; a promotion removes it (Event RestoreReplayChannelOrphaned, playbook 67)."
     fi
 }
 

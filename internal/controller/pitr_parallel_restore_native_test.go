@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -68,7 +69,9 @@ func TestPITRNativeParallelRestoreJob(t *testing.T) {
 		delete(env, "HOME")
 		delete(env, "BLOODRAVEN_MYSQL_CREDS_DIR")
 		maps.Copy(env, map[string]string{"MYSQL_USER": "root", "MYSQL_PASSWORD": lagNativePassword, "BLOODRAVEN_MYSQL_HOST": n.target.alias + ":3306",
-			"BLOODRAVEN_INPUT_URL": "/work/dump", "BLOODRAVEN_PITR_MODE": "latest", "BLOODRAVEN_PITR_LOCAL_DIR": "/work/pitr", "BLOODRAVEN_TERMINATION_LOG": "/tmp/termination-log"})
+			"BLOODRAVEN_INPUT_URL": "/work/dump", "BLOODRAVEN_PITR_MODE": "latest", "BLOODRAVEN_PITR_LOCAL_DIR": "/work/pitr", "BLOODRAVEN_TERMINATION_LOG": "/tmp/termination-log",
+			// The operator adds it when it creates the Job.
+			restoreTargetServerUUIDEnvName: n.target.query("SELECT @@server_uuid")})
 		// The staged dump is local, and the plan replays to the archive's end.
 		for _, name := range []string{"BLOODRAVEN_PITR_STOP_DATETIME", "BLOODRAVEN_PITR_EXPECTED_SOURCE_UID", "BLOODRAVEN_S3_BUCKET",
 			"BLOODRAVEN_S3_ENDPOINT_OVERRIDE", "AWS_REGION", "BLOODRAVEN_AWS_CREDS_DIR"} {
@@ -123,7 +126,10 @@ func TestPITRNativeParallelRestoreJob(t *testing.T) {
 		if got := n.target.query(channelRows + " AND SSL_ALLOWED = 'YES' AND SSL_CA_FILE = '" + ca + "'"); got != "1" {
 			t.Fatalf("%s replay channels with the CA file %q:\n%s", got, ca, j.out.String())
 		}
-		lagNativeWait(t, "several workers to hold a transaction", 30*time.Second, func() bool { return n.target.query(workersBusy) >= "2" })
+		lagNativeWait(t, "several workers to hold a transaction", 30*time.Second, func() bool {
+			busy, err := strconv.Atoi(n.target.query(workersBusy))
+			return err == nil && busy >= 2
+		})
 		if rs, err := n.target.checker.ShowReplicaStatus(context.Background()); err != nil || rs != nil {
 			t.Fatalf("the operator reads the replay as replication: %+v, %v", rs, err)
 		}

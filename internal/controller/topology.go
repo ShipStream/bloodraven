@@ -582,9 +582,10 @@ type siteTracker struct {
 	// promotion session there would be discoverable by its tag
 	// (startPromotionSessionProbes). Protected by TopologyManager.mu.
 	promotionSession promotionSessionProbe
-	// replayChannel is the site's latest look for an orphaned replay
-	// channel (startReplayChannelProbes). Protected by TopologyManager.mu.
-	replayChannel replayChannelProbe
+	// replayChannelOrphan is whether the site was last seen with a replay
+	// channel that no restore owns (noteReplayChannel). Protected by
+	// TopologyManager.mu.
+	replayChannelOrphan bool
 }
 
 // isHealthyReplica reports whether the site is a read-only replica with debounced
@@ -3123,8 +3124,6 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// each primary-candidate site would be discoverable by its tag
 	// (bloodraven_promotion_session_discoverable). Not waited for.
 	tm.startPromotionSessionProbes(ctx)
-	// And whether a restore left its replay channel behind.
-	tm.startReplayChannelProbes(ctx)
 
 	// Emit site state metrics every poll cycle. Delete first so a role
 	// change cannot leave a stale one-hot set under the previous role.
@@ -3166,7 +3165,16 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			continue
 		}
 		replCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		rs, err := tm.sites[i].mysql.ShowReplicaStatus(replCtx)
+		var rs *mysql.ReplicaStatus
+		var err error
+		if channels, ok := tm.sites[i].mysql.(mysql.ReplicationChannelsReader); ok {
+			var replay bool
+			if rs, replay, err = channels.ShowReplicationChannels(replCtx); err == nil {
+				tm.noteReplayChannel(i, replay)
+			}
+		} else {
+			rs, err = tm.sites[i].mysql.ShowReplicaStatus(replCtx)
+		}
 		cancel()
 		if err != nil {
 			tm.logger.Warn("failed to check replica status", "site", tm.sites[i].name, "error", err)

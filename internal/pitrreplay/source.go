@@ -71,8 +71,9 @@ type source struct {
 	hooks    hooks
 
 	mu       sync.Mutex
-	closed   bool // no dump is accepted any more
-	admitted bool // a dump was accepted
+	closed   bool      // no dump is accepted any more
+	admitted bool      // a dump was accepted
+	startBy  time.Time // for the first dump
 	err      error
 	current  *stream
 	latest   observation
@@ -115,6 +116,13 @@ func (s *source) progress() progress {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return progress{sent: s.sent, done: s.done, waiting: s.waiting, admitted: s.admitted, err: s.err}
+}
+
+// expect sets the time after which no first stream is admitted.
+func (s *source) expect(by time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startBy = by
 }
 
 // refuse closes the source unless a stream was started. After true none ever
@@ -175,7 +183,8 @@ type stream struct {
 	buf  []byte
 	last time.Time // of the last packet
 
-	name      string // of the current boundary
+	name      string // of the current relay log file, "" before the first
+	formatted bool   // the receiver has a FORMAT_DESCRIPTION of this stream
 	pos       int64  // what the receiver has computed as its position
 	checksums bool   // whether the receiver expects them now
 
@@ -184,7 +193,7 @@ type stream struct {
 	boundaries []boundary
 }
 
-// boundary is where a new relay log file begins.
+// boundary is where a new relay log file begins, which only a Rotate does.
 type boundary struct {
 	name  string
 	bytes int64 // sent before it
@@ -195,10 +204,13 @@ type boundary struct {
 const headroom = 5
 
 // serve runs the stream for a receiver that has the transactions in have. It
-// returns when the connection is over.
-func (s *source) serve(ctx context.Context, have pitrplan.Set, heartbeat time.Duration, write func([]byte) error) error {
+// returns when the connection is over. interrupt closes the connection, which
+// is what ends a write that blocks, once ctx is over or another stream takes
+// its place.
+func (s *source) serve(ctx context.Context, have pitrplan.Set, heartbeat time.Duration, write func([]byte) error, interrupt func()) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	defer context.AfterFunc(ctx, interrupt)()
 	st := &stream{s: s, write: write, heartbeat: heartbeat, cancel: cancel, ended: make(chan struct{}),
 		// Until the first FORMAT_DESCRIPTION, because it asked for them.
 		checksums: true}
@@ -237,6 +249,10 @@ func (s *source) serve(ctx context.Context, have pitrplan.Set, heartbeat time.Du
 func (s *source) admit(ctx context.Context, st *stream) error {
 	for {
 		s.mu.Lock()
+		if !s.admitted && !s.startBy.IsZero() && time.Now().After(s.startBy) {
+			// The replay falls back to serial, whether it noticed or not.
+			s.closed = true
+		}
 		if s.err != nil || s.closed {
 			err := s.err
 			s.mu.Unlock()
@@ -437,8 +453,11 @@ func (st *stream) admitTransaction(ctx context.Context, f *binlogFile, offset, i
 		o, closed, changed, streams := s.latest, s.closed, s.changed, s.streams
 		fits := false
 		if o.at.After(st.started) && !closed {
-			inFlight := st.inFlight(o)
-			fits = o.space+inFlight+size+relayReserve <= s.budget
+			need := st.inFlight(o) + size + relayReserve
+			if *needBoundary {
+				need += s.overhead
+			}
+			fits = o.space+need <= s.budget
 			// The target has nothing left to receive or to execute, so
 			// nothing but the end of a relay log file frees space.
 			idle := o.executed >= index-1 && (st.name == "" || o.file == st.name)
@@ -504,18 +523,11 @@ func (st *stream) inFlight(o observation) int64 {
 // binlog transactions declare hold within one file only, and a Rotate makes
 // the applier finish everything before it starts on what follows.
 func (st *stream) boundary(f *binlogFile, offset int64) error {
-	if st.s.hooks.noBoundary && st.name != "" {
+	if st.s.hooks.noBoundary && st.formatted {
 		st.inFile = 0
 		return nil
 	}
-	st.s.mu.Lock()
-	st.s.names++
-	st.name = fmt.Sprintf("replay.%09d", st.s.names)
-	st.s.mu.Unlock()
-	st.pos, st.inFile = offset, 0
-	st.boundaries = append(st.boundaries, boundary{name: st.name, bytes: st.bytes, pos: offset})
-	rotate := binary.LittleEndian.AppendUint64(nil, uint64(offset)) //nolint:gosec // an offset
-	if err := st.artificial(replication.ROTATE_EVENT, append(rotate, st.name...)); err != nil {
+	if err := st.rotate(offset); err != nil {
 		return err
 	}
 	format := append([]byte(nil), f.format...)
@@ -524,8 +536,21 @@ func (st *stream) boundary(f *binlogFile, offset int64) error {
 	binary.LittleEndian.PutUint16(format[flagsOffset:], 0)   // not in use
 	binary.LittleEndian.PutUint32(format[createdOffset:], 0) // no restart of the source
 	setChecksum(format)
-	st.checksums = f.checksums
+	st.checksums, st.formatted = f.checksums, true
 	return st.send(format)
+}
+
+// rotate gives the receiver a new position, with which it begins a relay log
+// file.
+func (st *stream) rotate(offset int64) error {
+	st.s.mu.Lock()
+	st.s.names++
+	st.name = fmt.Sprintf("replay.%09d", st.s.names)
+	st.s.mu.Unlock()
+	st.pos, st.inFile = offset, 0
+	st.boundaries = append(st.boundaries, boundary{name: st.name, bytes: st.bytes, pos: offset})
+	body := binary.LittleEndian.AppendUint64(nil, uint64(offset)) //nolint:gosec // an offset
+	return st.artificial(replication.ROTATE_EVENT, append(body, st.name...))
 }
 
 // artificial sends an event that is in no file.
@@ -558,19 +583,14 @@ func (st *stream) send(raw []byte) error {
 
 // beat sends a heartbeat when nothing was sent for half the period the
 // receiver asked for. Its position must not be below what the receiver has
-// computed, and before the first boundary there is none.
+// computed. Before the first boundary there is none, so the first heartbeat of
+// a stream that has to wait there is a Rotate. The next ones cost no relay log.
 func (st *stream) beat() error {
 	if st.heartbeat <= 0 || time.Since(st.last) < st.heartbeat/2 {
 		return nil
 	}
 	if st.name == "" {
-		// A Rotate to where the stream will go on. It changes nothing on
-		// the target, which has queued nothing of this stream.
-		st.s.mu.Lock()
-		st.s.names++
-		name := fmt.Sprintf("replay.%09d", st.s.names)
-		st.s.mu.Unlock()
-		return st.artificial(replication.ROTATE_EVENT, append(binary.LittleEndian.AppendUint64(nil, 4), name...))
+		return st.rotate(4)
 	}
 	body := append([]byte{1, byte(len(st.name))}, st.name...)
 	body = append(body, 2, 9, 0xfe)
