@@ -1144,11 +1144,6 @@ func (tm *TopologyManager) reviewOwnLossReports(ctx context.Context) bool {
 	var due []string
 	for name, rec := range tm.ownLoss {
 		if (rec.witness || rec.detectedBy == "") && !now.Before(rec.reviewAfter) {
-			if site := tm.getSite(name); site != nil && site.silentLocked() {
-				// It hangs in this poll (poll_silence.go): the review
-				// stays due.
-				continue
-			}
 			rec.reviewAfter = now.Add(gtidAuditInterval)
 			due = append(due, name)
 		}

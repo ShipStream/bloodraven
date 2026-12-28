@@ -15,18 +15,18 @@ import (
 )
 
 // The own-loss lag proof reads the primary's binary log position on its own:
-// a read that runs into its timeout counts, so recovery and the empty-site
-// check of the same poll do not wait for a hung primary again. "No position"
-// is an answer.
+// a read that runs into its timeout marks the primary, so the empty-site
+// check of the same poll does not wait for it again. "No position" is an
+// answer.
 func TestPollSilence_OwnLossPositionRead(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
-		lose int
+		took time.Duration
 		want bool
 	}{
-		{"hangs", nil, 9, true},
-		{"one lost read", nil, 1, false},
+		{"hangs", nil, 4 * time.Second, true},
+		{"connection lost", nil, 0, false},
 		{"no position to report", mysql.ErrBinlogPositionUnavailable, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -39,9 +39,9 @@ func TestPollSilence_OwnLossPositionRead(t *testing.T) {
 			clear(f.tm.ownLossProof)
 			clear(f.tm.gtidAudit)
 			f.tm.mu.Unlock()
-			if tc.lose > 0 {
-				primary := &lostReads{posServer: f.primary, clk: f.clk}
-				primary.arm("ReadBinlogPosition", 1, tc.lose)
+			if tc.err == nil {
+				primary := &lostReads{posServer: f.primary, clk: f.clk, takes: tc.took}
+				primary.arm("ReadBinlogPosition", 1, 1)
 				f.tm.sites[0].mysql = primary
 			}
 			f.tm.Poll(context.Background())
@@ -63,7 +63,7 @@ func TestPollSilence_RecloneDonorIsReadAnyway(t *testing.T) {
 	tm, primary, _ := heldTopologyManager(t)
 	ctx := context.Background()
 	primary.err = nil
-	tm.sites[0].readsTimedOut = hungReads
+	tm.sites[0].readTimedOut = true
 	if _, err := tm.answeringActivePrimary(ctx); err == nil {
 		t.Fatal("an optional step read the primary again in the poll that found it silent")
 	}
@@ -86,7 +86,7 @@ func TestPollSilence_FenceAuditStillRepairs(t *testing.T) {
 	tm.Poll(context.Background())
 	dc2.setSRO(false)
 	tm.mu.Lock()
-	tm.sites[0].readsTimedOut = hungReads
+	tm.sites[0].readTimedOut = true
 	tm.sites[1].superReadOnly, tm.sites[1].superReadOnlyKnown = false, true
 	tm.mu.Unlock()
 	tm.auditFollowerFences(context.Background(), state.CrossSiteAction{Reason: state.ReasonHealthy}, false)
@@ -117,7 +117,7 @@ func TestSourceConvergence_HoldAfterAdmissionReleasesTheMutation(t *testing.T) {
 }
 
 // hangingIdentity is a clone recipient whose server_uuid reads after the
-// clone each run out their timeout.
+// clone each run into their timeout.
 type hangingIdentity struct {
 	*identityMockMySQL
 	clk *clock.FakeClock
@@ -132,7 +132,7 @@ func (m *hangingIdentity) ReadGTIDSnapshot(ctx context.Context) (mysql.GTIDSnaps
 }
 
 // The poll loop's look at an interrupted clone's record asks for the
-// recipient's server_uuid three times, but only twice of one that hangs: the
+// recipient's server_uuid three times, but only once of one that hangs: the
 // recipient may be the primary by then. Outside the poll loop it is always
 // asked three times.
 func TestPollSilence_PendingCloneIdentity(t *testing.T) {
@@ -144,7 +144,7 @@ func TestPollSilence_PendingCloneIdentity(t *testing.T) {
 		want        int
 	}{
 		{"poll loop, connections lost", false, true, cloneServerUUIDProbeAttempts},
-		{"poll loop, hangs", true, true, hungReads},
+		{"poll loop, hangs", true, true, 1},
 		{"bootstrap, hangs", true, false, cloneServerUUIDProbeAttempts},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -194,9 +194,9 @@ func TestPollSilence_DecidedCloneRecordRemovedWhileTheRecipientIsDown(t *testing
 	}
 }
 
-// A lost read does not put off a due review of an own-loss report: the
-// report keeps the only standby out of a failover, and the primary may be
-// gone, and with it the proof that ends the report, by the next poll.
+// A lost read does not put off a due review of an own-loss report: the report
+// keeps the only standby out of a failover, and the primary may be gone, and
+// with it the proof that ends the report, by the next poll.
 func TestPollSilence_OwnLossReviewRunsAfterALostRead(t *testing.T) {
 	f := newWitnessFixture(t, witnessPrimarySet, witnessPrimarySet, witnessHolderSet)
 	f.poll(t, 6)
@@ -215,20 +215,17 @@ func TestPollSilence_OwnLossReviewRunsAfterALostRead(t *testing.T) {
 }
 
 // lostReads is a primary that leaves reads unanswered when told to: from the
-// nth call of a method since the last arm, that many reads of any kind. The
-// i-th takes takes[i] on clk (the last one also every later one), the
-// driver's read timeout when it is empty.
+// nth call of a method since the last arm, that many reads of any kind, each
+// after takes on clk.
 type lostReads struct {
 	*posServer
 	clk   *clock.FakeClock
+	takes time.Duration
 	calls map[string]int
 	from  string
 	nth   int
 	lose  int
 	left  int
-	takes []time.Duration
-	// onLost runs with every lost read.
-	onLost func()
 }
 
 func (s *lostReads) arm(method string, nth, lose int) {
@@ -246,15 +243,8 @@ func (s *lostReads) lost(method string) bool {
 	if s.left == 0 {
 		return false
 	}
-	took := 4 * time.Second
-	if n := len(s.takes); n > 0 {
-		took = s.takes[min(s.lose-s.left, n-1)]
-	}
 	s.left--
-	s.clk.Advance(took)
-	if s.onLost != nil {
-		s.onLost()
-	}
+	s.clk.Advance(s.takes)
 	return true
 }
 
@@ -279,105 +269,47 @@ func (s *lostReads) GetGtidExecuted(ctx context.Context) (string, error) {
 	return s.posServer.GetGtidExecuted(ctx)
 }
 
-// One read of the primary that timed out, or any number of reads that failed
-// sooner, do not put off the audit's look at the followers: it finds the hole
-// that keeps a standby from being promoted. A primary that lets two reads run
-// out is audited at the next poll, not an interval later.
-func TestPollSilence_SkippedAuditStaysDue(t *testing.T) {
-	run := func(lossPoll int, takes []time.Duration, hungBefore bool) (foundAt int) {
+// A primary that let source convergence's read run into its timeout and then
+// answers again is audited in that very poll: the audit finds the hole that
+// keeps a standby from being promoted, by a failover or by the ordered update
+// the same poll may start.
+func TestPollSilence_AuditRunsInTheSamePoll(t *testing.T) {
+	run := func(lossPoll int) (foundAt int) {
 		f := newLagFixture(t, lagPrimarySet, lagSiteSet, 5000)
 		f.tm.SetKeyringGate(&testKeyringGate{}) // holds the clone
-		primary := &lostReads{posServer: f.primary, clk: f.clk, takes: takes}
-		if hungBefore {
-			primary.onLost = func() {
-				f.tm.mu.Lock()
-				f.tm.sites[0].readsTimedOut = hungReads
-				f.tm.mu.Unlock()
-			}
-		}
+		primary := &lostReads{posServer: f.primary, clk: f.clk, takes: 4 * time.Second}
 		f.tm.sites[0].mysql = primary
 		for i := 1; i <= 20; i++ {
 			if i == lossPoll {
-				// The poll's probe answers; what is lost follows it.
-				primary.arm("CheckReadOnly", 2, len(takes))
+				// The first read is the probe, the second convergence's.
+				primary.arm("CheckReadOnly", 2, 1)
 			}
 			f.poll(time.Second)
+			if i == lossPoll && !f.tm.sites[0].readTimedOut {
+				t.Fatal("setup: no read of the poll ran into its timeout")
+			}
 			if ownLossOf(f.tm, "dc2") != nil {
 				return i
 			}
 		}
 		return 0
 	}
-	first := run(0, nil, false)
+	first := run(0)
 	if first == 0 {
 		t.Fatal("setup: the audit never found the hole")
 	}
-	one := []time.Duration{4 * time.Second}
-	if got := run(first, one, false); got != first {
-		t.Errorf("one read timed out at poll %d: hole found at poll %d, want the same", first, got)
-	}
-	if got := run(first, one, true); got != first+1 {
-		t.Errorf("primary hung before the audit of poll %d: hole found at poll %d, want the next", first, got)
+	if got := run(first); got != first {
+		t.Errorf("hole found at poll %d, want poll %d although a read timed out in it", got, first)
 	}
 }
 
-// Only two reads that ran into their timeout make the steps left in a poll
-// skip a site: not one, not reads that failed sooner, not a SQL error or
-// another answer however slow, and not two reads at the same time.
-func TestPollSilence_OnlyTwoTimeoutsCount(t *testing.T) {
-	sqlErr := &mysqldriver.MySQLError{Number: 1227, Message: "access denied"}
-	type read struct {
-		took time.Duration
-		err  error
-	}
-	for _, tc := range []struct {
-		name  string
-		reads []read
-		want  bool
-	}{
-		{"one timeout", []read{{4 * time.Second, mysqldriver.ErrInvalidConn}}, false},
-		{"two timeouts", []read{{4 * time.Second, mysqldriver.ErrInvalidConn}, {4 * time.Second, mysqldriver.ErrInvalidConn}}, true},
-		{"two timeouts around an answer", []read{{4 * time.Second, mysqldriver.ErrInvalidConn}, {time.Second, nil}, {4 * time.Second, mysqldriver.ErrInvalidConn}}, true},
-		{"connections lost at once", []read{{0, mysqldriver.ErrInvalidConn}, {0, mysqldriver.ErrInvalidConn}, {0, mysqldriver.ErrInvalidConn}}, false},
-		{"lost at once, then after 1.5s", []read{{0, mysqldriver.ErrInvalidConn}, {1500 * time.Millisecond, mysqldriver.ErrInvalidConn}}, false},
-		{"timeout, then lost after 1.5s", []read{{4 * time.Second, mysqldriver.ErrInvalidConn}, {1500 * time.Millisecond, mysqldriver.ErrInvalidConn}}, false},
-		{"slow answers", []read{{3900 * time.Millisecond, nil}, {3900 * time.Millisecond, sqlErr}, {3900 * time.Millisecond, errStillReadOnly}}, false},
-		{"operator stopping", []read{{4 * time.Second, context.Canceled}, {4 * time.Second, context.Canceled}}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			clk := clock.NewFakeClock(time.Now())
-			tm := &TopologyManager{clock: clk, sites: []siteTracker{{name: "dc1"}}}
-			for _, r := range tc.reads {
-				start := clk.Now()
-				clk.Advance(r.took)
-				tm.notePollRead(&tm.sites[0], start, r.err)
-			}
-			if got := tm.silentThisPoll(&tm.sites[0]); got != tc.want {
-				t.Errorf("silent = %v, want %v", got, tc.want)
-			}
-		})
-	}
-	t.Run("two at the same time", func(t *testing.T) {
-		clk := clock.NewFakeClock(time.Now())
-		tm := &TopologyManager{clock: clk, sites: []siteTracker{{name: "dc1"}}}
-		start := clk.Now()
-		clk.Advance(4 * time.Second)
-		tm.notePollRead(&tm.sites[0], start, mysqldriver.ErrInvalidConn)
-		clk.Advance(100 * time.Millisecond)
-		tm.notePollRead(&tm.sites[0], start.Add(100*time.Millisecond), mysqldriver.ErrInvalidConn)
-		if tm.silentThisPoll(&tm.sites[0]) {
-			t.Error("4s of silence read by two at once were taken for two timeouts")
-		}
-	})
-}
-
-// Old-primary recovery that finds the primary silent compares
-// again at the next poll: after a repair, that comparison is what makes the
-// site promotable again.
-func TestPollSilence_RecoveryComparisonStaysDue(t *testing.T) {
+// The same for old-primary recovery's comparison, after convergence and the
+// audit both ran into a timeout: after a repair, that comparison is what
+// makes the site promotable again.
+func TestPollSilence_RecoveryComparesInTheSamePoll(t *testing.T) {
 	// 101-105 never reached dc1; 91-100 were lost on dc2.
 	f := newLossFixture(t, lossPrimaryGTID, lossUUIDOld+":1-90:101-105", true)
-	primary := &lostReads{posServer: &posServer{lossServer: f.primary}, clk: f.clk}
+	primary := &lostReads{posServer: &posServer{lossServer: f.primary}, clk: f.clk, takes: 4 * time.Second}
 	f.tm.sites[0].mysql = primary
 	poll := func() {
 		f.tm.Poll(context.Background())
@@ -393,55 +325,40 @@ func TestPollSilence_RecoveryComparisonStaysDue(t *testing.T) {
 	f.site.mockMySQL.gtidExecuted = lossPrimaryGTID
 	f.site.mockMySQL.mu.Unlock()
 	f.clk.Advance(2 * recoveryRetryDelay)
-	// The second read of the poll that runs out is the one that asks for the
-	// shared history.
-	primary.onLost = func() {
-		f.tm.mu.Lock()
-		f.tm.sites[0].readsTimedOut = hungReads
-		f.tm.mu.Unlock()
-	}
-	primary.arm("GetGtidExecuted", 1, 1)
+	primary.arm("CheckReadOnly", 2, 1)
 	poll()
-	if primary.calls["GetGtidExecuted"] != 1 {
-		t.Fatalf("the primary's set was read %d times in the poll that lost a read, want 1", primary.calls["GetGtidExecuted"])
+	if !f.tm.sites[0].readTimedOut {
+		t.Fatal("setup: no read of the poll ran into its timeout")
 	}
-	if rec := recoveryOf(f.tm, "dc2"); rec.state != v1beta1.RecoveryStateBlocked {
-		t.Fatalf("setup: recovery = %+v right after the lost read, want it unchanged", rec)
-	}
-	poll()
 	if rec := recoveryOf(f.tm, "dc2"); rec.state == v1beta1.RecoveryStateBlocked {
-		t.Fatalf("recovery = %+v at the poll after the lost read, want the repaired site compared", rec)
+		t.Fatalf("recovery = %+v after a poll in which a read timed out, want the repaired site compared in it", rec)
 	}
 }
 
-// No ordered update starts right after a poll that skipped steps for a
-// hanging site: one of them may report the standby its handoff would promote,
-// and it may take a few polls until its turn comes.
-func TestPollSilence_NoOrderedUpdateUntilTheSkippedStepsRan(t *testing.T) {
-	primary := &mockMySQL{gtidExecuted: peerGTID("1-10")}
-	replica := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: peerGTID("1-10"),
-		replicaStatusVal: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "mysql-dc1"}}
-	tm, _, _ := newTestTopologyManager(primary, replica)
-	clk := clock.NewFakeClock(time.Now())
-	tm.clock = clk
-	tm.updater = NewUpdateController(NewFailoverController(testLogger()), testLogger())
-	tm.updater.tickInterval = time.Millisecond
-	tm.ApplyUpdate = func(context.Context, string) error { return errors.New("refused") }
-	pollN(tm, 3)
-	tm.SetSpecDriftSites([]string{"dc2"})
-	for i := 0; i < hungReads; i++ {
-		start := clk.Now()
-		clk.Advance(4 * time.Second)
-		tm.notePollRead(&tm.sites[0], start, mysqldriver.ErrInvalidConn)
+// Only a read that ran into its timeout marks a site: not a connection lost
+// sooner, nor an answer, a SQL error included, however slow.
+func TestPollSilence_OnlyATimeoutMarks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		took time.Duration
+		err  error
+		want bool
+	}{
+		{"timeout", 4 * time.Second, mysqldriver.ErrInvalidConn, true},
+		{"connection lost at once", 0, mysqldriver.ErrInvalidConn, false},
+		{"connection lost after 1.5s", 1500 * time.Millisecond, mysqldriver.ErrInvalidConn, false},
+		{"slow answer", 3900 * time.Millisecond, nil, false},
+		{"slow SQL error", 3900 * time.Millisecond, &mysqldriver.MySQLError{Number: 1227, Message: "access denied"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := clock.NewFakeClock(time.Now())
+			tm := &TopologyManager{clock: clk, sites: []siteTracker{{name: "dc1"}}}
+			start := clk.Now()
+			clk.Advance(tc.took)
+			tm.notePollRead(&tm.sites[0], start, tc.err)
+			if got := tm.silentThisPoll(&tm.sites[0]); got != tc.want {
+				t.Errorf("silent = %v, want %v", got, tc.want)
+			}
+		})
 	}
-	for held := time.Duration(0); held < recoveryRetryDelay; held += 5 * time.Second {
-		if tm.checkUpdate(context.Background()) {
-			t.Fatalf("an ordered update started %s after steps were skipped", held)
-		}
-		clk.Advance(5 * time.Second)
-	}
-	if !tm.checkUpdate(context.Background()) {
-		t.Fatal("setup: no ordered update started without the skipped steps")
-	}
-	tm.Stop()
 }

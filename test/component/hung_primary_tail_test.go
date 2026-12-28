@@ -244,8 +244,9 @@ func (h *hangHarness) siteState(site string) v1beta1.SiteState {
 }
 
 // A primary that hangs right after it answered a poll's probe costs that
-// poll two read timeouts, whichever step reads it first, and is declared unreachable after three failed probes, as before.
-func TestHungPrimary_AfterProbeCostsTwoReads(t *testing.T) {
+// poll at most three read timeouts, one for the step that finds it hung and one
+// each for the audit and recovery after it, and is declared unreachable after three failed probes, as before.
+func TestHungPrimary_AfterProbeReadsPerPoll(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// arrange prepares the followers before the freeze.
@@ -253,21 +254,23 @@ func TestHungPrimary_AfterProbeCostsTwoReads(t *testing.T) {
 		// stmt and n: the primary hangs after answering stmt n times more.
 		stmt string
 		n    int
-		// step is the one the lost read must belong to.
+		// step is the one the first lost read must belong to.
 		step string
+		// reads is how often the poll may read the hung primary.
+		reads int
 	}{
-		{name: "healthy followers, hung before convergence confirms it", stmt: "CheckReadOnly", n: 1, step: "checkSourceConvergence"},
-		{name: "healthy followers, hung in the audit", stmt: "CheckReadOnly", n: 3, step: "auditFollowerDivergence"},
-		{name: "one follower to converge, hung in its GTID check", stmt: "CheckReadOnly", n: 2, step: "checkSourceConvergence",
+		{name: "healthy followers, hung before convergence confirms it", stmt: "CheckReadOnly", n: 1, step: "checkSourceConvergence", reads: 3},
+		{name: "healthy followers, hung in the audit", stmt: "CheckReadOnly", n: 3, step: "auditFollowerDivergence", reads: 2},
+		{name: "one follower to converge, hung in its GTID check", stmt: "CheckReadOnly", n: 2, step: "checkSourceConvergence", reads: 3,
 			arrange: func(h *hangHarness) { h.standby.stopChannel("") }},
-		{name: "two followers to converge, hung in the first one's GTID check", stmt: "CheckReadOnly", n: 2, step: "checkSourceConvergence",
+		{name: "two followers to converge, hung in the first one's GTID check", stmt: "CheckReadOnly", n: 2, step: "checkSourceConvergence", reads: 3,
 			arrange: func(h *hangHarness) {
 				h.standby.stopChannel("")
 				h.readers[0].stopChannel("")
 			}},
-		{name: "a follower without a channel, hung in recovery", stmt: "CheckReadOnly", n: 4, step: "checkRecoveryWithConvergence",
+		{name: "a follower without a channel, hung in recovery", stmt: "CheckReadOnly", n: 4, step: "checkRecoveryWithConvergence", reads: 2,
 			arrange: func(h *hangHarness) { h.standby.dropChannel("uuid1:1-10") }},
-		{name: "two schemaless followers with foreign transactions, hung in the empty-site check", stmt: "CheckReadOnly", n: 5, step: "detectEmptySite",
+		{name: "two schemaless followers with foreign transactions, hung in the empty-site check", stmt: "CheckReadOnly", n: 5, step: "detectEmptySite", reads: 1,
 			arrange: func(h *hangHarness) {
 				h.readers[0].dropChannel("uuid8:1-3")
 				h.readers[1].dropChannel("uuid9:1-3")
@@ -291,8 +294,8 @@ func TestHungPrimary_AfterProbeCostsTwoReads(t *testing.T) {
 			if len(reads) == 0 || steps[0] != tc.step {
 				t.Fatalf("setup: the primary hung in %v (%v), want first in %s", steps, reads, tc.step)
 			}
-			if len(reads) > 2 || took > 2*hungReadCost {
-				t.Errorf("the poll read the hung primary %d times (%v) and took %s; want at most two reads and %s", len(reads), reads, took, 2*hungReadCost)
+			if len(reads) > tc.reads || took > time.Duration(tc.reads)*hungReadCost {
+				t.Errorf("the poll read the hung primary %d times (%v) and took %s; want at most %d", len(reads), reads, took, tc.reads)
 			}
 			if got := h.siteState("dc1"); got != v1beta1.SiteStateWritable {
 				t.Fatalf("dc1 = %s after a poll whose probe it answered, want Writable: a failed later read is no failed probe", got)
@@ -300,10 +303,10 @@ func TestHungPrimary_AfterProbeCostsTwoReads(t *testing.T) {
 
 			for probe := 1; probe <= 3; probe++ {
 				if probe == 3 {
-					// The two reads, two failed probes and three poll
+					// Those reads, two failed probes and three poll
 					// intervals; the third probe is the last thing left.
-					if d := h.clock.Since(frozen); d > 4*hungReadCost+3*2*time.Second {
-						t.Errorf("the third failed probe started %s after the freeze, want at most 22s", d)
+					if d := h.clock.Since(frozen); d > 5*hungReadCost+3*2*time.Second {
+						t.Errorf("the third failed probe started %s after the freeze, want at most 26s", d)
 					}
 				}
 				h.step()

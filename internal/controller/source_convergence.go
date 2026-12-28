@@ -48,28 +48,6 @@ func (tm *TopologyManager) confirmedActivePrimary(ctx context.Context) (*siteTra
 	return site, nil
 }
 
-// answeringActivePrimary is confirmedActivePrimary for the poll's optional
-// steps, which skip a primary that stopped answering during the poll
-// (poll_silence.go). A reclone and its detached worker use
-// confirmedActivePrimary: they choose a donor and may use up a request, so
-// they take a read of their own.
-func (tm *TopologyManager) answeringActivePrimary(ctx context.Context) (*siteTracker, error) {
-	tm.mu.RLock()
-	name := tm.activeSiteLocked()
-	site := tm.getSite(name)
-	tm.mu.RUnlock()
-	if site == nil {
-		return tm.confirmedActivePrimary(ctx)
-	}
-	if tm.silentThisPoll(site) {
-		return nil, fmt.Errorf("active site %q stopped answering during this poll", name)
-	}
-	start := tm.clock.Now()
-	active, err := tm.confirmedActivePrimary(ctx)
-	tm.notePollRead(site, start, err)
-	return active, err
-}
-
 // sourceConvergenceSuppressed reports whether convergence must leave
 // replication alone this poll. Beyond the shared follower-mutation gate
 // it also yields to restore-driven bootstrap suppression and to the
@@ -257,9 +235,7 @@ func (tm *TopologyManager) ensureGTIDContained(ctx context.Context, active, foll
 		tm.logSourceFailure(follower, active, stage, err)
 		return fmt.Errorf("%s: %w", sourceReasonActiveProbeFailed, err)
 	}
-	start = tm.clock.Now()
 	followerSnap, identityKnown, err := readSiteGTIDSnapshot(ctx, follower.mysql)
-	tm.notePollRead(follower, start, err)
 	if err != nil {
 		tm.logSourceFailure(follower, active, stage, err)
 		return fmt.Errorf("%s: %w", sourceReasonProbeFailed, err)

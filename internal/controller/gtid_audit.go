@@ -148,16 +148,9 @@ func (tm *TopologyManager) auditFollowerDivergence(ctx context.Context, siteRepl
 		return false
 	}
 
-	if tm.silentThisPoll(tm.getSite(activeName)) {
-		// The primary stopped answering during this poll. Nothing
-		// was tried here, so the followers stay due: a hole found before
-		// the primary is lost keeps a follower from being promoted.
-		return false
-	}
-
 	passCtx, cancel := context.WithTimeout(ctx, gtidAuditBudget)
 	defer cancel()
-	active, err := tm.answeringActivePrimary(passCtx)
+	active, err := tm.polledActivePrimary(passCtx)
 	if err != nil || active.name != activeName {
 		// Unverified authority: nothing is published, and the due
 		// followers wait out the interval rather than spend the budget
@@ -178,13 +171,7 @@ func (tm *TopologyManager) auditFollowerDivergence(ctx context.Context, siteRepl
 	for i, follower := range due {
 		followerChanged, primaryFailed := tm.auditFollower(passCtx, epoch, active, follower)
 		changed = changed || followerChanged
-		exhausted := primaryFailed || passCtx.Err() != nil
-		if !exhausted && tm.silentThisPoll(active) {
-			// The primary stopped answering during the proof. The rest of
-			// the pass was not tried and stays due.
-			break
-		}
-		if exhausted {
+		if primaryFailed || passCtx.Err() != nil {
 			// A primary that cannot be read, or a spent budget, leaves the
 			// rest of the pass unverified too: those followers wait out
 			// their interval instead of each costing a budget on the

@@ -94,7 +94,7 @@ const (
 //
 // polled is the recipient's tracker when the poll loop asks, nil otherwise.
 // The poll loop stops asking a recipient that hangs (poll_silence.go) and
-// looks again at the next poll that finds it answering.
+// looks again later: the recipient may be the primary by then.
 func (tm *TopologyManager) verifyCloneServerUUIDRotated(ctx context.Context, recipient mysql.Checker, site, before string, polled *siteTracker) (verdict cloneIdentityVerdict, after string) {
 	var err error
 	for attempt := 0; attempt < cloneServerUUIDProbeAttempts; attempt++ {
@@ -506,15 +506,11 @@ func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient my
 		return
 	}
 	var st *mysql.CloneStatus
-	start := tm.clock.Now()
 	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		var err error
 		st, err = recipient.CloneStatus(probeCtx)
 		return err
 	}); err != nil {
-		if polled != nil {
-			tm.notePollRead(polled, start, err)
-		}
 		return
 	}
 	state, begin := "", ""
@@ -546,13 +542,9 @@ func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient my
 	case prev == nil:
 		// A Completed row that may be an earlier clone's. A changed
 		// server_uuid still proves a clone was installed since.
-		start := tm.clock.Now()
 		after, err := readServerUUID(ctx, recipient)
 		switch {
 		case err != nil:
-			if polled != nil {
-				tm.notePollRead(polled, start, err)
-			}
 		case after != p.rec.ServerUUID:
 			tm.logger.Info("clone recipient server_uuid rotated", "site", site, "previousServerUuid", p.rec.ServerUUID, "serverUuid", after)
 			tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.decided, p.installed = true, true })
