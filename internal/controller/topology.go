@@ -567,10 +567,11 @@ type siteTracker struct {
 	// latest read since ran into its timeout (poll_silence.go).
 	// It defers the empty-site check to the next poll, and nothing else: it is
 	// no failed probe, so it changes neither failCount nor the state.
-	// silenceSpent: the poll before ended that way, so this one defers
-	// nothing. Protected by TopologyManager.mu.
+	// lookDeferred: the empty-site check was put off for that and has not
+	// asked the site since, so the next one does. Protected by
+	// TopologyManager.mu.
 	readTimedOut bool
-	silenceSpent bool
+	lookDeferred bool
 	// serverUUID is the @@server_uuid the site last reported to the
 	// poll's sample read (startSiteSamples); a failed read keeps it.
 	// gtidExecuted is @@global.gtid_executed from the latest successful
@@ -2992,7 +2993,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			tm.sites[i].lastAnswerWritable = !results[i].readOnly
 		}
 		tm.sites[i].probeFailed = results[i].err != nil
-		tm.sites[i].resetSilenceLocked()
+		tm.sites[i].readTimedOut = false
 		tm.sites[i].superReadOnly = results[i].superReadOnly
 		tm.sites[i].superReadOnlyKnown = results[i].err == nil && results[i].superReadOnlyKnown
 		prevStates[i] = tm.sites[i].state
@@ -6966,11 +6967,6 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 			}
 			if rs == nil && emptyDatadir {
 				return active.name, site.name
-			}
-			if tm.silentThisPoll(active) {
-				// The donor stopped answering (sharesHistory): there is
-				// nothing to clone from, and no other site is compared.
-				return "", ""
 			}
 		}
 	}

@@ -245,7 +245,8 @@ func (h *hangHarness) siteState(site string) v1beta1.SiteState {
 
 // A primary that hangs right after it answered a poll's probe costs that
 // poll one read timeout for each comparison left (every follower to converge,
-// the audit, recovery) and none for the empty-site check after them, and is
+// the audit, recovery) and none for the empty-site check after them, or one
+// per follower when it hangs in that check, and is
 // declared unreachable after three failed probes, as before.
 func TestHungPrimary_AfterProbeReadsPerPoll(t *testing.T) {
 	for _, tc := range []struct {
@@ -271,7 +272,7 @@ func TestHungPrimary_AfterProbeReadsPerPoll(t *testing.T) {
 			}},
 		{name: "a follower without a channel, hung in recovery", stmt: "CheckReadOnly", n: 4, step: "checkRecoveryWithConvergence", reads: 2,
 			arrange: func(h *hangHarness) { h.standby.dropChannel("uuid1:1-10") }},
-		{name: "two schemaless followers with foreign transactions, hung in the empty-site check", stmt: "CheckReadOnly", n: 5, step: "detectEmptySite", reads: 1,
+		{name: "two schemaless followers with foreign transactions, hung in the empty-site check", stmt: "CheckReadOnly", n: 5, step: "detectEmptySite", reads: 3,
 			arrange: func(h *hangHarness) {
 				h.readers[0].dropChannel("uuid8:1-3")
 				h.readers[1].dropChannel("uuid9:1-3")

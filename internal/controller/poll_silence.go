@@ -20,9 +20,9 @@ import (
 // the primary (siteTracker.readTimedOut), and the empty-site check with its
 // fallback, the last reads of a poll, wait for the next poll that finds it
 // answering: there is nothing to clone from a primary that does not answer.
-// A read that succeeds takes the mark off again, and the check waits for one
-// poll at most (siteTracker.silenceSpent): a primary that keeps failing one
-// read of every poll can still be cloned from.
+// A read that succeeds takes the mark off again, and the check is never put
+// off twice in a row (siteTracker.lookDeferred): a primary that keeps failing
+// one read of every poll can still be cloned from.
 //
 // No other step is skipped. Source convergence, the GTID audit, old-primary
 // recovery and the look at an interrupted clone all find out what decides
@@ -59,21 +59,12 @@ func (tm *TopologyManager) notePollRead(site *siteTracker, start time.Time, err 
 	tm.mu.Unlock()
 }
 
-// resetSilenceLocked starts a poll with no mark on site. When the poll
-// before ended with one, this poll's empty-site check runs whatever the
-// reads before it run into. Callers hold tm.mu.
-func (site *siteTracker) resetSilenceLocked() {
-	site.silenceSpent = site.readTimedOut && !site.silenceSpent
-	site.readTimedOut = false
-}
-
-// silentThisPoll reports whether the empty-site check skips site: it failed
-// this poll's liveness probe, or its latest read of this poll ran into its
-// timeout and the poll before did not end that way.
+// silentThisPoll reports whether site failed this poll's liveness probe, or
+// its latest read of this poll ran into its timeout.
 func (tm *TopologyManager) silentThisPoll(site *siteTracker) bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
-	return site.probeFailed || (site.readTimedOut && !site.silenceSpent)
+	return site.probeFailed || site.readTimedOut
 }
 
 // polledActivePrimary is confirmedActivePrimary for a step of the poll: it
@@ -91,14 +82,19 @@ func (tm *TopologyManager) polledActivePrimary(ctx context.Context) (*siteTracke
 }
 
 // answeringActivePrimary is polledActivePrimary for the empty-site check: it
-// does not ask a primary that is silent in this poll.
+// does not ask a primary whose latest read of this poll ran into its
+// timeout, unless it already put off the last look for that. Only a look that
+// asks the primary settles the debt: a poll whose probe failed keeps it.
 func (tm *TopologyManager) answeringActivePrimary(ctx context.Context) (*siteTracker, error) {
-	tm.mu.RLock()
+	tm.mu.Lock()
 	name := tm.activeSiteLocked()
-	site := tm.getSite(name)
-	tm.mu.RUnlock()
-	if site != nil && tm.silentThisPoll(site) {
-		return nil, fmt.Errorf("active site %q stopped answering during this poll", name)
+	if site := tm.getSite(name); site != nil && !site.probeFailed {
+		site.lookDeferred = site.readTimedOut && !site.lookDeferred
+		if site.lookDeferred {
+			tm.mu.Unlock()
+			return nil, fmt.Errorf("active site %q stopped answering during this poll", name)
+		}
 	}
+	tm.mu.Unlock()
 	return tm.polledActivePrimary(ctx)
 }

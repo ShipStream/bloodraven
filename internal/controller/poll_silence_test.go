@@ -335,22 +335,59 @@ func TestPollSilence_AnAnswerTakesTheMarkOff(t *testing.T) {
 	}
 }
 
-// The empty-site check waits for one poll, not for as long as some read of
-// every poll times out.
-func TestPollSilence_WaitsForOnePollAtMost(t *testing.T) {
+// The empty-site check is put off once, not for as long as some read of every
+// poll times out, and a poll whose probe failed does not count as the look
+// it owes.
+func TestPollSilence_IsNeverPutOffTwiceInARow(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		polls []string // what the poll's reads before the check ran into
+		want  []string // the site it found
+	}{
+		{"a timeout in every poll", []string{"timeout", "timeout", "timeout", "timeout"}, []string{"", "dc3", "", "dc3"}},
+		{"failed probes in between", []string{"timeout", "probe", "timeout", "probe", "timeout", "timeout"}, []string{"", "", "dc3", "", "", "dc3"}},
+		{"one timeout", []string{"timeout", "", "timeout"}, []string{"", "dc3", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWitnessFixture(t, witnessPrimarySet, witnessPrimarySet, witnessPrimarySet)
+			f.poll(t, 6)
+			freshDC3(f)
+			for poll, before := range tc.polls {
+				f.tm.mu.Lock()
+				f.tm.sites[0].readTimedOut, f.tm.sites[0].probeFailed = before == "timeout", before == "probe"
+				f.tm.mu.Unlock()
+				if _, empty := f.tm.detectEmptySite(context.Background()); empty != tc.want[poll] {
+					t.Errorf("poll %d (%s): empty site = %q, want %q", poll, before, empty, tc.want[poll])
+				}
+			}
+		})
+	}
+}
+
+// The same in whole polls: recovery's confirmation times out, the next probe
+// fails, and recovery's confirmation times out again. The primary stays
+// writable, and the third poll clones dc3 from it.
+func TestPollSilence_ClonesFromAFlappingPrimary(t *testing.T) {
 	f := newWitnessFixture(t, witnessPrimarySet, witnessPrimarySet, witnessPrimarySet)
+	primary := &lostReads{posServer: &posServer{lossServer: f.dc1}, clk: f.clk, takes: 4 * time.Second}
+	f.tm.sites[0].mysql = primary
 	f.poll(t, 6)
 	freshDC3(f)
-	for poll, want := range []string{"", "dc3", "", "dc3"} {
-		f.tm.mu.Lock()
-		f.tm.sites[0].resetSilenceLocked()
-		f.tm.sites[0].readTimedOut = true
-		f.tm.mu.Unlock()
-		if _, empty := f.tm.detectEmptySite(context.Background()); empty != want {
-			t.Errorf("poll %d: empty site = %q, want %q", poll, empty, want)
+	// The first CheckReadOnly of a poll is its probe, the second is source
+	// convergence's, the third recovery's.
+	for poll, nth := range []int{3, 1, 3} {
+		primary.arm("CheckReadOnly", nth, 1)
+		f.poll(t, 1)
+		if _, lost := primary.seen(""); lost != 1 || f.tm.sites[0].state != state.StateWritable {
+			t.Fatalf("setup: poll %d lost %d reads and left dc1 %s, want one and Writable", poll, lost, f.tm.sites[0].state)
 		}
-		f.tm.mu.Lock()
-		f.tm.sites[0].readTimedOut = true
-		f.tm.mu.Unlock()
+	}
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, _, clones, _ := f.dc3.counts(); clones > 0 {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("dc3 was not cloned")
+		}
 	}
 }
