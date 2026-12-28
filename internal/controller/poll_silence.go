@@ -17,15 +17,14 @@ import (
 // Unreachable came 16 to 24s late.
 //
 // The first later read of a poll that runs into its timeout therefore marks
-// the site (siteTracker.readTimedOut), and the steps that only repair or
-// create something skip a marked primary until the next poll that finds it
-// answering: source convergence of further followers, a follower's key work,
-// the look at an interrupted clone and the empty-site check.
+// the primary (siteTracker.readTimedOut), and the empty-site check with its
+// fallback, the last reads of a poll, wait for the next poll that finds it
+// answering: there is nothing to clone from a primary that does not answer.
 //
-// The GTID audit and old-primary recovery are never skipped, and neither is
-// a reclone's look at its donor: what they find decides whether a standby may
-// be promoted, so each asks the primary itself, whatever an earlier step ran
-// into.
+// No other step is skipped. Source convergence, the GTID audit, old-primary
+// recovery and the look at an interrupted clone all find out what decides
+// whether a standby may be promoted, so each asks the primary itself,
+// whatever an earlier step ran into.
 //
 // The mark is a scheduling hint and no evidence: detection still takes
 // FailureThreshold failed liveness probes, and no step takes a marked site
@@ -55,9 +54,9 @@ func (tm *TopologyManager) notePollRead(site *siteTracker, start time.Time, err 
 	tm.mu.Unlock()
 }
 
-// silentThisPoll reports whether a step that can wait should skip site: it
-// failed this poll's liveness probe, or a later read of this poll ran into
-// its timeout.
+// silentThisPoll reports whether the empty-site check skips site: it failed
+// this poll's liveness probe, or a later read of this poll ran into its
+// timeout.
 func (tm *TopologyManager) silentThisPoll(site *siteTracker) bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
@@ -78,7 +77,7 @@ func (tm *TopologyManager) polledActivePrimary(ctx context.Context) (*siteTracke
 	return active, err
 }
 
-// answeringActivePrimary is polledActivePrimary for a step that can wait: it
+// answeringActivePrimary is polledActivePrimary for the empty-site check: it
 // does not ask a primary that is silent in this poll.
 func (tm *TopologyManager) answeringActivePrimary(ctx context.Context) (*siteTracker, error) {
 	tm.mu.RLock()

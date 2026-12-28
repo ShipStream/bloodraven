@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -116,101 +115,25 @@ func TestSourceConvergence_HoldAfterAdmissionReleasesTheMutation(t *testing.T) {
 	}
 }
 
-// hangingIdentity is a clone recipient whose server_uuid reads after the
-// clone each run into their timeout.
-type hangingIdentity struct {
-	*identityMockMySQL
-	clk *clock.FakeClock
-}
-
-func (m *hangingIdentity) ReadGTIDSnapshot(ctx context.Context) (mysql.GTIDSnapshot, error) {
-	snap, err := m.identityMockMySQL.ReadGTIDSnapshot(ctx)
-	if err != nil {
-		m.clk.Advance(4 * time.Second)
-	}
-	return snap, err
-}
-
-// The poll loop's look at an interrupted clone's record asks for the
-// recipient's server_uuid three times, but only once of one that hangs: the
-// recipient may be the primary by then. Outside the poll loop it is always
-// asked three times.
-func TestPollSilence_PendingCloneIdentity(t *testing.T) {
-	begin := ""
-	completed := &mysql.CloneStatus{State: mysql.CloneStateCompleted, BeginTime: "2026-11-10 11:00:00.000"}
-	for _, tc := range []struct {
-		name        string
-		hangs, poll bool
-		want        int
-	}{
-		{"poll loop, connections lost", false, true, cloneServerUUIDProbeAttempts},
-		{"poll loop, hangs", true, true, 1},
-		{"bootstrap, hangs", true, false, cloneServerUUIDProbeAttempts},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := newMemCloneIdentityStore()
-			store.records["dc2"] = CloneIdentity{ServerUUID: cloneTestUUID0, PreviousCloneBegin: &begin}
-			f := newCloneIdentityFixture(cloneTestUUID0, cloneTestUUID1).withStore(store)
-			f.replica.mockMySQL.cloneCalls, f.replica.mockMySQL.cloneStatusVal = 1, completed
-			f.replica.afterErr = mysqldriver.ErrInvalidConn
-			clk := clock.NewFakeClock(time.Now())
-			f.tm.clock = clk
-			if tc.hangs {
-				f.tm.sites[1].mysql = &hangingIdentity{identityMockMySQL: f.replica, clk: clk}
-			}
-			if tc.poll {
-				f.tm.settlePendingCloneIdentities(context.Background())
-			} else {
-				f.tm.settleCloneIdentity(context.Background(), f.tm.sites[1].mysql, "dc2")
-			}
-			if f.replica.afterReads != tc.want {
-				t.Fatalf("server_uuid read %d times, want %d", f.replica.afterReads, tc.want)
-			}
-			if got := f.tm.silentThisPoll(&f.tm.sites[1]); got != (tc.hangs && tc.poll) {
-				t.Fatalf("recipient silent = %v", got)
-			}
-		})
-	}
-}
-
-// A record whose outcome is known is only removed, which reads no server: it
-// is removed while the recipient is down.
-func TestPollSilence_DecidedCloneRecordRemovedWhileTheRecipientIsDown(t *testing.T) {
-	first, store := interruptedClone(t, cloneTestUUID0, cloneTestUUID0)
-	next := first.successor(store)
-	store.set(func(s *memCloneIdentityStore) { s.resolveErr = errors.New("api unavailable") })
-	next.tm.settlePendingCloneIdentities(context.Background())
-	if _, ok := store.get("dc2"); !ok || len(next.reported) != 1 {
-		t.Fatalf("setup: record kept = %v, reported = %v, want it kept with one report", ok, next.reported)
-	}
-	store.set(func(s *memCloneIdentityStore) { s.resolveErr = nil })
-	next.tm.mu.Lock()
-	next.tm.sites[1].probeFailed = true
-	next.tm.mu.Unlock()
-	next.tm.cloneIdentity.nextLook = time.Time{}
-	next.tm.settlePendingCloneIdentities(context.Background())
-	if _, ok := store.get("dc2"); ok {
-		t.Fatal("the record was not removed while the recipient was down")
-	}
-}
-
-// A lost read does not put off a due review of an own-loss report: the report
-// keeps the only standby out of a failover, and the primary may be gone, and
-// with it the proof that ends the report, by the next poll.
-func TestPollSilence_OwnLossReviewRunsAfterALostRead(t *testing.T) {
-	f := newWitnessFixture(t, witnessPrimarySet, witnessPrimarySet, witnessHolderSet)
+// A follower is compared with the primary in source convergence although the
+// comparison of the one before it timed out: it finds what the follower lost
+// before its channel starts again.
+func TestPollSilence_EveryFollowerIsCompared(t *testing.T) {
+	f := newWitnessFixture(t, witnessPrimarySet, witnessPrimarySet, witnessPrimarySet)
 	f.poll(t, 6)
-	if rec := ownLossOf(f.tm, "dc2"); rec == nil || !rec.witness {
-		t.Fatalf("setup: dc2 own-loss record = %+v, want a witness report", rec)
+	primary := &lostReads{posServer: &posServer{lossServer: f.dc1}, clk: f.clk, takes: 4 * time.Second}
+	primary.arm("GetGtidExecuted", 1, 1)
+	f.tm.sites[0].mysql = primary
+	stopped := func(m *mockMySQL) *mysql.ReplicaStatus {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.replicaStatusVal.SQLRunning = false
+		return m.replicaStatusVal
 	}
-	setGTID(f.dc3, witnessPrimarySet)
-	f.clk.Advance(gtidAuditInterval)
-	f.dc2.mockMySQL.mu.Lock()
-	f.dc2.mockMySQL.replicaStatusErr = mysqldriver.ErrInvalidConn
-	f.dc2.mockMySQL.mu.Unlock()
-	f.poll(t, 1)
-	if rec := ownLossOf(f.tm, "dc2"); rec != nil {
-		t.Fatalf("dc2 own-loss record = %+v after the poll that lost a read, want it reviewed and ended", rec)
+	siteRepl := []*mysql.ReplicaStatus{nil, stopped(f.dc2.mockMySQL), stopped(f.dc3.mockMySQL)}
+	f.tm.checkSourceConvergence(context.Background(), siteRepl)
+	if !f.tm.sites[0].readTimedOut || primary.calls["GetGtidExecuted"] < 2 {
+		t.Fatalf("the primary's set was read %d times (timed out: %v), want again after the timeout", primary.calls["GetGtidExecuted"], f.tm.sites[0].readTimedOut)
 	}
 }
 

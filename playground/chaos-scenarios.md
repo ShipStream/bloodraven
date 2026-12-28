@@ -1575,7 +1575,7 @@ Found on a k3d playground with the `playground/ledger` workload, which records e
 
 **History**: Before the fixes, every poll re-probed the hung site in several follow-up checks, and promotion took ~48s (now ~25s). The sidecar's liveness probe followed MySQL, and its startup safety net blocked unbounded before the HTTP server started. The sidecar crash-looped during the hang, and the old primary stayed writable for 21-43s after resuming (now 0.5s).
 
-A freeze that landed just after a poll's probe had been answered still cost up to four more read timeouts: the rest of that poll read the frozen primary once per step, and promotion came after 37s or more (2 of 47 CI runs over the 35s budget; the others took 19-22s). After the first read that ran into its timeout, the poll now skips the steps that can wait, so such a freeze costs one to three read timeouts. The scenario reports its freeze-to-promotion time as a measurement, also when it passes.
+A freeze that landed just after a poll's probe had been answered still cost up to four more read timeouts: the rest of that poll read the frozen primary once per step, and promotion came after 37s or more (2 of 47 CI runs over the 35s budget; the others took 19-22s). The empty-site check at the end of the poll, up to two of those reads, now skips a primary whose read ran into its timeout, so such a freeze costs one to three read timeouts. The scenario reports its freeze-to-promotion time as a measurement, also when it passes.
 
 ### 58. Hung Reader {#58-hung-reader}
 **Category**: Gray failure / RTO | **Risk**: Medium | **Automated**: `58-hung-reader-does-not-slow-failover`

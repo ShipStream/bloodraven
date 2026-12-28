@@ -565,7 +565,7 @@ type siteTracker struct {
 	probeFailed bool
 	// readTimedOut: the site answered this poll's liveness probe, and a
 	// later read of the same poll ran into its timeout (poll_silence.go).
-	// It defers steps of that poll that can wait, and nothing else: it is
+	// It defers the empty-site check to the next poll, and nothing else: it is
 	// no failed probe, so it changes neither failCount nor the state.
 	// Protected by TopologyManager.mu.
 	readTimedOut bool

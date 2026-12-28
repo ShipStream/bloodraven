@@ -67,7 +67,7 @@ func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl 
 	tm.mu.Lock()
 	changed := tm.clearActiveSourceConvergenceLocked()
 	tm.mu.Unlock()
-	active, err := tm.answeringActivePrimary(ctx)
+	active, err := tm.polledActivePrimary(ctx)
 	if err != nil {
 		return handled, changed
 	}
@@ -108,11 +108,6 @@ func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl 
 		}
 		if suppressed {
 			changed = tm.setSourceConvergence(site, repl, sourceConvergencePending, sourceReasonSourceMismatch, active.host) || changed
-			continue
-		}
-		if tm.silentThisPoll(active) {
-			// It stopped answering while an earlier follower was converged.
-			changed = tm.setSourceConvergence(site, repl, sourceConvergencePending, sourceReasonActiveProbeFailed, active.host) || changed
 			continue
 		}
 		// The mutation runs as an admitted follower mutation, so a handoff

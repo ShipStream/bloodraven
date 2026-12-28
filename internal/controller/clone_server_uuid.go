@@ -91,19 +91,10 @@ const (
 //
 // after is the recipient's server_uuid read after the clone, "" when it
 // was not read.
-//
-// polled is the recipient's tracker when the poll loop asks, nil otherwise.
-// The poll loop stops asking a recipient that hangs (poll_silence.go) and
-// looks again later: the recipient may be the primary by then.
-func (tm *TopologyManager) verifyCloneServerUUIDRotated(ctx context.Context, recipient mysql.Checker, site, before string, polled *siteTracker) (verdict cloneIdentityVerdict, after string) {
+func (tm *TopologyManager) verifyCloneServerUUIDRotated(ctx context.Context, recipient mysql.Checker, site, before string) (verdict cloneIdentityVerdict, after string) {
 	var err error
 	for attempt := 0; attempt < cloneServerUUIDProbeAttempts; attempt++ {
-		start := tm.clock.Now()
-		after, err = readServerUUID(ctx, recipient)
-		if polled != nil {
-			tm.notePollRead(polled, start, err)
-		}
-		if err == nil || ctx.Err() != nil || (polled != nil && tm.silentThisPoll(polled)) {
+		if after, err = readServerUUID(ctx, recipient); err == nil || ctx.Err() != nil {
 			break
 		}
 	}
@@ -449,7 +440,7 @@ func (tm *TopologyManager) cloneCompletedInProcess(ctx context.Context, recipien
 	if before == "" && recorded {
 		before = p.rec.ServerUUID
 	}
-	verdict, after := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, before, nil)
+	verdict, after := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, before)
 	if !recorded {
 		// No record whose removal waits for the marker: the installed
 		// clone is marked on the site's timeline now, best effort.
@@ -472,12 +463,6 @@ func (tm *TopologyManager) cloneCompletedInProcess(ctx context.Context, recipien
 // recipient can tell it yet (see the comment above CloneIdentity). It is
 // called where no CLONE INSTANCE of this manager is running on the site.
 func (tm *TopologyManager) settleCloneIdentity(ctx context.Context, recipient mysql.Checker, site string) {
-	tm.lookAtCloneIdentity(ctx, recipient, site, nil)
-}
-
-// lookAtCloneIdentity is settleCloneIdentity; polled is site's tracker when
-// the poll loop looks (verifyCloneServerUUIDRotated), nil otherwise.
-func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient mysql.Checker, site string, polled *siteTracker) {
 	if _, err := tm.loadCloneIdentities(ctx); err != nil {
 		tm.logger.Warn("could not read the recorded server_uuids of clone recipients", "site", site, "error", err)
 		return
@@ -490,19 +475,6 @@ func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient my
 	}
 	if p.decided {
 		tm.finishCloneIdentity(ctx, site)
-		return
-	}
-	if polled != nil && tm.silentThisPoll(polled) {
-		// It would only cost the poll another timeout. A site that
-		// answered its probe is looked at again at the next poll.
-		tm.mu.RLock()
-		answered := !polled.probeFailed
-		tm.mu.RUnlock()
-		if answered {
-			tm.cloneIdentity.mu.Lock()
-			tm.cloneIdentity.nextLook = time.Time{}
-			tm.cloneIdentity.mu.Unlock()
-		}
 		return
 	}
 	var st *mysql.CloneStatus
@@ -556,7 +528,7 @@ func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient my
 		// The recorded clone's Completed row: it installed.
 		tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.restarted, p.installed = true, true })
 		tm.markSiteCloned(ctx, site)
-		if verdict, _ := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, p.rec.ServerUUID, polled); verdict == cloneIdentityUnreadAfter {
+		if verdict, _ := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, p.rec.ServerUUID); verdict == cloneIdentityUnreadAfter {
 			return
 		}
 		tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.decided = true })
@@ -607,7 +579,7 @@ func (tm *TopologyManager) settlePendingCloneIdentities(ctx context.Context) {
 			tm.cloneIdentity.settleMu.Unlock()
 			continue
 		}
-		tm.lookAtCloneIdentity(ctx, site.mysql, name, site)
+		tm.settleCloneIdentity(ctx, site.mysql, name)
 	}
 }
 

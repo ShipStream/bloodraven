@@ -244,8 +244,8 @@ func (h *hangHarness) siteState(site string) v1beta1.SiteState {
 }
 
 // A primary that hangs right after it answered a poll's probe costs that
-// poll at most three read timeouts, one for the step that finds it hung and one
-// each for the audit and recovery after it, and is declared unreachable after three failed probes, as before.
+// poll one read timeout for each comparison left (every follower to converge,
+// the audit, recovery) and none for the empty-site check after them, and is declared unreachable after three failed probes, as before.
 func TestHungPrimary_AfterProbeReadsPerPoll(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -263,7 +263,7 @@ func TestHungPrimary_AfterProbeReadsPerPoll(t *testing.T) {
 		{name: "healthy followers, hung in the audit", stmt: "CheckReadOnly", n: 3, step: "auditFollowerDivergence", reads: 2},
 		{name: "one follower to converge, hung in its GTID check", stmt: "CheckReadOnly", n: 2, step: "checkSourceConvergence", reads: 3,
 			arrange: func(h *hangHarness) { h.standby.stopChannel("") }},
-		{name: "two followers to converge, hung in the first one's GTID check", stmt: "CheckReadOnly", n: 2, step: "checkSourceConvergence", reads: 3,
+		{name: "two followers to converge, hung in the first one's GTID check", stmt: "CheckReadOnly", n: 2, step: "checkSourceConvergence", reads: 4,
 			arrange: func(h *hangHarness) {
 				h.standby.stopChannel("")
 				h.readers[0].stopChannel("")
@@ -305,8 +305,8 @@ func TestHungPrimary_AfterProbeReadsPerPoll(t *testing.T) {
 				if probe == 3 {
 					// Those reads, two failed probes and three poll
 					// intervals; the third probe is the last thing left.
-					if d := h.clock.Since(frozen); d > 5*hungReadCost+3*2*time.Second {
-						t.Errorf("the third failed probe started %s after the freeze, want at most 26s", d)
+					if d := h.clock.Since(frozen); d > time.Duration(tc.reads+2)*hungReadCost+3*2*time.Second {
+						t.Errorf("the third failed probe started %s after the freeze, want at most %s", d, time.Duration(tc.reads+2)*hungReadCost+3*2*time.Second)
 					}
 				}
 				h.step()
