@@ -101,3 +101,53 @@ func TestSourceConvergence_HoldAfterAdmissionReleasesTheMutation(t *testing.T) {
 		t.Fatalf("handoff after a held convergence: %v", err)
 	}
 }
+
+// The poll loop's look at an interrupted clone's record costs a recipient
+// that stopped answering one read, and marks it: the recipient may be the
+// primary by then. Outside the poll loop the read is retried.
+func TestReadFailed_PendingCloneIdentityReadOnce(t *testing.T) {
+	begin := ""
+	rec := CloneIdentity{ServerUUID: cloneTestUUID0, PreviousCloneBegin: &begin}
+	completed := &mysql.CloneStatus{State: mysql.CloneStateCompleted, BeginTime: "2026-11-10 11:00:00.000"}
+	setup := func() *cloneIdentityFixture {
+		store := newMemCloneIdentityStore()
+		store.records["dc2"] = rec
+		f := newCloneIdentityFixture(cloneTestUUID0, cloneTestUUID1).withStore(store)
+		f.replica.mockMySQL.cloneCalls, f.replica.mockMySQL.cloneStatusVal = 1, completed
+		return f
+	}
+
+	t.Run("server_uuid", func(t *testing.T) {
+		f := setup()
+		f.replica.afterErr = mysqldriver.ErrInvalidConn
+		f.tm.settlePendingCloneIdentities(context.Background())
+		if f.replica.afterReads != 1 || !f.tm.silentThisPoll(&f.tm.sites[1]) {
+			t.Fatalf("reads = %d, marked = %v, want one read and the mark", f.replica.afterReads, f.tm.silentThisPoll(&f.tm.sites[1]))
+		}
+	})
+	t.Run("server_uuid, clone status before the clone unknown", func(t *testing.T) {
+		f := setup()
+		f.tm.cloneIdentity.store.(*memCloneIdentityStore).records["dc2"] = CloneIdentity{ServerUUID: cloneTestUUID0}
+		f.replica.afterErr = mysqldriver.ErrInvalidConn
+		f.tm.settlePendingCloneIdentities(context.Background())
+		if f.replica.afterReads != 1 || !f.tm.silentThisPoll(&f.tm.sites[1]) {
+			t.Fatalf("reads = %d, marked = %v, want one read and the mark", f.replica.afterReads, f.tm.silentThisPoll(&f.tm.sites[1]))
+		}
+	})
+	t.Run("clone_status", func(t *testing.T) {
+		f := setup()
+		f.tm.sites[1].mysql = &cloneStatusReplica{identityMockMySQL: f.replica, err: mysqldriver.ErrInvalidConn}
+		f.tm.settlePendingCloneIdentities(context.Background())
+		if f.replica.afterReads != 0 || !f.tm.silentThisPoll(&f.tm.sites[1]) {
+			t.Fatalf("reads = %d, marked = %v, want no further read and the mark", f.replica.afterReads, f.tm.silentThisPoll(&f.tm.sites[1]))
+		}
+	})
+	t.Run("bootstrap retries", func(t *testing.T) {
+		f := setup()
+		f.replica.afterErr = mysqldriver.ErrInvalidConn
+		f.tm.settleCloneIdentity(context.Background(), f.replica, "dc2")
+		if f.replica.afterReads != cloneServerUUIDProbeAttempts || f.tm.silentThisPoll(&f.tm.sites[1]) {
+			t.Fatalf("reads = %d, marked = %v, want %d reads and no mark", f.replica.afterReads, f.tm.silentThisPoll(&f.tm.sites[1]), cloneServerUUIDProbeAttempts)
+		}
+	})
+}

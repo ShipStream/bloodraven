@@ -3,11 +3,8 @@ package controller
 import (
 	"context"
 	"errors"
-	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
-
-	"github.com/shipstream/bloodraven/internal/state"
 )
 
 // A server that hangs answers nothing, and each read of it costs the poll
@@ -45,36 +42,4 @@ func (tm *TopologyManager) silentThisPoll(site *siteTracker) bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	return site.probeFailed || site.readFailed
-}
-
-// briefProbeTimeout bounds the liveness probe of a down reader in a poll that
-// must not wait for it (briefDownProbes): long enough for a new connection
-// to a server that is alive, half of what a hung one costs otherwise.
-const briefProbeTimeout = 2 * time.Second
-
-// primaryFailureCounting reports whether a writable primary-candidate
-// failed its last probes and is not declared Unreachable yet. A poll waits
-// for all its probes, so while it is so, a hung reader's due probe would
-// delay the next count by a full timeout; the poll gives it
-// briefProbeTimeout instead (downNonPromotable). It is not skipped: a
-// reader that comes back writable must be seen by the poll that decides the
-// failover, which then fences it first.
-func (tm *TopologyManager) primaryFailureCounting() bool {
-	tm.mu.RLock()
-	defer tm.mu.RUnlock()
-	for i := range tm.sites {
-		if s := &tm.sites[i]; s.state == state.StateWritable && s.isPromotable() && s.failCount > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// downNonPromotable reports whether site is declared Unreachable and is
-// never promoted (a reader or a DR site). A promotable site keeps the full
-// probe timeout: the failover may need it.
-func (tm *TopologyManager) downNonPromotable(site *siteTracker) bool {
-	tm.mu.RLock()
-	defer tm.mu.RUnlock()
-	return !site.isPromotable() && site.state == state.StateUnreachable
 }

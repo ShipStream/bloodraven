@@ -398,42 +398,6 @@ func downReaderHarness(t *testing.T) (*hangHarness, *hangingMySQL) {
 	return h, reader
 }
 
-// While a primary's failure is being counted, the due probe of a reader
-// that is already Unreachable and hangs costs the poll 2s, not its full 4s
-// timeout: it would only delay the next count (scenario 58).
-func TestHungReader_BrieflyProbedWhilePrimaryFailureIsCounted(t *testing.T) {
-	h, reader := downReaderHarness(t)
-	h.primary.setError(errDown)
-	h.step() // the first failed probe; the reader may be due here
-	reader.takeHungReads()
-	h.clock.Advance(time.Minute) // the reader's backoff has elapsed
-	if took := h.step(); took != 2*time.Second {
-		t.Errorf("the second failed probe's poll took %s, want 2s", took)
-	}
-	if reads := reader.takeHungReads(); !slices.Equal(reads, []string{"CheckReadOnly"}) {
-		t.Errorf("the second failed probe's poll read the hung reader %v, want its probe alone", reads)
-	}
-	h.step()
-	// The reader's backoff goes on from the brief probe. The failover at
-	// the third count reads every site's set beside the promotion
-	// (readOwnLossWitnesses); that is no probe.
-	if reads := reader.takeHungReads(); slices.Contains(reads, "CheckReadOnly") {
-		t.Errorf("the hung reader was probed again at the third count (reads %v)", reads)
-	}
-	if got := h.siteState("dc1"); got != v1beta1.SiteStateUnreachable {
-		t.Errorf("dc1 = %s after three failed probes, want Unreachable", got)
-	}
-
-	reader.setHung(false)
-	h.clock.Advance(time.Minute)
-	for i := 0; i < 3; i++ {
-		h.step()
-	}
-	if got := h.siteState("reader1"); got != v1beta1.SiteStateReadOnly {
-		t.Errorf("reader1 = %s once it answers again, want ReadOnly", got)
-	}
-}
-
 // A down reader that comes back writable while a primary's failure is
 // counted is seen by the poll that decides the failover: it is fenced
 // before the standby is promoted, never beside it.

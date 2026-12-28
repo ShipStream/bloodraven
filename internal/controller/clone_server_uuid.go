@@ -99,12 +99,23 @@ const (
 //
 // after is the recipient's server_uuid read after the clone, "" when it
 // was not read.
-func (tm *TopologyManager) verifyCloneServerUUIDRotated(ctx context.Context, recipient mysql.Checker, site, before string) (verdict cloneIdentityVerdict, after string) {
+//
+// polled is the recipient's tracker when the poll loop asks, nil otherwise.
+// The poll loop reads once, marks a read that got no answer
+// (noteReadFailed), and looks again after cloneIdentityRetryInterval.
+func (tm *TopologyManager) verifyCloneServerUUIDRotated(ctx context.Context, recipient mysql.Checker, site, before string, polled *siteTracker) (verdict cloneIdentityVerdict, after string) {
 	var err error
-	for attempt := 0; attempt < cloneServerUUIDProbeAttempts; attempt++ {
+	attempts := cloneServerUUIDProbeAttempts
+	if polled != nil {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		if after, err = readServerUUID(ctx, recipient); err == nil || ctx.Err() != nil {
 			break
 		}
+	}
+	if polled != nil {
+		tm.noteReadFailed(polled, err)
 	}
 	if err != nil {
 		after = ""
@@ -448,7 +459,7 @@ func (tm *TopologyManager) cloneCompletedInProcess(ctx context.Context, recipien
 	if before == "" && recorded {
 		before = p.rec.ServerUUID
 	}
-	verdict, after := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, before)
+	verdict, after := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, before, nil)
 	if !recorded {
 		// No record whose removal waits for the marker: the installed
 		// clone is marked on the site's timeline now, best effort.
@@ -471,6 +482,12 @@ func (tm *TopologyManager) cloneCompletedInProcess(ctx context.Context, recipien
 // recipient can tell it yet (see the comment above CloneIdentity). It is
 // called where no CLONE INSTANCE of this manager is running on the site.
 func (tm *TopologyManager) settleCloneIdentity(ctx context.Context, recipient mysql.Checker, site string) {
+	tm.lookAtCloneIdentity(ctx, recipient, site, nil)
+}
+
+// lookAtCloneIdentity is settleCloneIdentity; polled is site's tracker when
+// the poll loop looks (verifyCloneServerUUIDRotated), nil otherwise.
+func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient mysql.Checker, site string, polled *siteTracker) {
 	if _, err := tm.loadCloneIdentities(ctx); err != nil {
 		tm.logger.Warn("could not read the recorded server_uuids of clone recipients", "site", site, "error", err)
 		return
@@ -491,6 +508,9 @@ func (tm *TopologyManager) settleCloneIdentity(ctx context.Context, recipient my
 		st, err = recipient.CloneStatus(probeCtx)
 		return err
 	}); err != nil {
+		if polled != nil {
+			tm.noteReadFailed(polled, err)
+		}
 		return
 	}
 	state, begin := "", ""
@@ -525,6 +545,9 @@ func (tm *TopologyManager) settleCloneIdentity(ctx context.Context, recipient my
 		after, err := readServerUUID(ctx, recipient)
 		switch {
 		case err != nil:
+			if polled != nil {
+				tm.noteReadFailed(polled, err)
+			}
 		case after != p.rec.ServerUUID:
 			tm.logger.Info("clone recipient server_uuid rotated", "site", site, "previousServerUuid", p.rec.ServerUUID, "serverUuid", after)
 			tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.decided, p.installed = true, true })
@@ -536,7 +559,7 @@ func (tm *TopologyManager) settleCloneIdentity(ctx context.Context, recipient my
 		// The recorded clone's Completed row: it installed.
 		tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.restarted, p.installed = true, true })
 		tm.markSiteCloned(ctx, site)
-		if verdict, _ := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, p.rec.ServerUUID); verdict == cloneIdentityUnreadAfter {
+		if verdict, _ := tm.verifyCloneServerUUIDRotated(ctx, recipient, site, p.rec.ServerUUID, polled); verdict == cloneIdentityUnreadAfter {
 			return
 		}
 		tm.markCloneIdentity(site, p.rec, func(p *pendingCloneIdentity) { p.decided = true })
@@ -592,7 +615,7 @@ func (tm *TopologyManager) settlePendingCloneIdentities(ctx context.Context) {
 			// waits for the next look.
 			continue
 		}
-		tm.settleCloneIdentity(ctx, site.mysql, name)
+		tm.lookAtCloneIdentity(ctx, site.mysql, name, site)
 	}
 }
 
