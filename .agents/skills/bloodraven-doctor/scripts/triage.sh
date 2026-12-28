@@ -477,7 +477,7 @@ if [[ -n "${FG_METRICS//[[:space:]]/}" ]]; then
     echo "Fence gate metrics (operator /metrics; the leader's):"
     printf '%s\n' "$FG_METRICS" | sed -e '/^$/d' -e 's/^/  /'
     if grep -qE '^bloodraven_fence_gate_pod_proof_armed\{[^}]*\} 0$' <<<"$FG_METRICS" && ! grep -qE '^bloodraven_fence_gate_legacy_primary\{[^}]*\} 1$' <<<"$FG_METRICS"; then
-        echo "  Pod proof not armed: the operator started or changed leader within about a minute (the gate is cold for ~55s), or no witness sidecar"
+        echo "  Pod proof not armed: the operator started or changed leader within about a minute (the gate is cold for ~60s), or no witness sidecar"
         echo "  is heard. A failover now waits for the lease bound or for a witness. Check the other sites' sidecars (sidecar-probe.sh ... ping)."
     fi
     FG_UNDISCOVERABLE=$(grep -E '^bloodraven_promotion_session_discoverable\{[^}]*\} 0$' <<<"$FG_METRICS" | sed -E 's/.*site="([^"]*)".*/\1/' | sort -u | tr '\n' ' ' || true)

@@ -22,6 +22,12 @@ const fenceGateSlack = 3 * time.Second
 // relayLogDrainBound is the emergency promotion's relay log drain bound.
 const relayLogDrainBound = 30 * time.Second
 
+// coldClassification is how long a new operator takes to classify every
+// site with the default thresholds (failureThreshold x pollInterval). Until
+// then its answers are marked initializing, and a sidecar that attested the
+// operator's outage goes on attesting it.
+const coldClassification = 6 * time.Second
+
 // coldBoundSlack covers the poll and status write after the promotion.
 const coldBoundSlack = 10 * time.Second
 
@@ -53,13 +59,13 @@ func fenceGateTiming(mfg *v1beta1.MysqlFailoverGroup) sidecar.FenceTiming {
 // emergency failover (or the re-assert of a replaced primary pod) can take
 // at most when the operator starts cold (plans/final.md §7): the gate
 // proves nothing from pods it never heard until a witness sidecar, which
-// lost the operator during its outage, has been answered again (within one
-// check interval I) and its attestations have run out (TTL), or the
+// lost the operator during its outage, has been answered by an operator that
+// classified the sites (C, then within one check interval I) and its attestations have run out (TTL), or the
 // lease of a pod renewed just before the start has (L), whichever is
 // later; then the request timeout, the fence budget B and the slack s; then
 // the relay log drain, and slack for the poll and status write after the
-// promotion. About 93s with the defaults and two sites.
+// promotion. About 99s with the defaults and two sites.
 func coldFailoverBound(t sidecar.FenceTiming) time.Duration {
-	coverage := max(t.LeaseTimeout, t.CheckInterval+t.AttestationTTL())
+	coverage := max(t.LeaseTimeout, coldClassification+t.CheckInterval+t.AttestationTTL())
 	return coverage + t.RequestTimeout() + t.FenceBudget() + fenceGateSlack + relayLogDrainBound + coldBoundSlack
 }

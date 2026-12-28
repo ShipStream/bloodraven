@@ -954,6 +954,16 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 		// the promotion sessions ended (attemptCandidatePodProofLocked).
 		answerActive, activePod = "", ""
 	}
+	// By index: the poll writes other fields of a tracker without tm.mu, so a
+	// copy of one would race with it.
+	unclassified := false
+	for i := range tm.sites {
+		s := &tm.sites[i]
+		if s.isPromotable() && s.state == state.StateUnknown && !tm.classificationOverdueLocked(s) {
+			unclassified = true
+			break
+		}
+	}
 	known := report != nil && tm.getSite(report.Site) != nil
 	var knownPeers map[string]bool
 	if known && len(report.Peers) > 0 {
@@ -990,6 +1000,7 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 			answer.Demotes = append(answer.Demotes, sidecar.Demotion{Site: site, Token: tm.fence.holds[site].token})
 		}
 	}
+	answer.Initializing = unclassified && answer.ActiveSite == "" && len(answer.Demotes) == 0
 	accepted := req.Accepted && known
 	if accepted {
 		answer.Accepted = true

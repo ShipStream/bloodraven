@@ -209,7 +209,9 @@ type PeerPing struct {
 	// Pod is the peer's pod name (protocol 3); empty before.
 	Pod string `json:"pod,omitempty"`
 	// OperatorReachable is whether this sidecar's latest /active-site
-	// request was answered; true before its first.
+	// request was answered; true before its first. After an unanswered one
+	// it stays false until an answer ends the outage
+	// (ActiveSiteAnswer.endsOutage).
 	OperatorReachable bool `json:"operatorReachable"`
 	// View is this sidecar's cached operator view, as /peer/active-site
 	// serves it; nil when it has none.
@@ -279,6 +281,21 @@ type ActiveSiteAnswer struct {
 	// RejectReason says why the report was not accepted (one of the
 	// Reject* values); empty when it was.
 	RejectReason string `json:"rejectReason,omitempty"`
+	// Initializing: the operator has not classified the group's sites since
+	// it started, so an answer without an active site says nothing about
+	// them yet. A sidecar that reports an operator outage to its peers goes
+	// on reporting it (endsOutage). Never set on an answer that names an
+	// active site or carries a demotion; an operator before v1.13.0 never
+	// sets it, and a sidecar before it ignores it.
+	Initializing bool `json:"initializing,omitempty"`
+}
+
+// endsOutage reports whether the answer ends an operator outage this
+// sidecar reports to its peers. An initializing operator may be gone again
+// before the primary's own sidecar has asked it, and nothing would then
+// vouch for a primary whose lease ran out in the outage (#419).
+func (a ActiveSiteAnswer) endsOutage() bool {
+	return !a.Initializing || a.ActiveSite != "" || len(a.Demotes) > 0
 }
 
 // ReportAccepted reports whether the operator recorded the report this
@@ -379,7 +396,8 @@ type SidecarReport struct {
 	// ReachableForMs is how long every /active-site request of the sidecar
 	// has been answered: since it started, or since its first answered
 	// request after its latest unanswered one; 0 when the previous request
-	// was not answered. The sidecar reports the operator down to its peers only
+	// was not answered, or was answered by an operator that is still
+	// initializing after one that was not (ActiveSiteAnswer.endsOutage). The sidecar reports the operator down to its peers only
 	// outside such a run, so the operator knows the latest time it may have.
 	ReachableForMs int64
 	Fence          FenceReport

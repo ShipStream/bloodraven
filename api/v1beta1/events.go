@@ -127,7 +127,7 @@ const (
 	// that the old primary is being demoted, and promotes once every pod of
 	// its site proves its fence, or once a peer sidecar vouches that its
 	// operator lease has run out (sidecar.leaseTimeout plus about 10s after
-	// the demotion; up to about 55s after an operator start). With no
+	// the demotion; up to about 60s after an operator start). With no
 	// witness sidecar it waits. The message names both sites and what the
 	// failover waits for. See [Fencing an old primary the operator cannot
 	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
