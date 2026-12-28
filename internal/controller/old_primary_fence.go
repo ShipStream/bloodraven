@@ -3127,24 +3127,25 @@ func readSessionGTIDSnapshot(ctx context.Context, sess mysql.Session) (mysql.GTI
 // answers read-only (rerr when not read), and its GTID_EXECUTED (gerr when
 // not read). The pod it names is SQL-heard; every other pod of the peer the
 // operator heard in the window must not answer writable either, or the
-// peer does not count as read-only.
-func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker) (readOnly bool, gtid string, rerr, gerr error) {
+// peer does not count as read-only. fresh reports, of the same server, that
+// it has no replication channel and no user schemas (sessionServerFresh).
+func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker) (readOnly bool, gtid string, fresh bool, rerr, gerr error) {
 	var sess mysql.Session
 	if rerr = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		var err error
 		sess, err = s.mysql.PinSession(probeCtx)
 		return err
 	}); rerr != nil {
-		return false, "", rerr, nil
+		return false, "", false, rerr, nil
 	}
 	defer func() { _ = sess.Close() }()
 	start := tm.clock.Now()
 	id, rerr := probeSessionIdentity(ctx, sess)
 	if rerr != nil {
-		return false, "", rerr, nil
+		return false, "", false, rerr, nil
 	}
 	if !id.probe.ReadOnly {
-		return false, "", nil, nil
+		return false, "", false, nil, nil
 	}
 	// For the re-assert a peer is proven read-only only with
 	// super_read_only=1 too: read_only=1 alone is a partially cleared
@@ -3158,7 +3159,7 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 	// when the re-assert runs.
 	if id.sroKnown && !id.probe.SuperReadOnly {
 		tm.raiseReassertPeerFence(ctx, s.name, sess)
-		return false, "", fmt.Errorf("peer %s reads super_read_only=0: not proven read-only", s.name), nil
+		return false, "", false, fmt.Errorf("peer %s reads super_read_only=0: not proven read-only", s.name), nil
 	}
 	if id.identified {
 		pod := tm.observeSQL(s.name, id.probe, start, tm.clock.Now())
@@ -3166,7 +3167,7 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 		ok, writable := tm.peerPodsNotWritableLocked(s.name, pod, tm.clock.Now())
 		tm.fence.mu.Unlock()
 		if !ok {
-			return false, "", fmt.Errorf("pods %s of the site answer writable", strings.Join(writable, ", ")), nil
+			return false, "", false, fmt.Errorf("pods %s of the site answer writable", strings.Join(writable, ", ")), nil
 		}
 	}
 	gerr = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
@@ -3174,8 +3175,27 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 		gtid, err = sess.GetGtidExecuted(probeCtx)
 		return err
 	})
-	return true, gtid, nil, gerr
+	return true, gtid, gerr == nil && sessionServerFresh(ctx, sess), nil, gerr
 }
+
+// sessionServerFresh reports whether the server of sess has no replication
+// channel and holds no user schemas: the state every site of a new group
+// boots in, and that a site with a new data directory is in until it is
+// cloned. It fails safe (false) when a read fails.
+func sessionServerFresh(ctx context.Context, sess mysql.Session) bool {
+	err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		if rs, err := sess.ShowReplicaStatus(probeCtx); err != nil || rs != nil {
+			return errors.Join(err, errServerNotFresh)
+		}
+		if has, err := sess.HasUserSchemas(probeCtx); err != nil || has {
+			return errors.Join(err, errServerNotFresh)
+		}
+		return nil
+	})
+	return err == nil
+}
+
+var errServerNotFresh = errors.New("the server has replication history or user schemas")
 
 // logReassertDeferred logs a deferred re-assert once per site, pod and
 // reason.

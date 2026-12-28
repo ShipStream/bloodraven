@@ -864,6 +864,13 @@ func (s *mockSession) ShowReplicaStatus(context.Context) (*mysql.ReplicaStatus, 
 	return s.m.showReplicaStatus(pin)
 }
 
+func (s *mockSession) HasUserSchemas(ctx context.Context) (bool, error) {
+	if _, err := s.pin(); err != nil {
+		return false, err
+	}
+	return s.m.HasUserSchemas(ctx)
+}
+
 func (s *mockSession) ReadGTIDSnapshot(context.Context) (mysql.GTIDSnapshot, error) {
 	pin, err := s.pin()
 	if err != nil {

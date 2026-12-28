@@ -290,6 +290,11 @@ func (s *restoreSimSession) GetGtidExecuted(ctx context.Context) (string, error)
 func (s *restoreSimSession) ShowReplicaStatus(ctx context.Context) (*mysql.ReplicaStatus, error) {
 	return s.m.ShowReplicaStatus(ctx)
 }
+
+// HasUserSchemas is not read in these trials: they model no fresh server.
+func (s *restoreSimSession) HasUserSchemas(context.Context) (bool, error) {
+	return false, mysql.ErrSessionUnsupported
+}
 func (s *restoreSimSession) ChangeReplicationSource(ctx context.Context, opts mysql.ReplicationSourceOpts) error {
 	return s.m.ChangeReplicationSource(ctx, opts)
 }

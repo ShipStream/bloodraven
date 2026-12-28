@@ -70,13 +70,17 @@ func TestPrimaryReassert_InitRestoreSeed(t *testing.T) {
 		peerRepl    *mysql.ReplicaStatus
 		seedRepl    *mysql.ReplicaStatus
 		want        bool
+		wantDNS     int
 	}{
 		{name: "fenced seed with a partial load is lifted", suppressed: true, seed: "dc1", peerSchemas: &no, want: true},
 		{name: "peer with user schemas needs a human", suppressed: true, seed: "dc1", peerSchemas: &yes},
 		{name: "peer with replication history needs a human", suppressed: true, seed: "dc1", peerSchemas: &no, peerRepl: &mysql.ReplicaStatus{}},
 		{name: "seed with replication configured is not the seed", suppressed: true, seed: "dc1", peerSchemas: &no, seedRepl: &mysql.ReplicaStatus{}},
 		{name: "no recorded seed: observed site stays fenced", suppressed: true, peerSchemas: &no},
-		{name: "restore succeeded: no restore authority", seed: "dc1", peerSchemas: &no},
+		// Nothing was cloned yet, and nothing can be without a writable
+		// donor: the observed primary is lifted, and serves the group (#425).
+		{name: "restore succeeded: observed primary beside a fresh peer", seed: "dc1", peerSchemas: &no, want: true, wantDNS: 1},
+		{name: "restore succeeded: peer with user schemas needs a human", seed: "dc1", peerSchemas: &yes},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			seed := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: loaded, replicaStatusVal: tc.seedRepl}
@@ -98,8 +102,8 @@ func TestPrimaryReassert_InitRestoreSeed(t *testing.T) {
 			if pro, _ := peer.CheckReadOnly(context.Background()); !pro {
 				t.Fatal("peer made writable")
 			}
-			if n := dnsCalls(dns); n != 0 {
-				t.Fatalf("re-assert published DNS (%d writes) during an unfinished restore", n)
+			if n := dnsCalls(dns); n != tc.wantDNS {
+				t.Fatalf("re-assert published DNS %d times, want %d", n, tc.wantDNS)
 			}
 		})
 	}

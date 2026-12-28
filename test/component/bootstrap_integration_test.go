@@ -12,10 +12,18 @@ import (
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
 // newBootstrapHarness creates a test harness with auto-bootstrap enabled.
 func newBootstrapHarness(t *testing.T, dc1, dc2 *mockMySQL) *testHarness {
+	t.Helper()
+	return newBootstrapHarnessTiming(t, dc1, dc2, sidecar.FenceTiming{})
+}
+
+// newBootstrapHarnessTiming is newBootstrapHarness whose sites run sidecars
+// with timing, which turns the fence gate on.
+func newBootstrapHarnessTiming(t *testing.T, dc1, dc2 *mockMySQL, timing sidecar.FenceTiming) *testHarness {
 	t.Helper()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
@@ -33,6 +41,7 @@ func newBootstrapHarness(t *testing.T, dc1, dc2 *mockMySQL) *testHarness {
 		FailureThreshold:  3,
 		RecoveryThreshold: 2,
 		FailoverCooldown:  int64(5 * time.Minute),
+		SidecarFence:      timing,
 	}
 	bootCfg := controller.BootstrapConfig{
 		ReplUser:     "replicator",
