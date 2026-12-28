@@ -304,7 +304,7 @@ func (s *annotationFailoverStateRecorder) RecordLastWriter(ctx context.Context, 
 		}
 		stored, ok := cur.GetAnnotations()[v1beta1.LastWriterAnnotation]
 		if !w.accepts(stored, ok) {
-			return errLastWriterForeign, nil
+			return &foreignLastWriterError{stored: stored}, nil
 		}
 		base := cur.DeepCopy()
 		ann := maps.Clone(cur.GetAnnotations())
@@ -365,7 +365,7 @@ func (s *annotationFailoverStateRecorder) record(ctx context.Context, rec Failov
 		storedWriter, hasWriter := cur.GetAnnotations()[v1beta1.LastWriterAnnotation]
 		if w != nil {
 			if putWriter = w.accepts(storedWriter, hasWriter); !putWriter {
-				writerErr = errLastWriterForeign
+				writerErr = &foreignLastWriterError{stored: storedWriter}
 			}
 		}
 		var encoded map[string]string

@@ -80,6 +80,11 @@ type connSession struct {
 	discard bool
 }
 
+// GetOfflineMode reads @@GLOBAL.offline_mode.
+func (s *connSession) GetOfflineMode(ctx context.Context) (bool, error) {
+	return readOfflineMode(ctx, s.conn)
+}
+
 func (s *connSession) StopReplica(ctx context.Context) error {
 	return stopReplica(ctx, s.conn)
 }

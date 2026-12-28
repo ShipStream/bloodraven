@@ -389,17 +389,21 @@ func (tm *TopologyManager) noteLastPrimaryLocked() {
 // candidatePodCheckLocked). Only when the promotion's own confirmation
 // named the pod: without one the record would pair the target with no pod,
 // or with a stale one, and the next observation moves it instead. The writer
-// set (last_writer.go) moves in both cases, with an unknown pod in the second.
+// set (last_writer.go) moves in both cases, with an unknown pod in the second;
+// adopted says that another manager of this process recorded the promotion.
 // Callers hold tm.mu.
-func (tm *TopologyManager) notePromotedPrimaryLocked(p pendingPromotionRecord) {
-	if p.writerPod != "" {
-		event, now := tm.inMemoryFailoverRecordLocked(), tm.clock.Now()
-		tm.fence.mu.Lock()
+func (tm *TopologyManager) notePromotedPrimaryLocked(p pendingPromotionRecord, adopted bool) {
+	event, now := tm.inMemoryFailoverRecordLocked(), tm.clock.Now()
+	tm.fence.mu.Lock()
+	switch {
+	case p.writerPod != "":
 		tm.landedWriterLocked(p.target, p.writerPod, event, now)
-		tm.fence.mu.Unlock()
-	} else {
-		tm.noteWriterGrantLocked(p.target, p.targetPod)
+	case adopted:
+		tm.adoptWriterLocked(p.target, p.targetPod, event, p.at, now)
+	default:
+		tm.grantWriterLocked(p.target, p.targetPod, event, now)
 	}
+	tm.fence.mu.Unlock()
 	if p.targetPod == "" {
 		return
 	}

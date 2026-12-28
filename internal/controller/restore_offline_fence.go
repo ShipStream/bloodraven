@@ -661,6 +661,16 @@ func (r *TopologyManagerRunner) prepareRestoreRepair(ctx context.Context, nn typ
 		if !ready {
 			return fmt.Errorf("repair requires the database restore fence on %s", site)
 		}
+		// The fence above was read on a pooled connection, which may be
+		// another pod's than the one made writable: offline_mode does not
+		// outlive a mysqld, so the pinned server says whether it has it.
+		if o, ok := sess.(interface {
+			GetOfflineMode(ctx context.Context) (bool, error)
+		}); ok {
+			if offline, err := o.GetOfflineMode(c); err != nil || !offline {
+				return errors.Join(err, fmt.Errorf("repair requires the database restore fence on %s: the server that would be made writable does not have it", site))
+			}
+		}
 		// The application fence and peer checks must precede granting writes to the repair loader.
 		if id.identified {
 			pod := tm.observeSQL(site, id.probe, start, tm.clock.Now())

@@ -813,6 +813,9 @@ type TopologyManager struct {
 	// failoverStateWriteMu serializes out-of-band writes so two concurrent
 	// flushes cannot reach the API server out of order. Never held with mu.
 	failoverStateWriteMu sync.Mutex
+	// writerFlush ends the write of the last-writer record that runs beside
+	// the polls (flushLastWriterSoon); nil when none does.
+	writerFlush atomic.Pointer[context.CancelFunc]
 
 	// Promotion state: tracks which site was promoted and is pending DNS flip.
 	promotedSite          string // empty = no pending promotion
@@ -2157,7 +2160,7 @@ func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt
 		recorded.targetPod = t.writablePod
 	}
 	tm.lastRecordedPromotion = recorded
-	tm.notePromotedPrimaryLocked(recorded)
+	tm.notePromotedPrimaryLocked(recorded, false)
 	// A promotion observed by this process supersedes restored state even if
 	// the wall clock moved backward. Thereafter, only advance the anti-flap
 	// pair: the ordered-update and poll goroutines sample `now` before this
@@ -2298,7 +2301,7 @@ func (tm *TopologyManager) adoptRecordedPromotion(p pendingPromotionRecord) {
 	}
 	// A manager that later inherits this one's gate takes it from here.
 	tm.lastRecordedPromotion = p
-	tm.notePromotedPrimaryLocked(p)
+	tm.notePromotedPrimaryLocked(p, true)
 	tm.logger.Info("took over a promotion a retired topology manager recorded",
 		"target", p.target, "fencedSource", p.fencedSource, "promotedAt", p.at)
 	tm.mu.Unlock()
@@ -2331,6 +2334,7 @@ func (tm *TopologyManager) flushFailoverState(ctx context.Context, wait bool) {
 	}
 
 	if wait {
+		tm.fenceHolder().endBackgroundFlush()
 		tm.failoverStateWriteMu.Lock()
 	} else if !tm.failoverStateWriteMu.TryLock() {
 		return

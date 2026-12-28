@@ -2,14 +2,17 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
 func TestFailedFullRestoreKeepsPrimaryFencedUntilAccepted(t *testing.T) {
@@ -120,6 +123,41 @@ func TestFullRestoreRepairReachesLoaderAfterPrimaryBootsReadOnly(t *testing.T) {
 	if fg.Status.RestoreInPlace.Phase != v1beta1.RestoreInPlaceRestoring || primary.readOnly || primary.superReadOnly ||
 		!primary.offlineMode || primary.eventScheduler != "OFF" {
 		t.Fatalf("repair did not reach the loader with the primary fenced: %+v", fg.Status)
+	}
+}
+
+// unfencedServer is a site whose pooled reads find the fenced server, and
+// whose pinned connection reaches another one that lacks offline_mode.
+type unfencedServer struct{ *mockMySQL }
+
+type unfencedSession struct{ mysql.Session }
+
+func (unfencedSession) GetOfflineMode(context.Context) (bool, error) { return false, nil }
+
+func (m unfencedServer) PinSession(ctx context.Context) (mysql.Session, error) {
+	s, err := m.mockMySQL.PinSession(ctx)
+	return unfencedSession{s}, err
+}
+
+// The repair makes the server of its pinned connection writable, so that one
+// must have the restore's fence, whatever pooled reads say.
+func TestRestoreRepairNeedsTheFenceOnTheServerItClears(t *testing.T) {
+	ctx := context.Background()
+	fg := fgInPlaceRestore("")
+	site := fg.Spec.Sites[0].Name
+	r, c := newReconciler(fg, succeededSeedBackup(), operatorCredsSecret(), primaryFencedPod(fg.Name, site))
+	tm, checks := withFenceRunner(r, c, fg)
+	primary := checks[site]
+	primary.readOnly, primary.superReadOnly, primary.offlineMode, primary.eventScheduler = true, true, true, "OFF"
+	tm.SetTopologyFrozen(true)
+	tm.getSite(site).mysql = unfencedServer{primary}
+	err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), site)
+	if err == nil || !strings.Contains(err.Error(), "does not have it") || !primary.readOnly {
+		t.Fatalf("repair = %v, read-only %v; want it refused", err, primary.readOnly)
+	}
+	tm.getSite(site).mysql = primary
+	if err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), site); err != nil || primary.readOnly {
+		t.Fatalf("repair of the fenced server = %v, read-only %v", err, primary.readOnly)
 	}
 }
 

@@ -71,6 +71,9 @@ type runnerPlannedTopology struct {
 	// sent FLUSH BINARY LOGS for (acknowledged or not), so a promotion
 	// retried over several passes rotates the target's binary log once.
 	promoteFlushed map[string]bool
+	// promotePods are, per run, the target's pods this process was about to
+	// clear or cleared (plannedTargetPodGate).
+	promotePods map[string][]string
 	// sourceFlushed is the same for the fenced source's rotation.
 	sourceFlushed map[string]bool
 	// sourceUnsealedNoted holds the runs for which this process logged
@@ -123,6 +126,7 @@ func newRunnerPlannedTopology(reg ManagerRegistry) *runnerPlannedTopology {
 		fenceMemo:           make(map[string]fenceMemoEntry),
 		promoteMemo:         make(map[string]promoteMemoStage),
 		promoteFlushed:      make(map[string]bool),
+		promotePods:         make(map[string][]string),
 		sourceFlushed:       make(map[string]bool),
 		sourceUnsealedNoted: make(map[string]bool),
 		sourceLoss:          make(map[string]time.Time),
@@ -167,6 +171,7 @@ func (p *runnerPlannedTopology) forgetRun(runID string) {
 	delete(p.fenceMemo, runID)
 	delete(p.promoteMemo, runID)
 	delete(p.promoteFlushed, runID)
+	delete(p.promotePods, runID)
 	delete(p.sourceFlushed, runID)
 	delete(p.sourceUnsealedNoted, runID)
 	delete(p.sourceLoss, runID)
@@ -2927,7 +2932,57 @@ func (tm *TopologyManager) plannedPreWriteGate(ctx context.Context, p *runnerPla
 	if len(v.unreadableReaders) > 0 {
 		warnings = append(warnings, v1beta1.PlannedFailoverWarningUnreachablePeers)
 	}
+	// 5. The target's pod.
+	if err := tm.plannedTargetPodGate(ctx, p, ref, sess); err != nil {
+		return nil, "", err
+	}
 	return warnings, live.gtidRaw, nil
+}
+
+// plannedTargetPodGate holds the clears back while another pod of the target
+// may be writable already: one an earlier pass of the run sent them to
+// (unconfirmed), or one the group observed as its primary since. The next
+// pass asks again, until the promotion's deadline.
+func (tm *TopologyManager) plannedTargetPodGate(ctx context.Context, p *runnerPlannedTopology, ref PlannedRunRef, sess mysql.Session) error {
+	if !tm.fenceGateEnabled() {
+		return nil
+	}
+	start := tm.clock.Now()
+	id, err := probeSessionIdentity(ctx, sess)
+	if err != nil {
+		return err
+	}
+	if !id.identified {
+		return nil
+	}
+	now := tm.clock.Now()
+	pod := tm.observeSQL(ref.Target, id.probe, start, now)
+	p.mu.Lock()
+	earlier := slices.Clone(p.promotePods[ref.RunID])
+	p.mu.Unlock()
+	h := tm.fenceHolder()
+	h.fence.mu.Lock()
+	v := h.writersExcludedLocked(ref.Target, pod, "", "", now)
+	open := slices.Clone(v.open)
+	if v.ok {
+		open = nil
+	}
+	for _, name := range earlier {
+		if name != pod && !slices.Contains(open, name) && !h.podOutLocked(ref.Target, name, now) {
+			open = append(open, name)
+		}
+	}
+	h.fence.mu.Unlock()
+	if len(open) > 0 || !v.ok {
+		return fmt.Errorf("planned failover: the target %q answers from pod %q, and %s, which may be writable, is not proven stopped or out of its lease",
+			ref.Target, pod, strings.Join(writerOpenText(open), ", "))
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !slices.Contains(p.promotePods[ref.RunID], pod) {
+		p.promotePods[ref.RunID] = append(p.promotePods[ref.RunID], pod)
+	}
+	return nil
 }
 
 // confirmPlannedPromotion is §7.3: every check live, on the session that

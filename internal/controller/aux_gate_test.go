@@ -64,6 +64,9 @@ func TestAuxGate_UnacceptedReportRecordsNothing(t *testing.T) {
 	tm.mu.Lock()
 	tm.getSite("dc1").writablePod = ""
 	tm.mu.Unlock()
+	tm.fence.mu.Lock()
+	delete(tm.fence.sqlIdentified, "dc1") // reads that name no pod keep the site named
+	tm.fence.mu.Unlock()
 	forged := auxReport("dc2", "mysql-dc2-forged", sidecar.FenceProtocol, sidecar.FenceStateReadOnly)
 	a, _ := tm.AnswerActiveSiteFrom(forged, AuxRequest{Remote: "10.0.9.9", Reason: sidecar.RejectInvalid})
 	if a.ActivePod != "" {

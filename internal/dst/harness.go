@@ -353,6 +353,10 @@ func (s *simFailoverStore) noteOOB(rec controller.FailoverRecord, err error) err
 // errStateDenied is a failover-state write during a store outage.
 var errStateDenied = errors.New("mysqlfailovergroups patch forbidden (sim: outage)")
 
+// SynchronousLastWriterWrites: a trial does not depend on goroutine
+// scheduling.
+func (s *simFailoverStore) SynchronousLastWriterWrites() bool { return true }
+
 // RecordLastWriter stores the last-writer record, and rec with it when there
 // is one, in one write (controller.LastWriterRecorder).
 func (s *simFailoverStore) RecordLastWriter(ctx context.Context, rec controller.FailoverRecord, w controller.LastWriterWrite) (writerErr, recErr error) {

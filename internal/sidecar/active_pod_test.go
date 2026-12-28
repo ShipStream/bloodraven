@@ -378,6 +378,19 @@ func TestSafetyNet_DoesNotClearForAnotherActivePod(t *testing.T) {
 			t.Fatal("the deferred safety net did not clear for the pod the operator names")
 		}
 	})
+	t.Run("monitor of a pod that is terminating", func(t *testing.T) {
+		rig := newPodRig(t)
+		rig.db.readOnly, rig.db.superReadOnly = true, true
+		rig.fm.WithSafetyNet(rig.db).ArmSafetyNet()
+		rig.setOperator(activePodIs("iad", testPod))
+		rig.fm.mu.Lock()
+		rig.fm.term.active = true
+		rig.fm.mu.Unlock()
+		rig.tick()
+		if rig.db.clears != 0 {
+			t.Fatal("the deferred safety net cleared super_read_only after SIGTERM")
+		}
+	})
 	t.Run("monitor re-checks the cache under the write lock", func(t *testing.T) {
 		// The tick's answer names this pod, but a newer view in the cache
 		// (the operator watch, between the answer and the write) names

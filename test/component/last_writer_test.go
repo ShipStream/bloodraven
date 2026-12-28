@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +52,11 @@ type writerRig struct {
 	// nothing but dc2's own pods holds a promotion of dc2.
 	witness, dc1Ends bool
 }
+
+// syncRecorder has the polls wait for the writes they start.
+type syncRecorder struct{ controller.LastWriterRecorder }
+
+func (syncRecorder) SynchronousLastWriterWrites() bool { return true }
 
 const writerGTID = "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-100"
 
@@ -119,7 +125,7 @@ func (r *writerRig) start(warm bool) *testHarness {
 	r.mu.Lock()
 	view.Status = *r.fg.Status.DeepCopy()
 	r.mu.Unlock()
-	h.tm.RestoreFailoverStateForSim(view, controller.NewAnnotationFailoverStateRecorderFor(r.client, r.client, r.nn(), "", r.clk))
+	h.tm.RestoreFailoverStateForSim(view, syncRecorder{controller.NewAnnotationFailoverStateRecorderFor(r.client, r.client, r.nn(), "", r.clk).(controller.LastWriterRecorder)})
 	if r.store != nil {
 		h.tm.SetAttemptStore(r.store, "leader")
 		if err := h.tm.RestoreAttempts(context.Background()); err != nil {
@@ -290,19 +296,22 @@ func TestLastWriter_WitnessBoundsTheOldPodsLease(t *testing.T) {
 // sidecar tells the next operator.
 func TestLastWriter_CleanShutdownLetsTheReplacementIn(t *testing.T) {
 	for _, tc := range []struct {
-		name                     string
-		restart, storeAway, warm bool
+		name                         string
+		restart, storeAway, unpolled bool
 	}{
 		{name: "the same operator"},
+		{name: "before a poll saw it writable, then the operator restarts", restart: true, unpolled: true},
 		{name: "the operator restarts after the report", restart: true},
 		{name: "the operator restarts before the end was stored", restart: true, storeAway: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newWriterRig(t, 5*time.Minute)
 			r.failOver()
-			r.observed()
-			r.clk.Advance(20 * time.Second)
-			r.op.tick()
+			if !tc.unpolled {
+				r.observed()
+				r.clk.Advance(20 * time.Second)
+				r.op.tick()
+			}
 			if tc.storeAway {
 				r.deny(true)
 				r.clk.Advance(3 * time.Second)
@@ -594,4 +603,79 @@ func TestLastWriter_UpgradeTakesThePodFromStatus(t *testing.T) {
 	r.mustStayReadOnly(5*time.Minute, "status names mysql-dc2-a as the last primary's pod")
 	r.replaceDC2("mysql-dc2-a")
 	r.writableWithin(30*time.Second, "mysql-dc2-a is the last primary's own pod")
+}
+
+// The candidate's pod of an unresolved attempt ends before anything else
+// looked at the attempt. Its end is acknowledged only once the attempt's
+// marker holds it: the sidecar then exits, and nobody tells the next operator.
+func TestLastWriter_EndOfAnAttemptsPodIsStoredBeforeItIsAcknowledged(t *testing.T) {
+	r := newWriterRig(t, 10*time.Second)
+	r.store = newAttemptMemStore()
+	dc2 := newAttemptMySQL(r.dc2, attemptUUIDdc2)
+	dc2.now, dc2.loseAns = r.clk.Now, true
+	r.sites = []mysql.Checker{newAttemptMySQL(r.dc1, attemptUUIDdc1), dc2}
+	r.failOver()
+	if len(r.store.all()) == 0 {
+		t.Fatal("setup: no unresolved attempt")
+	}
+	stored := func() bool {
+		return slices.ContainsFunc(r.store.all(), func(a controller.EmergencyAttempt) bool { return a.CandidateEnded })
+	}
+	r.dc2.setError(errDown)
+	r.clk.Advance(3 * time.Second)
+	if a := r.op.askEnding("dc2", "mysql-dc2-a"); a.AckTerminated != "" && !stored() {
+		t.Fatal("the end was acknowledged before the attempt's marker held it")
+	}
+	r.ends("mysql-dc2-a")
+	if !stored() {
+		t.Fatal("the end was acknowledged and the attempt's marker does not hold it")
+	}
+	r.restart(false)
+	dc2.restart()
+	r.dc2.setError(nil)
+	r.replaceDC2("mysql-dc2-b")
+	r.writableWithin(3*time.Minute, "mysql-dc2-a has ended")
+}
+
+// slowRecorder never gets an answer: every write of the last-writer record
+// takes as long as its context allows.
+type slowRecorder struct {
+	controller.LastWriterRecorder
+	calls atomic.Int32
+}
+
+func (s *slowRecorder) RecordLastWriter(ctx context.Context, rec controller.FailoverRecord, w controller.LastWriterWrite) (error, error) {
+	if !rec.IsZero() {
+		return s.LastWriterRecorder.RecordLastWriter(ctx, rec, w)
+	}
+	s.calls.Add(1)
+	<-ctx.Done()
+	return ctx.Err(), nil
+}
+
+// An API server that does not answer holds no poll back: a write of the
+// last-writer record that nothing rests on runs beside the polls, one at a
+// time.
+func TestLastWriter_SlowStoreHoldsNoPollBack(t *testing.T) {
+	r := newWriterRig(t, 10*time.Second)
+	r.start(true)
+	r.op.pollN(3)
+	slow := &slowRecorder{LastWriterRecorder: controller.NewAnnotationFailoverStateRecorderFor(r.client, r.client, r.nn(), "", r.clk).(controller.LastWriterRecorder)}
+	r.op.tm.SetFailoverStateRecorder(slow)
+	r.clk.Advance(3 * time.Second)
+	r.op.askEnding("dc1", "mysql-dc1-a")
+	r.dc1.setError(errDown)
+	began := time.Now()
+	for i := 0; i < 20 && !r.dc2Writable(); i++ {
+		r.tick()
+	}
+	if !r.dc2Writable() {
+		t.Fatal("dc2 was not promoted")
+	}
+	if took := time.Since(began); took > 5*time.Second {
+		t.Errorf("the failover took %s of real time behind the store", took)
+	}
+	if n := slow.calls.Load(); n != 1 {
+		t.Errorf("%d writes were started beside each other, want 1", n)
+	}
 }
