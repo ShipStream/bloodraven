@@ -1489,6 +1489,29 @@ func TestInitRestoreKeepsTheRecordOfAJobTheCacheMisses(t *testing.T) {
 	}
 }
 
+// No Job is created, and no setting put to a value, from a spec that the
+// cache has not caught up with.
+func TestInitRestoreRetryWaitsForTheCurrentSpec(t *testing.T) {
+	ctx := context.Background()
+	r, c, seed, job := initSettingsFixture(t)
+	endRestoreJob(t, c, job, batchv1.JobFailed)
+	stepInitRestore(t, r, c)
+	if err := c.Delete(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	stale := fetchGroup(t, c, "lion")
+	stale.Generation--
+	was := len(seed.settingsWanted)
+	wait, err := r.reconcileRestoreJob(ctx, stale)
+	if _, created := restoreJobExists(t, c, job.Name); err != nil || created || wait == 0 || len(seed.settingsWanted) != was {
+		t.Fatalf("Job created: %v, wait %v, err %v, settings ensured %d times, before %d", created, wait, err, len(seed.settingsWanted), was)
+	}
+	stepInitRestore(t, r, c)
+	if _, created := restoreJobExists(t, c, job.Name); !created {
+		t.Fatal("no Job from the current spec")
+	}
+}
+
 // A success that could not be stored is not acted on.
 func TestInitRestoreStoresTheVerdictBeforeAnythingElse(t *testing.T) {
 	r, c, seed, job := initSettingsFixture(t)

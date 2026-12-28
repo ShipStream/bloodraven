@@ -666,6 +666,11 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 				*fg = *live
 				return r.deferToInPlaceRestore(ctx, fg), nil
 			}
+			if live.Generation != fg.Generation {
+				// What the settings are put to, and the Job is built from, is
+				// not the current spec. The update requeues the group as well.
+				return restorePodStopRetry, nil
+			}
 			return r.createRestoreJob(ctx, fg, target, ready, wait, refuse)
 		}
 		*fg = *live
