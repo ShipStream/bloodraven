@@ -145,6 +145,9 @@ func TestPrimaryReassert_TruncatedHostnameLegacyWindowSameSite(t *testing.T) {
 	tm2.mu.Lock()
 	tm2.lastPrimarySite = "dc2"
 	tm2.mu.Unlock()
+	tm2.fence.mu.Lock()
+	tm2.fence.writer = lastWriter{site: "dc2", pods: []string{""}}
+	tm2.fence.mu.Unlock()
 	for i := 0; i < 5; i++ {
 		untellableSidecars(tm2)
 		pollN(tm2, 1)

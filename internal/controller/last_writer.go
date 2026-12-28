@@ -1,0 +1,1077 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"k8s.io/apimachinery/pkg/types"
+
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/sidecar"
+)
+
+// When may another pod of the last primary's site get writes?
+// (issues #415, #416, #417, #422 and #423)
+//
+// The writer set is the set of pods, all of one site, that may hold writes:
+// the pod that was granted them last, and any earlier one that is not
+// excluded yet. It normally holds one name; an entry "" is a pod the
+// operator could not identify.
+//
+// Rule: a grant of writes to pod P of that site needs every other entry of
+// the set excluded, and "" is never P. A read-only observation of a pod
+// excludes nothing: a sidecar's safety net, or a grant the operator made
+// while it was read, can make it writable right after. An entry is excluded
+//
+//   - when it has ended: its mysqld stopped and cannot start again
+//     (podEnded), or
+//   - when no pod of the site that this operator did not hear can hold a
+//     lease (ghostFreeLocked) and the entry itself was not heard for the
+//     gate's window. For "" that is every pod of the site but P. The poll
+//     that finds this of a named entry records it (expireWritersLocked).
+//
+// Evidence of a legacy sidecar relaxes none of this. How a site is excluded
+// before another site gets writes is the fence gate's and the re-assert's
+// business (old_primary_fence.go); the set then starts anew on that site.
+//
+// The set lives with the fence gate (fenceGate.writer) and is read and moved
+// through the manager that holds it (fenceHolder). Its durable copy is the
+// LastWriterAnnotation, written in the same patch as the failover record a
+// promotion makes. A grant without such a record (a re-assert, the seed of a
+// new group, a restore repair) to a pod that is not the only entry writes
+// the set first and is not made without it (writerAhead).
+
+// podKey names a pod of a site.
+type podKey struct{ site, pod string }
+
+// podEnded says a pod's mysqld stopped and cannot start again: the pod's own
+// report of it and the Kubernetes API listing the pod as being deleted or
+// terminal (the kubelet starts no container of such a pod again), or an
+// administrator's confirmation. Pod names are never reused, so it stands
+// until the pod is heard again.
+//
+// With reason endedLeaseExpired it says less: the pod's lease ran out, and
+// nothing kept it writable. That excludes an entry of the writer set, and
+// proves nothing to the fence gate (stoppedLocked).
+type podEnded struct {
+	reason string
+	at     time.Time
+}
+
+// Reasons of podEnded, as stored.
+const (
+	endedTerminated   = "terminated"
+	endedConfirmed    = "confirmed"
+	endedLeaseExpired = "leaseExpired"
+)
+
+// maxEndedPods bounds fenceGate.ended, maxWriterPods the entries of the
+// writer set (more collapse into ""), and maxExcludedWriters the names the
+// record keeps of pods it no longer holds.
+const (
+	maxEndedPods       = 256
+	maxWriterPods      = 8
+	maxExcludedWriters = 8
+)
+
+// lastWriter is the writer set with the state of its durable copy.
+type lastWriter struct {
+	site string
+	pods []string
+	// excluded are pods that left the set because they were excluded:
+	// status.fenceGate.lastPrimary may still name one after a restart.
+	excluded []string
+	// event is the group's failover record when the set last moved.
+	event FailoverRecord
+	// mustStore: the set moved ahead of a grant that nothing else records
+	// (writerAhead), so status.fenceGate does not stand in for its durable
+	// copy. aheadBy is how the pod it moved to was admitted (podCheck), until
+	// a poll observes that pod as the primary.
+	mustStore bool
+	aheadBy   string
+	// stored is the annotation's value as this process last read or wrote
+	// it, and attempted the values of writes whose outcome is not known.
+	// Another value was written by another process: this one's set is
+	// older, and a write is refused (errLastWriterForeign).
+	stored     string
+	attempted  []string
+	generation int64
+	// foreign: a write was refused so. The manager is started again from
+	// the group, and its successor keeps what it read there.
+	foreign bool
+}
+
+// lastWriterJSON is the stored form of the writer set.
+type lastWriterJSON struct {
+	V          int                     `json:"v"`
+	GroupUID   string                  `json:"groupUID,omitempty"`
+	Generation int64                   `json:"generation"`
+	Writer     string                  `json:"writer,omitempty"`
+	Failover   *lastWriterFailoverJSON `json:"failover,omitempty"`
+	Site       string                  `json:"site"`
+	Pods       []lastWriterPodJSON     `json:"pods"`
+	Excluded   []string                `json:"excluded,omitempty"`
+}
+
+type lastWriterFailoverJSON struct {
+	Sequence int64     `json:"sequence,omitempty"`
+	Time     time.Time `json:"time"`
+	Target   string    `json:"target"`
+}
+
+type lastWriterPodJSON struct {
+	Pod   string                  `json:"pod"`
+	Ended *lastWriterPodEndedJSON `json:"ended,omitempty"`
+}
+
+type lastWriterPodEndedJSON struct {
+	Reason string    `json:"reason"`
+	At     time.Time `json:"at"`
+}
+
+const lastWriterVersion = 1
+
+func (j lastWriterJSON) event() FailoverRecord {
+	if j.Failover == nil {
+		return FailoverRecord{}
+	}
+	return FailoverRecord{LastFailover: j.Failover.Time, LastFailoverTarget: j.Failover.Target, Sequence: j.Failover.Sequence}
+}
+
+func (j lastWriterJSON) ended(site, pod string) bool {
+	if j.Site != site {
+		return false
+	}
+	for _, p := range j.Pods {
+		if p.Pod == pod {
+			return p.Ended != nil
+		}
+	}
+	return false
+}
+
+// decodeLastWriter reads a LastWriterAnnotation value.
+func decodeLastWriter(raw string) (lastWriterJSON, error) {
+	var j lastWriterJSON
+	if err := json.Unmarshal([]byte(raw), &j); err != nil {
+		return lastWriterJSON{}, fmt.Errorf("%s annotation: %w", v1beta1.LastWriterAnnotation, err)
+	}
+	if j.V != lastWriterVersion || j.Site == "" || len(j.Pods) == 0 {
+		return lastWriterJSON{}, fmt.Errorf("%s annotation: version %d, site %q, %d pods is no record this operator writes",
+			v1beta1.LastWriterAnnotation, j.V, j.Site, len(j.Pods))
+	}
+	return j, nil
+}
+
+// LastWriterWrite is one write of the last-writer record: Value replaces the
+// stored value when that is one of Accept or absent.
+type LastWriterWrite struct {
+	Value  string
+	Accept []string
+}
+
+// LastWriterRecorder is a FailoverStateRecorder that also stores the
+// last-writer record. RecordLastWriter writes rec (the zero record: none) and
+// w in one write. writerErr is the outcome for w and recErr the one for rec;
+// a w that is refused (errLastWriterForeign) does not hold rec back.
+type LastWriterRecorder interface {
+	FailoverStateRecorder
+	RecordLastWriter(ctx context.Context, rec FailoverRecord, w LastWriterWrite) (writerErr, recErr error)
+}
+
+// errLastWriterForeign says the stored last-writer record is another
+// process's: writing this one's would put an older set back.
+var errLastWriterForeign = errors.New("the stored last-writer record was written by another process")
+
+// accepts reports whether w may replace the stored value cur.
+func (w LastWriterWrite) accepts(cur string, exists bool) bool {
+	return !exists || slices.Contains(w.Accept, cur)
+}
+
+// AcceptsForSim is the production compare rule for a simulated store.
+func (w LastWriterWrite) AcceptsForSim(cur string, exists bool) bool { return w.accepts(cur, exists) }
+
+// ErrLastWriterForeignForSim is errLastWriterForeign for a simulated store.
+func ErrLastWriterForeignForSim() error { return errLastWriterForeign }
+
+// endedLocked reports whether pod of site is excluded for good: it ended, or
+// its lease was found run out. Callers hold tm.fence.mu.
+func (tm *TopologyManager) endedLocked(site, pod string) bool {
+	_, ok := tm.fence.ended[podKey{site, pod}]
+	return ok
+}
+
+// stoppedLocked reports whether pod's mysqld stopped and cannot start again.
+// Callers hold tm.fence.mu.
+func (tm *TopologyManager) stoppedLocked(site, pod string) bool {
+	e, ok := tm.fence.ended[podKey{site, pod}]
+	return ok && e.reason != endedLeaseExpired
+}
+
+// noteEndedLocked records that pod of site has ended. Callers hold
+// tm.fence.mu.
+func (tm *TopologyManager) noteEndedLocked(site, pod, reason string, at time.Time) {
+	k := podKey{site, pod}
+	if e, ok := tm.fence.ended[k]; ok && (e.reason == reason || e.reason != endedLeaseExpired) {
+		return
+	}
+	if tm.fence.ended == nil {
+		tm.fence.ended = make(map[podKey]podEnded)
+	}
+	if len(tm.fence.ended) >= maxEndedPods {
+		var oldest podKey
+		var oldestAt time.Time
+		for e, v := range tm.fence.ended {
+			if tm.endedNeededLocked(e) {
+				continue
+			}
+			if oldestAt.IsZero() || v.at.Before(oldestAt) {
+				oldest, oldestAt = e, v.at
+			}
+		}
+		delete(tm.fence.ended, oldest)
+	}
+	tm.fence.ended[k] = podEnded{reason: reason, at: at}
+	tm.fence.writerWake = true
+	tm.fence.wake = true
+	if reason == endedLeaseExpired {
+		tm.logger.Info("last primary pod: the pod's lease has run out; it holds no writes", "site", site, "pod", pod)
+		return
+	}
+	if p := tm.fence.pods[site][pod]; p != nil {
+		// A fence that failed on a mysqld that is gone blocks nothing.
+		p.failedSeen, p.failedAt, p.failedPersisted = time.Time{}, time.Time{}, false
+	}
+	tm.logger.Info("last primary pod: the pod has ended; its mysqld cannot start again",
+		"site", site, "pod", pod, "reason", reason)
+}
+
+// endedNeededLocked reports whether a decision rests on k having ended: it
+// is in the writer set, or the candidate pod of an unresolved attempt.
+func (tm *TopologyManager) endedNeededLocked(k podKey) bool {
+	return (tm.fence.writer.site == k.site && slices.Contains(tm.fence.writer.pods, k.pod)) ||
+		slices.Contains(tm.fence.attemptCandidatePods[k.site], k.pod)
+}
+
+// voidEndedLocked forgets that pod of site has ended: it was heard again.
+// Callers hold tm.fence.mu.
+func (tm *TopologyManager) voidEndedLocked(site, pod, why string) {
+	k := podKey{site, pod}
+	if _, ok := tm.fence.ended[k]; !ok {
+		return
+	}
+	delete(tm.fence.ended, k)
+	tm.fence.writerWake = true
+	tm.fence.wake = true
+	tm.logger.Warn("last primary pod: a pod that had ended was heard again; it may hold writes",
+		"site", site, "pod", pod, "reason", why)
+}
+
+// settleEndedLocked takes what an accepted report says of its own pod's end,
+// before the report is answered. A termination with mysqld gone ends the pod
+// when the listing of this very request shows it being deleted or terminal,
+// and the scan the report rests on is later for certain than the pod's last
+// request from before its termination and than its last grant: a report of
+// an earlier sidecar of a pod whose containers restarted says nothing of the
+// mysqld that runs now. Any other report of the pod voids an earlier end.
+// Callers hold tm.fence.mu.
+func (tm *TopologyManager) settleEndedLocked(r *sidecar.SidecarReport, listed []ListedPod, now time.Time) {
+	if r.Pod == "" || r.Protocol < sidecar.FenceProtocolPodEvidence {
+		return
+	}
+	if r.Terminating && stopsMySQLD(r.Fence.State) {
+		if !slices.ContainsFunc(listed, func(p ListedPod) bool { return p.Name == r.Pod && p.Site == r.Site && (p.Ending || p.Terminal) }) {
+			return
+		}
+		seen := now.Add(-max(0, time.Duration(r.Fence.AgeMs)*time.Millisecond))
+		at := seen.Add(-tm.cfg.SidecarFence.RequestTimeout())
+		if tm.endStandsLocked(tm.fence.pods[r.Site][r.Pod], at, seen) {
+			tm.noteEndedLocked(r.Site, r.Pod, endedTerminated, now)
+		}
+		return
+	}
+	if e, ok := tm.fence.ended[podKey{r.Site, r.Pod}]; ok && (e.reason != endedLeaseExpired || !r.Fence.State.Proves()) {
+		tm.voidEndedLocked(r.Site, r.Pod, "its sidecar reported "+stateName(r.Fence.State))
+	}
+	if p := tm.podLocked(r.Site, r.Pod, now); p != nil && !r.Terminating {
+		p.liveAt = now
+	}
+}
+
+// endStandsLocked reports whether a termination confirmed between at and seen
+// is later than everything that could have made a later mysqld of the pod
+// writable or shown one running. Callers hold tm.fence.mu.
+func (tm *TopologyManager) endStandsLocked(p *podContact, at, seen time.Time) bool {
+	return p == nil || (at.After(p.liveAt) && at.After(p.grantedAt) && !p.runningAt.After(seen))
+}
+
+// settleTerminalPodsLocked ends the pods whose sidecar reported mysqld gone
+// before the API listed them as anything but running, once it lists them
+// terminal: a node shutdown or an eviction by the kubelet stops every
+// container first and writes the phase after it. Callers hold tm.fence.mu.
+func (tm *TopologyManager) settleTerminalPodsLocked(listed []ListedPod, now time.Time) {
+	for _, lp := range listed {
+		if !lp.Terminal || tm.stoppedLocked(lp.Site, lp.Name) {
+			continue
+		}
+		p := tm.fence.pods[lp.Site][lp.Name]
+		if p == nil || p.terminatedSeen.IsZero() || !p.proofStands(p.terminatedSeen) || !tm.endStandsLocked(p, p.terminatedAt, p.terminatedSeen) {
+			continue
+		}
+		tm.noteEndedLocked(lp.Site, lp.Name, endedTerminated, now)
+	}
+}
+
+// expireWritersLocked records the named entries of the writer set whose
+// lease has run out for certain, so that a witness that goes silent later
+// does not bring the wait back. Callers hold tm.fence.mu.
+func (tm *TopologyManager) expireWritersLocked(now time.Time) {
+	w := &tm.fence.writer
+	if w.site == "" || !tm.fenceGateEnabled() {
+		return
+	}
+	from := now.Add(-tm.fenceGateWindowLocked())
+	var quiet []string
+	for _, name := range w.pods {
+		if c := tm.fence.pods[w.site][name]; name != "" && !tm.endedLocked(w.site, name) && (c == nil || c.heard.Before(from)) {
+			quiet = append(quiet, name)
+		}
+	}
+	if len(quiet) == 0 {
+		return
+	}
+	if ok, _, _ := tm.ghostFreeLocked(w.site, now, now); !ok {
+		return
+	}
+	for _, name := range quiet {
+		tm.noteEndedLocked(w.site, name, endedLeaseExpired, now)
+	}
+}
+
+// endAcknowledgedLocked reports whether the sidecar of an ending pod may stop
+// repeating its report: its end is recorded, and durable where a decision
+// after a restart needs it. Callers hold tm.fence.mu.
+func (tm *TopologyManager) endAcknowledgedLocked(site, pod string) bool {
+	if !tm.stoppedLocked(site, pod) {
+		return false
+	}
+	w := &tm.fence.writer
+	if w.site == site && slices.Contains(w.pods, pod) && !w.storedEnded(site, pod) && tm.writerDurable() {
+		return false
+	}
+	return !slices.Contains(tm.fence.attemptCandidatePods[site], pod) || tm.fence.attemptEndedStored[podKey{site, pod}]
+}
+
+// writerDurable reports whether this manager can store the writer set.
+func (tm *TopologyManager) writerDurable() bool {
+	_, ok := tm.failoverState.(LastWriterRecorder)
+	return ok
+}
+
+// storedEnded reports whether the durable copy says pod of site has ended.
+func (w *lastWriter) storedEnded(site, pod string) bool {
+	if w.stored == "" {
+		return false
+	}
+	j, err := decodeLastWriter(w.stored)
+	return err == nil && j.ended(site, pod)
+}
+
+// writerView is the writer set a decision reads: the gate's, or the last
+// primary when the gate has none yet. Callers hold tm.fence.mu.
+func (tm *TopologyManager) writerViewLocked(lastSite, lastPod string) (site string, pods []string) {
+	if w := &tm.fence.writer; w.site != "" {
+		return w.site, w.pods
+	}
+	if lastSite == "" {
+		return "", nil
+	}
+	return lastSite, []string{lastPod}
+}
+
+// writerVerdict says whether a pod may get writes beside the writer set.
+type writerVerdict struct {
+	ok bool
+	// podCheck says how: samePod, ended or ghostFree ("" when the set is
+	// another site's).
+	podCheck string
+	// open are the entries that are not excluded; armedAt is when they may
+	// be, zero when no witness bounds them.
+	open    []string
+	armedAt time.Time
+}
+
+// writersExcludedLocked applies the rule to a grant to pod p of site ("" when
+// the pod cannot be named). Callers hold tm.fence.mu.
+func (tm *TopologyManager) writersExcludedLocked(site, p string, lastSite, lastPod string, now time.Time) writerVerdict {
+	wsite, pods := tm.writerViewLocked(lastSite, lastPod)
+	if wsite != site || len(pods) == 0 {
+		return writerVerdict{ok: true}
+	}
+	from := now.Add(-tm.fenceGateWindowLocked())
+	named := p != ""
+	if !named {
+		// A server whose hostname names no pod: when a single pod of the
+		// site was heard and no unheard one can hold a lease, it is that
+		// one.
+		var heard []string
+		for _, name := range tm.heardPodsLocked(site, from) {
+			if !tm.endedLocked(site, name) {
+				heard = append(heard, name)
+			}
+		}
+		if len(heard) == 1 {
+			p = heard[0]
+		}
+	}
+	v := writerVerdict{podCheck: podCheckEnded}
+	for _, name := range pods {
+		switch {
+		case name != "" && name == p:
+			if v.podCheck == podCheckEnded {
+				v.podCheck = podCheckSamePod
+				if by := tm.fence.writer.aheadBy; by != "" && len(pods) == 1 {
+					v.podCheck = by
+				}
+			}
+		case tm.stoppedLocked(site, name):
+		case tm.endedLocked(site, name):
+			v.podCheck = podCheckGhostFree
+		case name == "" && !tm.fence.sqlIdentified[site]:
+			// The site's server never said which pod it runs in (a session
+			// without identity reads): there is no pod to tell apart.
+		default:
+			v.open = append(v.open, name)
+		}
+	}
+	if len(v.open) == 0 && (named || !tm.fence.sqlIdentified[site]) {
+		v.ok = true
+		return v
+	}
+	ghostFree, armedAt, _ := tm.ghostFreeLocked(site, now, now)
+	v.armedAt = armedAt
+	unheard := true
+	wait := func(name string) {
+		if c := tm.fence.pods[site][name]; c != nil && !c.heard.Before(from) {
+			unheard = false
+			if t := c.heard.Add(tm.fenceGateWindowLocked()); !v.armedAt.IsZero() && t.After(v.armedAt) {
+				v.armedAt = t
+			}
+		}
+	}
+	for _, name := range v.open {
+		if name != "" {
+			wait(name)
+			continue
+		}
+		for other := range tm.fence.pods[site] {
+			if other != p && !tm.endedLocked(site, other) {
+				wait(other)
+			}
+		}
+	}
+	if ghostFree && unheard {
+		v.ok, v.podCheck = true, podCheckGhostFree
+	}
+	return v
+}
+
+// writersEndedLocked reports whether pod p of site may get writes because
+// every other entry of the writer set has ended, not merely run out of its
+// lease. Callers hold tm.fence.mu.
+func (tm *TopologyManager) writersEndedLocked(site, p string) bool {
+	w := &tm.fence.writer
+	if w.site != site || p == "" || len(w.pods) == 0 {
+		return false
+	}
+	for _, name := range w.pods {
+		if (name == "" || name != p) && !tm.endedLocked(site, name) {
+			return false
+		}
+	}
+	return true
+}
+
+// writerOpenText names the open entries for a log line or an Event.
+func writerOpenText(open []string) []string {
+	out := make([]string, len(open))
+	for i, name := range open {
+		if name == "" {
+			name = "(a pod the operator could not identify)"
+		}
+		out[i] = name
+	}
+	sort.Strings(out)
+	return out
+}
+
+// grantWriterLocked makes pod of site the only entry of the writer set: it
+// was granted writes, after every other entry was excluded. A grant is a
+// contact: the pod may renew its lease from now. Callers hold tm.fence.mu.
+func (tm *TopologyManager) grantWriterLocked(site, pod string, event FailoverRecord, now time.Time) {
+	w := &tm.fence.writer
+	if w.site == site {
+		for _, name := range w.pods {
+			if name != pod {
+				w.exclude(name)
+			}
+		}
+	} else {
+		w.excluded = nil
+	}
+	w.site, w.pods, w.aheadBy = site, []string{pod}, ""
+	w.event = eventOf(event)
+	if pod == "" {
+		if tm.fence.unaddressedAt == nil {
+			tm.fence.unaddressedAt = make(map[string]time.Time)
+		}
+		if now.After(tm.fence.unaddressedAt[site]) {
+			tm.fence.unaddressedAt[site] = now
+		}
+		return
+	}
+	tm.voidEndedLocked(site, pod, "it was granted writes")
+	if p := tm.podLocked(site, pod, now); p != nil {
+		p.grantedAt = now
+		if now.After(p.heard) {
+			p.heard = now
+		}
+	}
+}
+
+// landedWriterLocked makes pod of site the only entry after a promotion that
+// landed on it was found on another pod of the site: pod was excluded for
+// that first (attemptCandidateExcluded), which stands. Callers hold
+// tm.fence.mu.
+func (tm *TopologyManager) landedWriterLocked(site, pod string, event FailoverRecord, now time.Time) {
+	e, ok := tm.fence.ended[podKey{site, pod}]
+	if !ok {
+		e = podEnded{reason: endedLeaseExpired, at: now}
+	}
+	w := &tm.fence.writer
+	w.site, w.pods, w.excluded, w.event = site, []string{pod}, nil, eventOf(event)
+	if tm.fence.ended == nil {
+		tm.fence.ended = make(map[podKey]podEnded)
+	}
+	tm.fence.ended[podKey{site, pod}] = e
+}
+
+// observeWriterLocked takes the unique writable primary a poll observed: a
+// pod of the set's site joins it, and entries that are excluded leave. "" is
+// a site whose pod could not be named. Callers hold tm.fence.mu.
+func (tm *TopologyManager) observeWriterLocked(site, pod string, event FailoverRecord, now time.Time) {
+	w := &tm.fence.writer
+	w.aheadBy = ""
+	if w.site != site {
+		w.site, w.pods, w.excluded = site, []string{pod}, nil
+		w.event = eventOf(event)
+		return
+	}
+	w.event = eventOf(event)
+	if pod == "" {
+		return
+	}
+	if !slices.Contains(w.pods, pod) {
+		// The pod the operator could not name is this one: nothing else was
+		// granted writes, and no answer named another pod, since. A pod
+		// that is in the set by name already does not stand for it.
+		w.pods = slices.DeleteFunc(slices.Clone(w.pods), func(name string) bool { return name == "" })
+		w.excluded = slices.DeleteFunc(slices.Clone(w.excluded), func(name string) bool { return name == pod })
+		w.pods = append(w.pods, pod)
+	}
+	if len(w.pods) == 1 {
+		return
+	}
+	ghostFree, _, _ := tm.ghostFreeLocked(site, now, now)
+	from := now.Add(-tm.fenceGateWindowLocked())
+	quiet := func(name string) bool {
+		c := tm.fence.pods[site][name]
+		return ghostFree && (c == nil || c.heard.Before(from))
+	}
+	w.pods = slices.DeleteFunc(slices.Clone(w.pods), func(name string) bool {
+		if name == pod {
+			return false
+		}
+		out := tm.endedLocked(site, name) || quiet(name)
+		if name == "" && !tm.endedLocked(site, name) {
+			for other := range tm.fence.pods[site] {
+				out = out && (other == pod || tm.endedLocked(site, other) || quiet(other))
+			}
+		}
+		if out {
+			w.exclude(name)
+		}
+		return out
+	})
+	if len(w.pods) > maxWriterPods {
+		w.pods = []string{"", pod}
+	}
+}
+
+func (w *lastWriter) exclude(pod string) {
+	if pod == "" || slices.Contains(w.excluded, pod) {
+		return
+	}
+	w.excluded = append(w.excluded, pod)
+	if n := len(w.excluded) - maxExcludedWriters; n > 0 {
+		w.excluded = append([]string(nil), w.excluded[n:]...)
+	}
+}
+
+// eventOf is rec without what the last-writer record does not store.
+func eventOf(rec FailoverRecord) FailoverRecord {
+	return FailoverRecord{LastFailover: rec.LastFailover.UTC().Truncate(time.Second), LastFailoverTarget: rec.LastFailoverTarget, Sequence: rec.Sequence}
+}
+
+// writerContentLocked is the writer set as stored, without its generation.
+// Callers hold tm.fence.mu.
+func (tm *TopologyManager) writerContentLocked(event FailoverRecord) lastWriterJSON {
+	w := &tm.fence.writer
+	j := lastWriterJSON{V: lastWriterVersion, GroupUID: string(tm.groupUID), Site: w.site, Excluded: slices.Clone(w.excluded)}
+	if event = eventOf(event); !event.IsZero() {
+		j.Failover = &lastWriterFailoverJSON{Sequence: event.Sequence, Time: event.LastFailover, Target: event.LastFailoverTarget}
+	}
+	for _, name := range w.pods {
+		p := lastWriterPodJSON{Pod: name}
+		if e, ok := tm.fence.ended[podKey{w.site, name}]; ok {
+			p.Ended = &lastWriterPodEndedJSON{Reason: e.reason, At: e.at.UTC().Truncate(time.Second)}
+		}
+		j.Pods = append(j.Pods, p)
+	}
+	return j
+}
+
+// writerDirtyLocked reports whether the durable copy of the writer set must
+// be written. Without one, status.fenceGate.lastPrimary says as much as a
+// single pod that has not ended needs. Callers hold tm.fence.mu.
+func (tm *TopologyManager) writerDirtyLocked() bool {
+	w := &tm.fence.writer
+	if w.site == "" || w.foreign {
+		return false
+	}
+	if w.mustStore {
+		return true
+	}
+	want := tm.writerContentLocked(w.event)
+	if w.stored == "" {
+		if len(want.Pods) != 1 || want.Pods[0].Ended != nil {
+			return true
+		}
+		return want.Pods[0].Pod == "" && tm.fence.sqlIdentified[w.site]
+	}
+	have, err := decodeLastWriter(w.stored)
+	if err != nil || have.GroupUID != want.GroupUID || have.Site != want.Site || !slices.Equal(have.Excluded, want.Excluded) ||
+		compareFailoverRecords(want.event(), have.event()) > 0 {
+		return true
+	}
+	return !slices.EqualFunc(have.Pods, want.Pods, func(a, b lastWriterPodJSON) bool {
+		return a.Pod == b.Pod && (a.Ended == nil) == (b.Ended == nil) && (a.Ended == nil || a.Ended.Reason == b.Ended.Reason)
+	})
+}
+
+// beginWriterWriteLocked encodes the writer set for a write that also
+// carries rec, or none (the zero record). Callers hold tm.fence.mu.
+func (tm *TopologyManager) beginWriterWriteLocked(rec FailoverRecord) (LastWriterWrite, bool) {
+	w := &tm.fence.writer
+	if w.site == "" || w.foreign {
+		return LastWriterWrite{}, false
+	}
+	event := w.event
+	if !rec.IsZero() && compareFailoverRecords(rec, event) >= 0 {
+		event = rec
+	}
+	j := tm.writerContentLocked(event)
+	w.generation++
+	j.Generation, j.Writer = w.generation, demoteTokenNonce()
+	b, err := json.Marshal(j)
+	if err != nil {
+		return LastWriterWrite{}, false
+	}
+	out := LastWriterWrite{Value: string(b), Accept: append(slices.Clone(w.attempted), w.stored)}
+	w.attempted = append(w.attempted, out.Value)
+	return out, true
+}
+
+// endWriterWriteLocked takes the outcome of a write. Callers hold
+// tm.fence.mu.
+func (tm *TopologyManager) endWriterWriteLocked(write LastWriterWrite, err error) {
+	w := &tm.fence.writer
+	switch {
+	case err == nil:
+		w.stored = write.Value
+		if slices.Index(w.attempted, write.Value) == len(w.attempted)-1 {
+			w.mustStore = false
+		}
+		// What was attempted before it is overwritten for good: a store
+		// that still holds one of those refuses this value's successor no
+		// more than it would this one.
+		if i := slices.Index(w.attempted, write.Value); i >= 0 {
+			w.attempted = append([]string(nil), w.attempted[i+1:]...)
+		}
+	case errors.Is(err, errLastWriterForeign):
+		if !slices.Contains(w.attempted, write.Value) {
+			return
+		}
+		w.attempted = slices.DeleteFunc(w.attempted, func(v string) bool { return v == write.Value })
+		w.foreign = true
+	}
+}
+
+// flushLastWriter stores the writer set when its durable copy differs. nil
+// says it is stored, or that this manager has no store for it.
+func (tm *TopologyManager) flushLastWriter(ctx context.Context) error {
+	h := tm.fenceHolder()
+	if !h.writerDurable() {
+		return nil
+	}
+	h.failoverStateWriteMu.Lock()
+	defer h.failoverStateWriteMu.Unlock()
+	h.fence.mu.Lock()
+	if h.fence.writer.foreign {
+		h.fence.mu.Unlock()
+		return errLastWriterForeign
+	}
+	if !h.writerDirtyLocked() {
+		h.fence.mu.Unlock()
+		return nil
+	}
+	h.fence.mu.Unlock()
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
+	defer cancel()
+	werr, _ := h.writeLastWriter(wctx, FailoverRecord{})
+	if werr != nil {
+		h.logger.Error("last-writer record write failed; retrying every poll", "error", werr)
+	}
+	return werr
+}
+
+// writeLastWriter writes rec, when there is one, with the writer set the
+// gate holds, in one write. The writer set's outcome is noted; recErr is the
+// failover record's. Callers hold failoverStateWriteMu of the manager whose
+// recorder is used.
+func (tm *TopologyManager) writeLastWriter(ctx context.Context, rec FailoverRecord) (writerErr, recErr error) {
+	recorder, ok := tm.failoverState.(LastWriterRecorder)
+	h := tm.fenceHolder()
+	var w LastWriterWrite
+	if ok {
+		h.fence.mu.Lock()
+		w, ok = h.beginWriterWriteLocked(rec)
+		h.fence.mu.Unlock()
+	}
+	if !ok {
+		if rec.IsZero() {
+			return nil, nil
+		}
+		return nil, tm.failoverState.RecordFailoverState(ctx, rec)
+	}
+	writerErr, recErr = recorder.RecordLastWriter(ctx, rec, w)
+	h.fence.mu.Lock()
+	h.endWriterWriteLocked(w, writerErr)
+	foreign := h.fence.writer.foreign
+	h.fence.mu.Unlock()
+	if errors.Is(writerErr, errLastWriterForeign) && foreign {
+		h.logger.Error("last-writer record refused: another process wrote it; the manager is started again from the group", "fg", h.cfg.Name)
+		h.mu.Lock()
+		if h.rehydrationRequested == "" {
+			h.rehydrationRequested = "the stored last-writer record was written by another process"
+		}
+		h.mu.Unlock()
+	}
+	return writerErr, recErr
+}
+
+// writerAhead makes pod of site the only entry of the writer set, durably,
+// before a grant of writes that makes no failover record. The caller has
+// checked that every other entry is excluded, by podCheck. Refused, the set is
+// as before and the grant must not be made. wrote reports that a write was
+// waited for: what the caller read before it may be old.
+func (tm *TopologyManager) writerAhead(ctx context.Context, site, pod, podCheck string) (wrote bool, err error) {
+	h := tm.fenceHolder()
+	h.mu.RLock()
+	event := h.inMemoryFailoverRecordLocked()
+	h.mu.RUnlock()
+	now := h.clock.Now()
+	h.fence.mu.Lock()
+	prev := h.fence.writer
+	h.grantWriterLocked(site, pod, event, now)
+	// A stored end of the pod must go before it can hold writes again, or a
+	// restart would let another pod in beside it.
+	w := &h.fence.writer
+	moved := prev.site != site || !slices.Equal(prev.pods, w.pods) || w.storedEnded(site, pod)
+	if moved {
+		w.mustStore, w.aheadBy = h.writerDurable(), podCheck
+	} else {
+		w.aheadBy = prev.aheadBy
+	}
+	h.fence.mu.Unlock()
+	err = tm.flushLastWriter(ctx)
+	if err == nil || !moved {
+		// A pod that was the only entry already is granted nothing new.
+		return moved && h.writerDurable(), nil
+	}
+	h.fence.mu.Lock()
+	if w := &h.fence.writer; w.site == site && slices.Equal(w.pods, []string{pod}) {
+		w.site, w.pods, w.excluded, w.event = prev.site, prev.pods, prev.excluded, prev.event
+		w.mustStore, w.aheadBy = prev.mustStore, prev.aheadBy
+	}
+	h.fence.mu.Unlock()
+	return true, fmt.Errorf("the last-writer record could not be stored: %w", err)
+}
+
+// writerAdmits is the rule and the write before a grant to pod of site that
+// neither an emergency failover nor a re-assert makes: the seed of a new
+// group, and a restore's repair.
+func (tm *TopologyManager) writerAdmits(ctx context.Context, site, pod string) error {
+	podCheck := ""
+	if tm.fenceGateEnabled() {
+		h := tm.fenceHolder()
+		h.mu.RLock()
+		lastSite, lastPod := h.lastPrimarySite, h.lastPrimaryPod
+		h.mu.RUnlock()
+		h.fence.mu.Lock()
+		v := h.writersExcludedLocked(site, pod, lastSite, lastPod, h.clock.Now())
+		h.fence.mu.Unlock()
+		if !v.ok {
+			return fmt.Errorf("the last primary's pod is not proven stopped or out of its lease: %s", strings.Join(writerOpenText(v.open), ", "))
+		}
+		podCheck = v.podCheck
+	}
+	_, err := tm.writerAhead(ctx, site, pod, podCheck)
+	return err
+}
+
+// storedEndCleared reports whether no stored record says pod of site has
+// ended, after storing the set again when one does. A promotion of the pod is
+// not made otherwise: a restart before its record is written would let another
+// pod in beside it.
+func (tm *TopologyManager) storedEndCleared(ctx context.Context, site, pod string) error {
+	h := tm.fenceHolder()
+	h.fence.mu.Lock()
+	stored := h.fence.writer.storedEnded(site, pod)
+	if stored {
+		h.voidEndedLocked(site, pod, "it is about to be granted writes")
+	}
+	h.fence.mu.Unlock()
+	if !stored {
+		return nil
+	}
+	return tm.flushLastWriter(ctx)
+}
+
+// noteWriterGrantLocked is grantWriterLocked on the manager that holds the gate,
+// for a promotion that is recorded: the record's write carries the set.
+// Callers hold tm.mu.
+func (tm *TopologyManager) noteWriterGrantLocked(site, pod string) {
+	event := tm.inMemoryFailoverRecordLocked()
+	now := tm.clock.Now()
+	tm.fence.mu.Lock()
+	tm.grantWriterLocked(site, pod, event, now)
+	tm.fence.mu.Unlock()
+}
+
+// serveWriterWake stores a change of the writer set a report made, and moves
+// a failover that waits for the cooldown forward: a last primary that has
+// ended may let another pod of its site in before (repromotionAt).
+func (tm *TopologyManager) serveWriterWake(ctx context.Context) {
+	tm.fence.mu.Lock()
+	wake := tm.fence.writerWake
+	tm.fence.writerWake = false
+	tm.fence.mu.Unlock()
+	if wake {
+		tm.mu.Lock()
+		if tm.crossSiteRetry && tm.crossSiteRetryReason == CrossSiteRetryCooldown {
+			tm.crossSiteRetryNotBefore = time.Time{}
+		}
+		tm.mu.Unlock()
+		// A pod that ended, or was heard again, may be the candidate of an
+		// attempt whose outcome is unproven.
+		for _, t := range tm.trackedAttempts() {
+			tm.persistAttemptFlag(ctx, t)
+		}
+	}
+	_ = tm.flushLastWriter(ctx)
+}
+
+// settleLastWriter is a poll's part: entries whose lease ran out are
+// recorded, and the set is stored when its durable copy differs.
+func (tm *TopologyManager) settleLastWriter(ctx context.Context) {
+	tm.fence.mu.Lock()
+	tm.expireWritersLocked(tm.clock.Now())
+	tm.fence.mu.Unlock()
+	tm.serveWriterWake(ctx)
+}
+
+// carryLastWriter is takeWriterLocked for a manager that starts after its
+// predecessor's replacement failed to start: only the writer set and the
+// ended pods go over, and the retired manager keeps its own, in case this
+// start fails too.
+func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
+	if prev == nil || prev == tm {
+		return
+	}
+	prev.fence.mu.Lock()
+	w := prev.fence.writer
+	ended := maps.Clone(prev.fence.ended)
+	identified := maps.Clone(prev.fence.sqlIdentified)
+	prev.fence.mu.Unlock()
+	from := &TopologyManager{}
+	from.fence.writer, from.fence.ended, from.fence.sqlIdentified = w, ended, identified
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	tm.takeWriterLocked(from)
+}
+
+// takeWriterLocked is takeFenceGate's hand-over of the writer set. What the
+// successor restored from the group stands when the predecessor's writes were
+// refused as another process's; the predecessor's pods of that site join it.
+// Callers hold both gates' mu.
+func (tm *TopologyManager) takeWriterLocked(prev *TopologyManager) {
+	g, p := &tm.fence, &prev.fence
+	for k, e := range p.ended {
+		if g.ended == nil {
+			g.ended = make(map[podKey]podEnded)
+		}
+		g.ended[k] = e
+	}
+	if g.sqlIdentified == nil {
+		g.sqlIdentified = make(map[string]bool)
+	}
+	for s := range p.sqlIdentified {
+		g.sqlIdentified[s] = true
+	}
+	g.writerWake = g.writerWake || p.writerWake
+	w := p.writer
+	p.ended, p.writer = nil, lastWriter{}
+	switch {
+	case w.site == "" || tm.getSite(w.site) == nil:
+	case !w.foreign:
+		g.writer = w
+	case g.writer.site == w.site:
+		for _, name := range w.pods {
+			if !slices.Contains(g.writer.pods, name) && !slices.Contains(g.writer.excluded, name) {
+				g.writer.pods = append(g.writer.pods, name)
+			}
+		}
+	}
+}
+
+// restoreLastWriter takes up the writer set when the manager starts, from
+// the last-writer record, the failover record rec and
+// status.fenceGate.lastPrimary. Called before Run.
+//
+//  1. A record of this group that is not older than rec is the set. A pod
+//     of its site that status names and the record does not is added, never
+//     put in its place: an older operator may have granted it writes.
+//  2. Otherwise (the first start of this version, or a promotion an older
+//     operator recorded) status names the pod, unless rec is later: then
+//     the promoted site's pod is unknown.
+//  3. A record that does not parse, or is another group's, tells nothing,
+//     and an entry "" stands for what it might have said.
+func (tm *TopologyManager) restoreLastWriter(annotations map[string]string, uid types.UID, st *v1beta1.FenceGateStatus, rec FailoverRecord) {
+	var statusSite, statusPod string
+	var statusAt time.Time
+	if st != nil && st.LastPrimary != nil && tm.getSite(st.LastPrimary.Site) != nil {
+		statusSite, statusPod, statusAt = st.LastPrimary.Site, st.LastPrimary.Pod, st.LastPrimary.ObservedAt.Time
+	}
+	if tm.getSite(rec.LastFailoverTarget) == nil {
+		rec = FailoverRecord{}
+	}
+	raw := annotations[v1beta1.LastWriterAnnotation]
+	j, err := decodeLastWriter(raw)
+	unreadable := raw != "" && err != nil
+	if err == nil && j.GroupUID != "" && uid != "" && j.GroupUID != string(uid) {
+		unreadable = true
+	}
+	now := tm.clock.Now()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	tm.groupUID = uid
+	w := &tm.fence.writer
+	w.stored, w.event = raw, eventOf(rec)
+	add := func(name string) {
+		if !slices.Contains(w.pods, name) {
+			w.pods = append(w.pods, name)
+		}
+	}
+	if raw != "" && !unreadable && tm.getSite(j.Site) != nil {
+		w.generation = j.Generation
+		older := compareFailoverRecords(rec, j.event())
+		if older < 0 || (older == 0 && (rec.IsZero() || rec.sameEvent(j.event()))) {
+			w.site, w.excluded = j.Site, slices.Clone(j.Excluded)
+			for _, p := range j.Pods {
+				add(p.Pod)
+				if p.Ended != nil {
+					at := p.Ended.At
+					if at.After(now) {
+						// Another process's clock: a report heard from now
+						// on is later than the end.
+						at = now
+					}
+					if tm.fence.ended == nil {
+						tm.fence.ended = make(map[podKey]podEnded)
+					}
+					tm.fence.ended[podKey{j.Site, p.Pod}] = podEnded{reason: p.Ended.Reason, at: at}
+				}
+			}
+			if statusSite == j.Site && statusPod != "" && !slices.Contains(w.excluded, statusPod) {
+				add(statusPod)
+			}
+			tm.logger.Info("restored the last primary's pods", "site", w.site, "pods", writerOpenText(w.pods), "source", "annotation")
+			return
+		}
+	}
+	failoverAt := rec.LastFailover.Truncate(time.Second)
+	statusAt = statusAt.Truncate(time.Second)
+	switch {
+	case rec.LastFailoverTarget != "" && (statusSite == "" || statusAt.Before(failoverAt) ||
+		(statusSite != rec.LastFailoverTarget && !statusAt.After(failoverAt))):
+		w.site = rec.LastFailoverTarget
+		if statusSite == w.site && statusPod != "" {
+			add(statusPod)
+		}
+		add("")
+	case statusSite != "":
+		w.site = statusSite
+		add(statusPod)
+	default:
+		if unreadable {
+			tm.logger.Warn("the last-writer record cannot be read, and nothing else names the last primary", "error", err)
+		}
+		return
+	}
+	if unreadable {
+		add("")
+		tm.logger.Warn("the last-writer record cannot be used; the last primary's pod is taken as unknown", "site", w.site, "error", err)
+	}
+	tm.logger.Info("restored the last primary's pods", "site", w.site, "pods", writerOpenText(w.pods), "source", "status")
+}
+
+// LastWriterForSim is the writer set: its site, its pods in name order, and
+// which of them have ended.
+func (tm *TopologyManager) LastWriterForSim() (site string, pods []string, ended map[string]bool) {
+	h := tm.fenceHolder()
+	h.fence.mu.Lock()
+	defer h.fence.mu.Unlock()
+	pods = slices.Clone(h.fence.writer.pods)
+	sort.Strings(pods)
+	ended = map[string]bool{}
+	for _, name := range pods {
+		if h.endedLocked(h.fence.writer.site, name) {
+			ended[name] = true
+		}
+	}
+	return h.fence.writer.site, pods, ended
+}
+
+// samePodHostname reports whether a server that answered hostname host may
+// run in pod: its name, or that name as the kubelet truncates it.
+func samePodHostname(host, pod string) bool {
+	return host != "" && (host == pod || (len(host) == maxPodHostnameLen && strings.HasPrefix(pod, host)))
+}

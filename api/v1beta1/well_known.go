@@ -252,6 +252,21 @@ const (
 	// Stability: Operator-owned read-only.
 	PromotionGtidExecutedRefAnnotation = "bloodraven.shipstream.io/promotion-gtid-executed-ref"
 
+	// LastWriterAnnotation records the pods, all of one site, that may hold
+	// writes: the pod last granted them, and any earlier one the operator
+	// has not proven stopped or out of its lease. Another pod of that site is
+	// granted writes only once each of them is proven so. Written with
+	// LastFailoverAnnotation by a promotion, and before a primary re-assert
+	// that moves the primary to another pod.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: JSON with the site, its pods (an empty name is a pod the
+	// operator could not identify), whether each has ended, and the failover
+	// it belongs to.
+	// Stability: Operator-owned read-only.
+	LastWriterAnnotation = "bloodraven.shipstream.io/last-writer"
+
 	// FailoverSequenceAnnotation is the out-of-band copy of the failover
 	// record's sequence (status.lastFailover.sequence), bound to its
 	// event and written and deleted in the same patch as

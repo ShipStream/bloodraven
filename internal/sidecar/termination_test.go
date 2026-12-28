@@ -71,8 +71,8 @@ func TestTermination(t *testing.T) {
 		// the tick (every 5s) carries the report, and its answer ends it.
 		{name: "writable, protocol 2 operator", writable: true, operator: legacy, mysqldEnd: 3 * time.Second,
 			wantState: FenceStateAbsent, wantDone: 5 * time.Second, wantWhy: terminationDoneLegacy},
-		{name: "not writable, one report attempt", writable: false, operator: nil, mysqldEnd: 3 * time.Second,
-			wantState: FenceStateAbsent, wantDone: 3 * time.Second, wantWhy: terminationDoneNotWritable},
+		{name: "not writable, reported for 5s", writable: false, operator: nil, mysqldEnd: 3 * time.Second,
+			wantState: FenceStateAbsent, wantDone: 3*time.Second + terminationRepeat, wantWhy: terminationDoneNotWritable},
 		{name: "not writable, mysqld outlives the cap, not killed", writable: false, operator: noAck,
 			wantDone: terminationLingerCap, wantWhy: terminationDoneCap},
 		{name: "process scan fails", writable: true, operator: ack, mysqldErr: errPIDNamespaceNotShared,
@@ -198,18 +198,29 @@ func TestTerminatingReportsStoppedOnlyWhenNoMySQLDRuns(t *testing.T) {
 // A pod writable at SIGTERM keeps reporting that its mysqld stopped, every
 // second, until the operator acknowledges it. The operator acknowledges only
 // once it has published a demotion of this site, after it detected the loss,
-// so the first reports go unacknowledged. A follower stops after one report.
+// so the first reports go unacknowledged. The pod the operator named active
+// does the same although its MySQL read read-only at SIGTERM (its lease ran
+// out, or it was fenced): a later promotion of its site needs the proof. A
+// follower repeats it for terminationRepeat only.
 func TestTerminationRepeatsTheReportUntilAcknowledged(t *testing.T) {
 	const ackFrom = 12 * time.Second // the operator publishes the demotion then
-	for _, writable := range []bool{true, false} {
-		t.Run(fmt.Sprintf("writable=%v", writable), func(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		writable, active bool
+	}{{"writable", true, false}, {"read-only, named active", false, true}, {"follower", false, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			writable := tc.writable || tc.active
 			rig := newFenceRig(t)
 			rig.fm.WithPod(testPod)
 			procs := &procTable{procs: []MySQLDProcess{{PID: 100, StartTime: 7}}}
 			rig.fm.WithKiller(procs)
-			rig.db.readOnly = !writable
+			rig.db.readOnly = !tc.writable
 			rig.setOperator(activeIs("iad"))
-			if !writable {
+			if tc.active {
+				a := activeIs("iad")
+				a.ActivePod = testPod
+				rig.setOperator(a)
+			} else if !writable {
 				rig.setOperator(activeIs("pdx"))
 			}
 			rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
@@ -255,8 +266,8 @@ func TestTerminationRepeatsTheReportUntilAcknowledged(t *testing.T) {
 				}
 				return
 			}
-			if doneAt != 0 || why != terminationDoneNotWritable || gone != 1 {
-				t.Fatalf("follower: ended %s after SIGTERM for %q after %d reports, want at once after one", doneAt, why, gone)
+			if doneAt != terminationRepeat || why != terminationDoneNotWritable || gone != int(terminationRepeat/time.Second) {
+				t.Fatalf("follower: ended %s after SIGTERM for %q after %d reports, want %s with one a second", doneAt, why, gone, terminationRepeat)
 			}
 		})
 	}

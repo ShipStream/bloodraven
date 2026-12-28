@@ -278,25 +278,95 @@ func NewAnnotationFailoverStateRecorderFor(c client.Client, reader client.Reader
 // judge candidates by an older event's.
 //
 // The zero record deletes the owned annotations unconditionally (an
-// intentional clear, see ClearFailoverState).
+// intentional clear, see ClearFailoverState), the last-writer record with
+// them.
 func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Context, rec FailoverRecord) error {
+	_, err := s.record(ctx, rec, nil)
+	return err
+}
+
+// RecordLastWriter writes rec (the zero record: none) and the last-writer
+// record w in one patch (LastWriterRecorder). A w another process's record
+// refuses, or whose set was made against an older failover than the stored
+// one, is left out (errLastWriterForeign) and rec is written all the same.
+func (s *annotationFailoverStateRecorder) RecordLastWriter(ctx context.Context, rec FailoverRecord, w LastWriterWrite) (writerErr, recErr error) {
+	if !rec.IsZero() {
+		return s.record(ctx, rec, &w)
+	}
+	var lastErr error
+	for attempt := 0; attempt < failoverStateConflictRetries; attempt++ {
+		var cur v1beta1.MysqlFailoverGroup
+		if err := s.reader.Get(ctx, s.nn, &cur); err != nil {
+			return err, nil
+		}
+		if s.uid != "" && cur.UID != s.uid {
+			return fmt.Errorf("%w: %s has UID %s, the record is of UID %s", errFailoverGroupReplaced, s.nn, cur.UID, s.uid), nil
+		}
+		stored, ok := cur.GetAnnotations()[v1beta1.LastWriterAnnotation]
+		if !w.accepts(stored, ok) {
+			return errLastWriterForeign, nil
+		}
+		base := cur.DeepCopy()
+		ann := maps.Clone(cur.GetAnnotations())
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		ann[v1beta1.LastWriterAnnotation] = w.Value
+		cur.SetAnnotations(ann)
+		err := s.client.Patch(ctx, &cur, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+		if apierrors.IsConflict(err) {
+			lastErr = err
+			continue
+		}
+		if err != nil {
+			return err, nil
+		}
+		return lastWriterAdmitted(&cur, w), nil
+	}
+	return fmt.Errorf("last-writer record kept conflicting: %w", lastErr), nil
+}
+
+// lastWriterAdmitted reports whether the object the API server admitted
+// holds w as written.
+func lastWriterAdmitted(cur *v1beta1.MysqlFailoverGroup, w LastWriterWrite) error {
+	if got := cur.GetAnnotations()[v1beta1.LastWriterAnnotation]; got != w.Value {
+		return fmt.Errorf("the API server admitted the write without the last-writer record as written: it holds %q", got)
+	}
+	return nil
+}
+
+// record is RecordFailoverState with a last-writer record in the same patch
+// (nil: none, and the stored one stays).
+func (s *annotationFailoverStateRecorder) record(ctx context.Context, rec FailoverRecord, w *LastWriterWrite) (writerErr, recErr error) {
+	// Until a patch is admitted, what holds one back holds the other.
+	both := func(err error) (error, error) { return err, err }
 	clearing := rec.LastFailover.IsZero()
 	if clearing {
 		if rec.LastFailoverTarget != "" {
-			return fmt.Errorf("failover-state record has target %q without a timestamp", rec.LastFailoverTarget)
+			return both(fmt.Errorf("failover-state record has target %q without a timestamp", rec.LastFailoverTarget))
 		}
 	} else if _, err := FailoverRecordAnnotations(rec); err != nil {
-		return err
+		return both(err)
 	}
 	rec.LastFailover = rec.LastFailover.UTC().Truncate(time.Second)
 	var lastErr error
 	for attempt := 0; attempt < failoverStateConflictRetries; attempt++ {
 		var cur v1beta1.MysqlFailoverGroup
 		if err := s.reader.Get(ctx, s.nn, &cur); err != nil {
-			return err
+			return both(err)
 		}
 		if s.uid != "" && cur.UID != s.uid {
-			return fmt.Errorf("%w: %s has UID %s, the record is of UID %s", errFailoverGroupReplaced, s.nn, cur.UID, s.uid)
+			return both(fmt.Errorf("%w: %s has UID %s, the record is of UID %s", errFailoverGroupReplaced, s.nn, cur.UID, s.uid))
+		}
+		// putWriter: the patch carries w. A set another process's record
+		// replaced since, or one from before a later failover, stays out.
+		putWriter := false
+		writerErr = nil
+		storedWriter, hasWriter := cur.GetAnnotations()[v1beta1.LastWriterAnnotation]
+		if w != nil {
+			if putWriter = w.accepts(storedWriter, hasWriter); !putWriter {
+				writerErr = errLastWriterForeign
+			}
 		}
 		var encoded map[string]string
 		var unstored error // the watermark has no object; the reference is written all the same
@@ -304,7 +374,7 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 			view, err := s.watermarks.Resolve(ctx, &cur)
 			if err != nil && !errors.Is(err, errFailoverWatermarkUnavailable) {
 				// Not knowing the stored watermark, the merge could drop it.
-				return err
+				return both(err)
 			}
 			unresolved := err != nil
 			stored, err := FailoverRecordFromAnnotations(view.GetAnnotations())
@@ -312,19 +382,22 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 				stored = FailoverRecord{}
 			}
 			write := mergeFailoverRecord(stored, rec, tieTakesIncoming)
-			if write == stored {
-				return nil
+			if putWriter && compareFailoverRecords(stored, rec) > 0 {
+				putWriter, writerErr = false, errLastWriterForeign
+			}
+			if write == stored && !putWriter {
+				return writerErr, nil
 			}
 			if !write.inlineWatermark() {
 				switch _, err := s.watermarks.Put(ctx, &cur, write); {
 				case errors.Is(err, errFailoverWatermarkTooLarge), errors.Is(err, errFailoverWatermarkConflict):
 					unstored = err
 				case err != nil:
-					return err
+					return both(err)
 				}
 			}
 			if encoded, err = FailoverRecordAnnotations(write); err != nil {
-				return err
+				return both(err)
 			}
 			if unresolved && write.PromotionGtidExecuted == "" && !stored.IsZero() && stored.sameEvent(write) {
 				// The stored event has a watermark this write does not know
@@ -338,10 +411,10 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 					encoded[v1beta1.FailoverSequenceAnnotation] = raw
 				}
 			}
-			if maps.Equal(encoded, ownedFailoverAnnotations(cur.GetAnnotations())) {
+			if !putWriter && maps.Equal(encoded, ownedFailoverAnnotations(cur.GetAnnotations())) {
 				// The difference is a watermark the annotations name by
 				// reference.
-				return unstored
+				return writerErr, unstored
 			}
 		}
 		base := cur.DeepCopy()
@@ -355,6 +428,12 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 		for k, v := range encoded {
 			ann[k] = v
 		}
+		switch {
+		case clearing:
+			delete(ann, v1beta1.LastWriterAnnotation)
+		case putWriter:
+			ann[v1beta1.LastWriterAnnotation] = w.Value
+		}
 		cur.SetAnnotations(ann)
 		err := s.client.Patch(ctx, &cur, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 		if apierrors.IsConflict(err) {
@@ -362,7 +441,10 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 			continue
 		}
 		if err != nil {
-			return err
+			return both(err)
+		}
+		if putWriter {
+			writerErr = lastWriterAdmitted(&cur, *w)
 		}
 		// The client decodes the object the API server admitted into cur:
 		// the record is durable only when that object holds it as written.
@@ -370,11 +452,11 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 		// write fail, so the caller keeps the record dirty and every
 		// emergency attempt marker it would cover.
 		if got := ownedFailoverAnnotations(cur.GetAnnotations()); !maps.Equal(got, encoded) {
-			return fmt.Errorf("%w: %s holds %v, not the %v written", errFailoverRecordNotAdmitted, s.nn, got, encoded)
+			return writerErr, fmt.Errorf("%w: %s holds %v, not the %v written", errFailoverRecordNotAdmitted, s.nn, got, encoded)
 		}
-		return unstored
+		return writerErr, unstored
 	}
-	return fmt.Errorf("out-of-band failover record kept conflicting: %w", lastErr)
+	return both(fmt.Errorf("out-of-band failover record kept conflicting: %w", lastErr))
 }
 
 // errFailoverRecordNotAdmitted says the API server accepted a failover

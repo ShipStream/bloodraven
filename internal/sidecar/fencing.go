@@ -320,7 +320,10 @@ type FencingMonitor struct {
 	operatorAnswered   bool
 	operatorActiveSite string
 	operatorActivePod  string
-	operatorDemotes    []Demotion
+	// namedActive: the operator's latest answer that named an active site
+	// named this pod (terminationState.wasActive). Guarded by mu.
+	namedActive     bool
+	operatorDemotes []Demotion
 	// operatorAccepted: this tick's answer accepted the report it replies
 	// to (ActiveSiteAnswer.ReportAccepted). The deferred safety net clears
 	// the fence only on such an answer: the operator accounts for a clear
@@ -1401,6 +1404,11 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	f.operatorAnswered = true
 	f.operatorActiveSite = answer.ActiveSite
 	f.operatorActivePod = answer.ActivePod
+	if answer.ActiveSite != "" {
+		f.mu.Lock()
+		f.namedActive = f.pod != "" && answer.ActiveSite == f.mySite && answer.ActivePod == f.pod
+		f.mu.Unlock()
+	}
 	f.operatorDemotes = answer.Demotes
 	f.operatorAccepted = answer.ReportAccepted()
 	f.operatorAnswerSeq, f.operatorAnswerAt = sent.seq, now

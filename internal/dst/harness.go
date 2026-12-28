@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime/debug"
 	"sort"
 	"time"
@@ -108,6 +109,10 @@ type trialRunner struct {
 	// whose write was not denied. Its outage knob is separate from the
 	// status one, so a trial can deny either path independently.
 	persistedFailover *controller.FailoverRecord
+	// persistedWriter is the last-writer record of the same object, written
+	// with it (controller.LastWriterRecorder); "" while none is stored.
+	// Trials with actors keep it on their simulated object.
+	persistedWriter string
 	// stateDeniedSincePromotion tracks whether the out-of-band store has an
 	// unhealed rejection. Cleared by any accepted write, so it means
 	// exactly "the durable record may be behind the last promotion".
@@ -305,26 +310,13 @@ func (s *simFailoverStore) RecordFailoverState(ctx context.Context, rec controll
 	if s.r.cluster.StateDenied() {
 		s.r.cluster.NoteFailoverStateWrite(rec.LastFailoverTarget, true)
 		s.r.stateDeniedSincePromotion = true
-		return errors.New("mysqlfailovergroups patch forbidden (sim: outage)")
+		return errStateDenied
 	}
 	if s.r.pl != nil {
 		// The production recorder over the simulated object: an uncached
 		// read, then a merge patch conditioned on its resourceVersion, a
 		// no-op when the stored record is not superseded.
-		if err := s.r.pl.recordOOB(ctx, rec); err != nil {
-			// The path is unavailable (a read outage fails the recorder's
-			// uncached read; a conflict storm, an outage): the record may be
-			// behind the last promotion, exactly as for a denied write.
-			s.r.cluster.NoteFailoverStateWrite(rec.LastFailoverTarget, true)
-			s.r.stateDeniedSincePromotion = true
-			return err
-		}
-		if stored, ok := s.r.pl.storedOOB(); ok {
-			s.r.persistedFailover = &stored
-		}
-		s.r.stateDeniedSincePromotion = false
-		s.r.cluster.NoteFailoverStateWrite(rec.LastFailoverTarget, false)
-		return nil
+		return s.noteOOB(rec, s.r.pl.recordOOB(ctx, rec))
 	}
 	annotations, err := controller.FailoverRecordAnnotations(rec)
 	if err != nil {
@@ -338,6 +330,51 @@ func (s *simFailoverStore) RecordFailoverState(ctx context.Context, rec controll
 	s.r.stateDeniedSincePromotion = false
 	s.r.cluster.NoteFailoverStateWrite(rec.LastFailoverTarget, false)
 	return nil
+}
+
+// noteOOB takes the outcome err of the production recorder's write of rec.
+func (s *simFailoverStore) noteOOB(rec controller.FailoverRecord, err error) error {
+	if err != nil {
+		// The path is unavailable (a read outage fails the recorder's
+		// uncached read; a conflict storm, an outage): the record may be
+		// behind the last promotion, exactly as for a denied write.
+		s.r.cluster.NoteFailoverStateWrite(rec.LastFailoverTarget, true)
+		s.r.stateDeniedSincePromotion = true
+		return err
+	}
+	if stored, ok := s.r.pl.storedOOB(); ok {
+		s.r.persistedFailover = &stored
+	}
+	s.r.stateDeniedSincePromotion = false
+	s.r.cluster.NoteFailoverStateWrite(rec.LastFailoverTarget, false)
+	return nil
+}
+
+// errStateDenied is a failover-state write during a store outage.
+var errStateDenied = errors.New("mysqlfailovergroups patch forbidden (sim: outage)")
+
+// RecordLastWriter stores the last-writer record, and rec with it when there
+// is one, in one write (controller.LastWriterRecorder).
+func (s *simFailoverStore) RecordLastWriter(ctx context.Context, rec controller.FailoverRecord, w controller.LastWriterWrite) (writerErr, recErr error) {
+	both := func(err error) (error, error) { return err, err }
+	if s.r.cluster.OperatorDead() {
+		return both(errOperatorDead)
+	}
+	if s.r.pl != nil && !s.r.cluster.StateDenied() {
+		return s.r.pl.recordOOBWriter(ctx, rec, w, func(record func() error) error { return s.noteOOB(rec, record()) })
+	}
+	if !rec.IsZero() {
+		if err := s.RecordFailoverState(ctx, rec); err != nil {
+			return both(err)
+		}
+	} else if s.r.cluster.StateDenied() {
+		return errStateDenied, nil
+	}
+	if !w.AcceptsForSim(s.r.persistedWriter, s.r.persistedWriter != "") {
+		return controller.ErrLastWriterForeignForSim(), nil
+	}
+	s.r.persistedWriter = w.Value
+	return nil, nil
 }
 
 // RunTrial executes one trial. When capture is true the full event log is
@@ -655,6 +692,14 @@ func (r *trialRunner) failoverRecordView() *v1beta1.MysqlFailoverGroup {
 			view.SetAnnotations(a)
 		}
 	}
+	if r.persistedWriter != "" {
+		a := maps.Clone(view.GetAnnotations())
+		if a == nil {
+			a = map[string]string{}
+		}
+		a[v1beta1.LastWriterAnnotation] = r.persistedWriter
+		view.SetAnnotations(a)
+	}
 	return view
 }
 
@@ -674,6 +719,14 @@ func (r *trialRunner) restoreView() *v1beta1.MysqlFailoverGroup {
 		if a, err := controller.FailoverRecordAnnotations(*f); err == nil {
 			view.SetAnnotations(a)
 		}
+	}
+	if r.persistedWriter != "" {
+		a := maps.Clone(view.GetAnnotations())
+		if a == nil {
+			a = map[string]string{}
+		}
+		a[v1beta1.LastWriterAnnotation] = r.persistedWriter
+		view.SetAnnotations(a)
 	}
 	return view
 }
@@ -1074,6 +1127,8 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.applySidecarRotationOp(op)
 	case OpRecover:
 		r.cluster.Recover(op.Site, op.Fenced, op.BootWritable)
+	case OpGhostBoot:
+		r.bootGhostReplacement(op)
 	case OpBootReplacement:
 		r.cluster.Recover(op.Site, op.Fenced, false)
 	case OpPartOpSite:

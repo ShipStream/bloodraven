@@ -236,6 +236,14 @@ func (f *FailoverController) executeEmergency(ctx context.Context, candidate mys
 	}
 	// No write is granted unless the gate proves every member.
 	gate := func(selfPod string) error {
+		if len(members) == 0 && opts.CandidatePodGate != nil {
+			// No other site to fence: the candidate's own site may still
+			// hold another writable pod.
+			if p := opts.CandidatePodGate(selfPod); !p.proven {
+				return &OldPrimaryFenceUnprovenError{Reason: p.reason, RetryAt: p.retryAt}
+			}
+			return nil
+		}
 		if opts.OldPrimaryFenceGate == nil || len(members) == 0 {
 			return nil
 		}
@@ -344,6 +352,12 @@ type PromotionUnconfirmedError struct {
 	// it once it finds the candidate writable (recording nothing instead
 	// caused DST regressions).
 	ClearsAcknowledged bool
+	// Hostname is what the promotion's connection read of the server the
+	// clears went to, before them ("" when it cannot be identified): with
+	// ClearsAcknowledged, the pod that holds the writes. AckAt is when the
+	// last clear was acknowledged.
+	Hostname string
+	AckAt    time.Time
 }
 
 func (e *PromotionUnconfirmedError) Error() string { return e.Err.Error() }
@@ -454,10 +468,10 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	}); err != nil {
 		return "", fmt.Errorf("identify the candidate %q on the promotion's connection: %w", candidateSite, err)
 	}
-	if o.onlyPod != "" && (!hc.identified || hc.probe.Hostname != o.onlyPod) {
-		// Refused before anything is sent to the candidate; the next
-		// decision sees the other pod and waits for the cooldown.
-		return "", fmt.Errorf("the candidate %q answers from pod %q; only pod %q, promoted before, may be promoted now",
+	if o.onlyPod != "" && (!hc.identified || !samePodHostname(hc.probe.Hostname, o.onlyPod)) {
+		// Refused before anything is sent to the candidate: the pod checks
+		// were made for another pod. The next decision sees this one.
+		return "", fmt.Errorf("the candidate %q answers from pod %q; only pod %q, which the decision was made for, may be promoted now",
 			candidateSite, hc.probe.Hostname, o.onlyPod)
 	}
 	// Nothing changes the candidate unless its sidecar can find this
@@ -569,6 +583,10 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 		selfPod := o.candidatePod
 		if hc.identified && hc.probe.Hostname != "" {
 			selfPod = hc.probe.Hostname
+			if samePodHostname(selfPod, o.onlyPod) {
+				// The same pod under its full name.
+				selfPod = o.onlyPod
+			}
 		}
 		if err := o.gate(selfPod); err != nil {
 			return "", err
@@ -674,7 +692,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 		// server the promotion identified and gated: the caller records
 		// them. Otherwise the attempt's resolution decides.
 		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("confirm writable on %q: %w", candidateSite, err),
-			ClearsAcknowledged: acknowledged, Ambiguous: !acknowledged}
+			ClearsAcknowledged: acknowledged, Ambiguous: !acknowledged, Hostname: hc.probe.Hostname, AckAt: start}
 	}
 	if !id.probe.Writable() {
 		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("site %q still read_only after promotion", candidateSite)}

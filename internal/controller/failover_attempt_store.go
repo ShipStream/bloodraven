@@ -132,6 +132,11 @@ type EmergencyAttempt struct {
 	// such a candidate before its first resolution. It is cleared when a
 	// resolution finds evidence against it.
 	Supersedable bool `json:"supersedable,omitempty"`
+	// CandidateEnded is set on a prepared marker once the candidate's pod
+	// (Candidate.Hostname) is proven to have ended (last_writer.go): its
+	// mysqld stopped and cannot start again, so its session is over and no
+	// clear of the attempt can apply. A pod that is heard again clears it.
+	CandidateEnded bool `json:"candidateEnded,omitempty"`
 }
 
 // AttemptPriorEvent is the failover record an attempt was made against.

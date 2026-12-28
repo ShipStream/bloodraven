@@ -1594,6 +1594,11 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		// still raises any fence left down, once no rotation runs.
 		if sameIncarnation(carryFrom.uid, fg.UID) {
 			tm.carryFollowerKeyFences(carryFrom.tm)
+			if prev == nil {
+				// The last primary's pods: what the retired manager knew and
+				// had not stored yet (with prev, the fence gate brought them).
+				tm.carryLastWriter(carryFrom.tm)
+			}
 		}
 	}
 	// A clone failure that still stands keeps standing: a manager replaced
@@ -2173,6 +2178,7 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 		tm.topologyGeneration++
 		tm.deploymentActiveSite = failoverRecord.LastFailoverTarget
 	}
+	tm.restoreLastWriter(fg.Annotations, fg.UID, fg.Status.FenceGate, failoverRecord)
 	// Converge the annotation copy on the restored record (the status copy
 	// follows with the first status write): a copy left behind, an older
 	// operator's unnumbered record above all, is otherwise compared again

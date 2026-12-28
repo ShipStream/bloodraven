@@ -125,13 +125,21 @@ func TestRepromotionAt(t *testing.T) {
 		{"the last failover's target", nil, "dc2", true},
 		{"another site", nil, "dc1", false},
 		{"another site was active since", func(tm *TopologyManager) { tm.lastActiveSite = "dc1" }, "dc2", false},
-		{"another last primary", func(tm *TopologyManager) { tm.lastPrimarySite = "dc1" }, "dc2", false},
+		{"another last primary", func(tm *TopologyManager) { tm.fence.writer.site = "dc1" }, "dc2", false},
 		{"no active site recorded", func(tm *TopologyManager) { tm.lastActiveSite = "" }, "dc2", true},
-		{"no last primary", func(tm *TopologyManager) { tm.lastPrimarySite, tm.lastPrimaryPod = "", "" }, "dc2", false},
-		{"last primary without its pod", func(tm *TopologyManager) { tm.lastPrimaryPod = "" }, "dc2", false},
+		{"no last primary", func(tm *TopologyManager) { tm.fence.writer = lastWriter{} }, "dc2", false},
+		{"last primary without its pod", func(tm *TopologyManager) { tm.fence.writer.pods = []string{""} }, "dc2", false},
 		{"another pod of the site answers", func(tm *TopologyManager) { tm.sites[1].polledPod = "mysql-dc2-b" }, "dc2", false},
+		{"another pod answers, and the last primary's has ended", func(tm *TopologyManager) {
+			tm.sites[1].polledPod = "mysql-dc2-b"
+			tm.noteEndedLocked("dc2", gatePod("dc2"), endedTerminated, tm.clock.Now())
+		}, "dc2", true},
+		{"another pod answers, and the last primary's lease ran out", func(tm *TopologyManager) {
+			tm.sites[1].polledPod = "mysql-dc2-b"
+			tm.noteEndedLocked("dc2", gatePod("dc2"), endedLeaseExpired, tm.clock.Now())
+		}, "dc2", true},
 		{"the pod that answers is not known", func(tm *TopologyManager) { tm.sites[1].polledPod = "" }, "dc2", false},
-		{"last primary from before the failover", func(tm *TopologyManager) { tm.lastPrimaryAt = tm.lastFailover.Add(-time.Second) }, "dc2", false},
+		{"an earlier pod is not excluded", func(tm *TopologyManager) { tm.fence.writer.pods = []string{"mysql-dc2-old", gatePod("dc2")} }, "dc2", false},
 		{"a site is writable", func(tm *TopologyManager) { tm.sites[0].state = state.StateWritable }, "dc2", false},
 		{"twice already", func(tm *TopologyManager) { tm.repromotions = maxReassertUndoRetries }, "dc2", false},
 		{"the cooldown runs from another event", func(tm *TopologyManager) { tm.lastFailover = tm.lastFailover.Add(-time.Second) }, "dc2", false},
@@ -142,6 +150,7 @@ func TestRepromotionAt(t *testing.T) {
 			tm.lastFailover, tm.lastFailoverTarget = at, "dc2"
 			tm.lastActiveSite, tm.lastPrimarySite = "dc2", "dc2"
 			tm.lastPrimaryPod, tm.lastPrimaryAt = gatePod("dc2"), at
+			tm.fence.writer = lastWriter{site: "dc2", pods: []string{gatePod("dc2")}}
 			tm.sites[1].polledPod = gatePod("dc2")
 			tm.sites[0].state, tm.sites[1].state = state.StateUnreachable, state.StateReadOnly
 			if tc.mutate != nil {
@@ -154,8 +163,8 @@ func TestRepromotionAt(t *testing.T) {
 			if ok && !when.Equal(at.Add(failoverRetryBackoff)) {
 				t.Errorf("from %s, want %s", when, at.Add(failoverRetryBackoff))
 			}
-			if ok && pod != gatePod("dc2") {
-				t.Errorf("on pod %q, want %q", pod, gatePod("dc2"))
+			if ok && pod != tm.sites[1].polledPod {
+				t.Errorf("on pod %q, want %q", pod, tm.sites[1].polledPod)
 			}
 		})
 	}

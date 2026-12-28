@@ -186,7 +186,7 @@ func (o Op) String() string {
 			s += " cut=" + o.Cut.String()
 		}
 	}
-	if o.Kind == OpTerminatePod || o.Kind == OpGhostPod || o.Kind == OpBootReplacement {
+	if o.Kind == OpTerminatePod || o.Kind == OpGhostPod || o.Kind == OpBootReplacement || o.Kind == OpGhostBoot {
 		s += fmt.Sprintf(" bootFenced=%v", o.Fenced)
 	}
 	if o.Kind == OpCrash {
@@ -562,6 +562,7 @@ func GenerateTrial(seed uint64) Trial {
 	ops = append(ops, ownLossFaults(seed, names, warmup, faultWindow, healAt)...)
 	ops = append(ops, ownLossEvidenceFaults(seed, names, warmup, faultWindow, healAt)...)
 	ops = append(ops, podFaults(seed, names, warmup, faultWindow, healAt)...)
+	ops = append(ops, ghostBoots(seed, ops, healAt)...)
 	ops = append(ops, followerKeyFaults(seed, names, warmup, faultWindow)...)
 	ops = append(ops, sessionFaults(seed, names, warmup, faultWindow)...)
 	// The authentication faults.

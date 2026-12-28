@@ -102,7 +102,8 @@ dimension rather than one per statement.
    `TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd`), and the pod faults
    (`terminatePod` with its `bootReplacementPod`, and `ghostPod`) from a
    fifth (`podFaults`, `TestGenerateTrial_PodFaultsOnlyAdd`; see
-   [Pod faults](#pod-faults-389)). Execution consumes no randomness after
+   [Pod faults](#pod-faults-389)), and a ghost's booting replacement
+   (`ghostBoot`) from one of its own (`TestGenerateTrial_GhostBootsOnlyAdd`). Execution consumes no randomness after
    generation. Four faults cut a site off from the operator: an ordinary
    partition (`partitionOperatorSite`/`healOperatorSite`), a silent witness,
    a long master key rotation with `K=1`
@@ -1094,7 +1095,8 @@ Per poll:
   writable (before its operator lease, renewed last when the ghost started
   or, in the RelayRenewed variant, by the latest peer view that named its
   site active without demoting it, plus the sidecar's request timeout and
-  fence budget, have run out), no other site is granted writes. A fence
+  fence budget, have run out), no other pod is granted writes, neither on
+  another site nor the ghost's own replacement. A fence
   gate that took the replacement pod's fence for the site's would grant at
   once. Every grant is judged: the exemption of an operator process that
   restarted with no failover history is gone, because such a process now
@@ -1189,9 +1191,11 @@ faults (`pod_faults.go`) drive that evidence against the real gate:
 
 - **`terminatePod site bootFenced`** deletes the site's pod. Its sidecar,
   while it reaches the operator, reports mysqld absent, terminating, under
-  its pod's name: every poll until the operator acknowledges it (only once
-  a demotion of the site is published) or the 30-poll linger cap passes if
-  the site was writable, once otherwise. The site is down until
+  its pod's name: every poll until the operator acknowledges it or the
+  30-poll linger cap passes if the site was writable, for 5 polls
+  otherwise. Every request lists a pod that shuts down, and a ghost, as
+  ending (`AuxRequest.Listed`), as the operator's informer does. The site is
+  down until
   **`bootReplacementPod`** boots the replacement under the next pod name.
   The real sidecar sends these requests from its termination linger, which
   needs a mysqld process check the model does not have, so the harness
@@ -1209,6 +1213,11 @@ faults (`pod_faults.go`) drive that evidence against the real gate:
   ends. Only on a writable primary, and not in the actor harnesses. In one
   trial in ten, on the first site, for 5–30 polls. Judged by
   **GhostPodPromoted** and **TwoWritersAtGrant** (above).
+- **`ghostBoot site bootFenced`** (half of the ghosts) boots the replacement
+  while the ghost still runs, so the operator reads the site again, on
+  another pod, and could promote or re-assert it beside the old one (issues
+  #415 and #416). **GhostPodPromoted** and **TwoWritersAtGrant** count the
+  old pod as a writer for a grant to its own site too.
 - **`ghostPod site n bootFenced k`** (`k > 0`, half of the ghosts) is the
   **RelayRenewed** variant (issue #394 item 6). First an asymmetric phase
   of `k` polls: the site's sidecar cannot reach the operator while the

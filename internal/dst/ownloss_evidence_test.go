@@ -24,7 +24,7 @@ func TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd(t *testing.T) {
 		kept := tr.Ops[:0:0]
 		silentAt, healAt := -1, -1
 		for _, op := range tr.Ops {
-			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
+			if isAuxAuthOp(op) || isAttemptFaultOp(op) || isGhostBootOp(op) {
 				// Authentication faults: a stream of its own, drawn later
 				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
 				// faults: a later stream of their own

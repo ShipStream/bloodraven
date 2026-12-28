@@ -32,6 +32,9 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
+			if isGhostBootOp(op) {
+				continue // a later stream of its own (TestGenerateTrial_GhostBootsOnlyAdd)
+			}
 			if !isAttemptFaultOp(op) {
 				kept = append(kept, op)
 				continue

@@ -98,8 +98,9 @@ func TestDSTRegression_CandidateSiteOtherPodWritableBlocksTheGrant(t *testing.T)
 		}
 	}
 
-	// The old pod's sidecar fences it at last: one site gets writes.
-	h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateFenced, "", false)
+	// The old pod stops at last, for good: one site gets writes.
+	h.clock.Advance(3 * time.Second)
+	h.askEnding("dc1", "mysql-dc1-a")
 	for i := 0; i < 8 && dc1.isReadOnly() && !h.dc2Granted(); i++ {
 		h.demoted()
 		h.ask("dc1", "mysql-dc1-b", sidecar.FenceStateFenced, "", false)
@@ -107,7 +108,7 @@ func TestDSTRegression_CandidateSiteOtherPodWritableBlocksTheGrant(t *testing.T)
 		h.tick()
 	}
 	if dc1.isReadOnly() == !h.dc2Granted() {
-		t.Fatalf("after the old pod proved its fence: dc1 writable=%v, dc2 writable=%v; want exactly one", !dc1.isReadOnly(), h.dc2Granted())
+		t.Fatalf("after the old pod had ended: dc1 writable=%v, dc2 writable=%v; want exactly one", !dc1.isReadOnly(), h.dc2Granted())
 	}
 }
 

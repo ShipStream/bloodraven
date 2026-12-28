@@ -444,6 +444,13 @@ if [[ -n "$FG_LAST_SITE" ]]; then
 else
     echo "Last primary (status.fenceGate.lastPrimary): not recorded"
 fi
+# The pods that may hold the last primary's writes, as a restarted operator
+# reads them (JSON; a pod "" is one the operator could not identify).
+FG_WRITER=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.metadata.annotations.bloodraven\.shipstream\.io/last-writer}' 2>/dev/null || true)
+if [[ -n "$FG_WRITER" ]]; then
+    echo "Pods that may hold its writes (annotation last-writer; 'ended' ones no longer do): $FG_WRITER"
+    echo "  Another pod of that site gets writes only once every one of them has ended or is out of its lease. Never edit the annotation."
+fi
 FG_TIMING=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.fenceGate.sidecarTiming.leaseTimeout}{"|"}{.status.fenceGate.sidecarTiming.peerCheckInterval}{"|"}{.status.fenceGate.sidecarTiming.peers}{"|"}{.status.fenceGate.sidecarTiming.witnessSites[*]}{"|"}{.status.fenceGate.sidecarTiming.legacyPossible}{"|"}{.status.fenceGate.sidecarTiming.settledSpecHash}{"|"}{.status.fenceGate.sidecarTiming.updatedAt}' 2>/dev/null || true)
 IFS='|' read -r FG_LEASE FG_INTERVAL FG_PEERS FG_WITNESSES FG_LEGACY FG_SETTLED FG_UPDATED <<<"$FG_TIMING"
 if [[ -n "$FG_LEASE" ]]; then

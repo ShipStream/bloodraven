@@ -472,7 +472,7 @@ func TestFenceGateSidecars_PeerPodRestartedJustBefore(t *testing.T) {
 	old.db.mu.Lock()
 	old.db.down = true
 	old.db.mu.Unlock()
-	for i := 0; i < 5 && !old.terminated(); i++ {
+	for i := 0; i < 10 && !old.terminated(); i++ {
 		old.fm.OperatorWatchCheck(context.Background())
 		g.clock.Advance(time.Second)
 	}

@@ -32,6 +32,10 @@ func TestGenerateTrial_AuxAuthFaultsOnlyAdd(t *testing.T) {
 					t.Fatalf("seed %d: forging outside its shape: %s", seed, op)
 				}
 				continue
+			case OpGhostBoot:
+				// Drawn from a later stream of its own
+				// (TestGenerateTrial_GhostBootsOnlyAdd).
+				continue
 			case OpAuthOutage:
 				outages++
 				cold += op.K

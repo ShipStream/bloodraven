@@ -118,6 +118,10 @@ type Request struct {
 type ListedPod struct {
 	Name string
 	Site string
+	// Ending: the pod has a deletion timestamp. Terminal: its phase is
+	// Succeeded or Failed.
+	Ending   bool
+	Terminal bool
 }
 
 // Result is what the verifier established about a request.
@@ -273,7 +277,8 @@ func (v *Verifier) Verify(ctx context.Context, req Request) Result {
 	if listErr == nil {
 		res.Listed = make([]ListedPod, 0, len(pods))
 		for i := range pods {
-			res.Listed = append(res.Listed, ListedPod{Name: pods[i].Name, Site: pods[i].Labels[v1beta1.SiteLabel]})
+			res.Listed = append(res.Listed, ListedPod{Name: pods[i].Name, Site: pods[i].Labels[v1beta1.SiteLabel],
+				Ending: pods[i].DeletionTimestamp != nil, Terminal: podTerminal(&pods[i])})
 			if podTerminal(&pods[i]) || !podHasIP(&pods[i], req.Remote) {
 				// A terminal pod keeps its IP in status while the IP may
 				// already serve another pod.
