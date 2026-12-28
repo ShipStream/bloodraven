@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -176,6 +177,10 @@ func TestInitRestoreRecoveryEmptiesPodsAndClaims(t *testing.T) {
 		t.Fatalf("data PVC and pod labels %v no longer carry the selector the remedy names", labels)
 	}
 }
+
+// targetRemedy matches advice on how to get a fresh target. The Job does not
+// know the group, so only the operator gives it (initRestoreRecovery).
+var targetRemedy = regexp.MustCompile(`(?i)empty (it|the target)|and retry|restore again|\bPVC|datadir`)
 
 // An encrypted group is never told to empty its volumes: a sealed site does
 // not start on an empty one, and the phase the status shows may be behind.

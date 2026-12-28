@@ -834,14 +834,14 @@ def _target_local_gtids(session, cov):
         return ""
     foreign = sorted(_gtid_uuids(executed) - {uuid})
     if not uuid or foreign:
-        _fail("PITRCoverageInvalid: the restore target already holds transactions of other servers ({}); a point-in-time restore needs a fresh target: "
-              "empty it (or recreate its PVC) and retry".format(",".join(foreign) or executed))
+        _fail("PITRCoverageInvalid: the restore target is not fresh: it already holds transactions of other servers ({})".format(
+            ",".join(foreign) or executed))
     named = set()
     for key in ("baseline", "lineage", "excluded", "postStop", "divergent", "lost", "onHistoryExclusions"):
         named |= _gtid_uuids(cov[key])
     if uuid in named:
-        _fail("PITRCoverageInvalid: the restore target's server_uuid {} is a server of the restored history; its own transactions ({}) would collide with "
-              "the replay; give the target a new server_uuid (an empty datadir) and retry".format(uuid, executed))
+        _fail("PITRCoverageInvalid: the restore target is not fresh: its server_uuid {} is a server of the restored history, and its own "
+              "transactions ({}) would collide with the replay".format(uuid, executed))
     print("BLOODRAVEN_PITR_TARGET_LOCAL gtids={}".format(_bounded_log(executed)), flush=True)
     return executed
 
@@ -1883,7 +1883,7 @@ class _ServerSettings:
         if uuid != self.boot[0] or abs(started - self.boot[1]) > _BOOT_TOLERANCE or not grown:
             _fail("BLOODRAVEN_PITR_FAILED: the server restarted during the replay, or its clock was set back (server_uuid {} started at {} with uptime {}s, "
                   "before the replay {} at {} with uptime {}s, {:.0f}s earlier); "
-                  "a crash can lose replayed rows: empty the target and retry".format(
+                  "a crash can lose replayed rows".format(
                       uuid, started, uptime, *self.boot, elapsed))
 
     def abandon(self):
@@ -1903,7 +1903,7 @@ class _ServerSettings:
             _settings_warning("cannot put the configured settings back; the operator does", e)
             if self.redo_off:
                 print("BLOODRAVEN_RESTORE_REDO_LOG_LEFT_DISABLED: if mysqld died during the load, it does not start again with this data directory "
-                      "(MY-013598): discard it and restore again", file=sys.stderr, flush=True)
+                      "(MY-013598)", file=sys.stderr, flush=True)
 
 
 def _target_coordinates(session):

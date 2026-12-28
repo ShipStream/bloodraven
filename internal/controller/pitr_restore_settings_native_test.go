@@ -303,6 +303,30 @@ func TestPITRNativeRestoreWithoutPerformanceSchema(t *testing.T) {
 	}
 }
 
+// TestPITRNativeSettingsUnderACap is opt-in like the others. A maximum- option
+// bounds the value mysqld starts with, and not SET GLOBAL, which the durable
+// put-back after a restore whose Job is gone rests on.
+func TestPITRNativeSettingsUnderACap(t *testing.T) {
+	docker, image := settingsNativeDocker(t)
+	target := newLagNativeEnv(t, docker, image).start("target", 201, "--maximum-innodb-flush-log-at-trx-commit=0", "--sync-binlog=5")
+	target.waitUp()
+	const settings = "SELECT CONCAT(@@GLOBAL.sync_binlog, '/', @@GLOBAL.innodb_flush_log_at_trx_commit)"
+	if got := target.query(settings); got != "5/0" {
+		t.Fatalf("mysqld starts with %s", got)
+	}
+	fg := fgInitFromMysqlBackup()
+	fg.Spec.MysqlConf = mysqlConf{"sync_binlog": "5", "maximum_innodb_flush_log_at_trx_commit": "0"}
+	r, c := newReconciler(fg)
+	tm, _ := withFenceRunner(r, c, fg)
+	tm.getSite("iad").mysql = target.checker
+	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := target.query(settings); got != "5/1" {
+		t.Fatalf("after the put-back: %s", got)
+	}
+}
+
 // TestPITRNativeConfiguredSettings is opt-in like the others. It compares
 // what the operator reads from the my.cnf it renders, the values it puts back
 // after a restore, with what mysqld makes of the same file: which of an

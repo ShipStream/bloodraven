@@ -346,8 +346,7 @@ func (r *MysqlFailoverGroupReconciler) tryCleanUpInitRestore(ctx context.Context
 	if err != nil || !stopped {
 		return reasonPodsNotStopped, err
 	}
-	// What the Job tuned decides whether a value that cannot be put back is
-	// an error. It may be deleted by now.
+	// What the Job tuned decides what to put back. It may be deleted by now.
 	job := &batchv1.Job{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: rs.JobName}, job); err != nil || !sameRestoreJob(rs, job) {
 		job = nil

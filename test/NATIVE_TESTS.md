@@ -108,6 +108,10 @@ failing, MySQL has changed and the rule needs another look.
   and `spec.tls`. A row lock holds the replay while the test reads the channel's
   workers, so a replay that went the serial way cannot pass.
 
+`TestPITRNativeSettingsUnderACap` proves that `SET GLOBAL` goes past a
+`maximum-` option in the my.cnf. After a restore whose Job is gone, the operator
+rests on that when it sets a value it cannot put back exactly to `1`.
+
 `TestPITRNativeConfiguredSettings` starts no server. It renders about 260
 `my.cnf` files as the operator does and compares the values the operator would
 put back after a restore with what `mysqld --verbose --help` makes of each file:

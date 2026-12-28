@@ -173,7 +173,7 @@ func TestRestoreScriptParallelReplay(t *testing.T) {
 			}
 			maps.Copy(env, tc.env)
 			out, term, state, err := runParallelScript(t, tc.tool, env)
-			if (err != nil) != (tc.term != "") || !strings.HasPrefix(term, tc.term) {
+			if (err != nil) != (tc.term != "") || !strings.HasPrefix(term, tc.term) || targetRemedy.MatchString(term) {
 				t.Fatalf("err=%v term=%q, want %q: %s", err, term, tc.term, out)
 			}
 			if (tc.log != "" || tc.onlyLog) && !strings.Contains(out, "LOG="+tc.log+"\n") {
@@ -242,7 +242,7 @@ func TestRestoreScriptTargetServer(t *testing.T) {
 				env["HOOKS"], env["BLOODRAVEN_PITR_REPLAY_MODE"] = "del os.environ['BLOODRAVEN_PITR_MODE']; "+tc.hooks, ""
 			}
 			out, term, _, err := runParallelScript(t, toolReplays, env)
-			if (err != nil) != (tc.term != "") || !strings.HasPrefix(term, tc.term) {
+			if (err != nil) != (tc.term != "") || !strings.HasPrefix(term, tc.term) || targetRemedy.MatchString(term) {
 				t.Fatalf("err=%v term=%q, want %q: %s", err, term, tc.term, out)
 			}
 			if tc.log != "" && !strings.Contains(out, "LOG="+strings.TrimPrefix(tc.log, "-")+"\n") {

@@ -438,9 +438,9 @@ func TestStreamEndsWhenCutInsideATransaction(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err := s.serve(ctx, s.base.Union(pitrplan.MustParseSet(sidA+":1-5")), time.Second, r.write, func() {})
-	for _, want := range []string{"lost inside a transaction", "Empty the target and retry", "bloodraven.shipstream.io/pitr-replay-mode: serial"} {
-		if err == nil || s.progress().err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%v, want %q", err, want)
+	for _, want := range []string{"lost inside a transaction", "bloodraven.shipstream.io/pitr-replay-mode: serial"} {
+		if err == nil || s.progress().err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "mpty the target") {
+			t.Errorf("%v, want %q and no advice on the target", err, want)
 		}
 	}
 	r.mu.Lock()
@@ -462,9 +462,9 @@ func TestStreamGivesUpWithoutRelayLogSpace(t *testing.T) {
 	r.keeps = true
 	r.mu.Unlock()
 	err := serveAll(t, s, r, s.base)
-	for _, want := range []string{"no relay log space for the next transaction", "0 lost connections", "Empty the target and retry", "bloodraven.shipstream.io/pitr-replay-mode: serial"} {
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%v, want %q", err, want)
+	for _, want := range []string{"no relay log space for the next transaction", "0 lost connections", "bloodraven.shipstream.io/pitr-replay-mode: serial"} {
+		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "mpty the target") {
+			t.Errorf("%v, want %q and no advice on the target", err, want)
 		}
 	}
 	r.mu.Lock()

@@ -142,12 +142,12 @@ func initRestoreSeedSite(fg *v1beta1.MysqlFailoverGroup) string {
 func initRestoreRecovery(fg *v1beta1.MysqlFailoverGroup) string {
 	const outOfService = "The group stays out of service (no DNS record, no Service endpoints) and no site is cloned. "
 	if rs := fg.Status.Restore; rs != nil && (strings.HasSuffix(rs.Message, restoreJobGone) || strings.Contains(rs.Message, retryWaitsForSite)) {
-		return outOfService + "The operator creates a new restore Job by itself once the target is ready. If the target holds part of a load: " +
+		return outOfService + "The operator creates a new restore Job by itself once the target is ready. If the target holds part of a load, or the failure says that it is not fresh: " +
 			initRestoreEmptyTargetWithoutJob(fg) + " " + initFromBackupFixedAtCreation
 	}
-	return outOfService + "To retry: if the load had started (BLOODRAVEN_LOAD_START in the Job log), the target holds part of it. " +
+	return outOfService + "To retry: if the load had started (BLOODRAVEN_LOAD_START in the Job log), or the failure says that the target is not fresh, its data has to go. " +
 		initRestoreEmptyTarget(fg) +
-		" If the load had not started, delete the restore Job. The operator rebuilds it. " +
+		" Otherwise, delete the restore Job. The operator rebuilds it. " +
 		initFromBackupFixedAtCreation
 }
 
@@ -751,14 +751,23 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 		var wait time.Duration
 		var lost string
 		var err error
-		if deleted && fg.Status.Restore.TargetServerUUID == "" {
-			// Its target may be another, empty server by now.
-			lost = "the restore Job succeeded, but it was deleted before the operator had checked its target, and nothing recorded which MySQL server it loaded"
-		} else {
-			wait, lost, err = r.settleInitRestoreSettings(ctx, fg, &job, targetSite)
+		unrecorded := restoreJobServerUUID(fg.Status.Restore, &job) == ""
+		if !unrecorded || !deleted {
+			wait, lost, err = r.settleInitRestoreSettings(ctx, fg, &job, targetSite, deleted)
 		}
 		if wait > 0 || err != nil {
 			return wait, err
+		}
+		if unrecorded && !deleted && lost == "" {
+			// The cache may still have a Job that is gone. Asked last, so
+			// that the Job outlived the check of its target.
+			if deleted, err = r.restoreJobDeleted(ctx, &job); err != nil {
+				return 0, err
+			}
+		}
+		if unrecorded && deleted {
+			// Its target may be another, empty server by now.
+			lost = "the restore Job succeeded, but it was deleted before the operator had checked its target, and nothing recorded which MySQL server it loaded"
 		}
 		if lost != "" {
 			if deleted {
@@ -821,6 +830,17 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	r.cleanUpFailedInitRestore(ctx, fg)
 	// No automatic retry. Operator must delete the Job to re-trigger.
 	return r.noteLostSeedAfterFailure(ctx, fg, &job, targetSite), nil
+}
+
+// restoreJobDeleted asks the API server whether job is gone or being deleted.
+func (r *MysqlFailoverGroupReconciler) restoreJobDeleted(ctx context.Context, job *batchv1.Job) (bool, error) {
+	var live batchv1.Job
+	if err := r.restoreHoldReader().Get(ctx, client.ObjectKeyFromObject(job), &live); apierrors.IsNotFound(err) {
+		return true, nil
+	} else if err != nil {
+		return false, fmt.Errorf("get restore job: %w", err)
+	}
+	return live.UID != job.UID || !live.DeletionTimestamp.IsZero(), nil
 }
 
 // restoreJobServerUUID is the server_uuid of the server job was created to
@@ -894,11 +914,8 @@ func (r *MysqlFailoverGroupReconciler) readLiveGroup(ctx context.Context, fg *v1
 // loadedInitRestoreJob stands in for a Job that was deleted after its success
 // was recorded (recordInitRestoreLoaded) and before its target was settled,
 // nil when fg records none. The load is done and certified, so it is settled
-// from the record, never run again. What the Job tuned is not recorded: it
-// counts as tuned, with the redo log capacity it would raise now, except where
-// a my.cnf value could not be put back, as no Job is tuned then. If that value
-// came after the load, the changed my.cnf rolls mysqld, which ends every
-// setting of the restore.
+// from the record, never run again. What the Job tuned is not recorded, so the
+// one returned does not say (initRestoreSettingsAfter).
 func loadedInitRestoreJob(fg *v1beta1.MysqlFailoverGroup) *batchv1.Job {
 	rs := fg.Status.Restore
 	if rs == nil || rs.Phase != v1beta1.BackupPhaseRunning || rs.CompletionTime == nil || rs.JobName == "" {
@@ -907,11 +924,6 @@ func loadedInitRestoreJob(fg *v1beta1.MysqlFailoverGroup) *batchv1.Job {
 	job := &batchv1.Job{}
 	job.Namespace, job.Name, job.UID = fg.Namespace, rs.JobName, types.UID(rs.JobUID)
 	job.Annotations = map[string]string{v1beta1.RestoreTargetServerUUIDAnnotation: rs.TargetServerUUID}
-	if _, err := restoreSettingsForSite(fg, rs.TargetSite); err == nil {
-		job.Spec.Template.Spec.Containers = []corev1.Container{{Env: []corev1.EnvVar{{
-			Name: restoreSettingsEnvName, Value: fmt.Sprintf(`{"redoCapacityBytes":%d}`, raisedRedoLogCapacity(fg, rs.TargetSite, nil)),
-		}}}}
-	}
 	job.Status.StartTime = rs.StartTime
 	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
 	return job

@@ -384,12 +384,15 @@ func TestInitRestoreUntunedJobIgnoresUnparsableValue(t *testing.T) {
 	fg.Spec.MysqlConf = mysqlConf{"sync_binlog": "often"}
 	r, c := newReconciler(fg)
 	_, mocks := withFenceRunner(r, c, fg)
-	for _, job := range []*batchv1.Job{{}, nil} {
-		if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", job); err != nil {
-			t.Fatal(err)
-		}
+	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", &batchv1.Job{}); err != nil {
+		t.Fatal(err)
 	}
-	if want := mocks["iad"].settingsWanted; len(want) != 2 || want[0].SyncBinlog != nil || want[0].LocalInfile == nil {
+	built := &batchv1.Job{}
+	built.Spec.Template.Spec.Containers = []corev1.Container{{}}
+	if wait, err := r.prepareInitRestoreSettings(context.Background(), fg, "iad", built); wait != 0 || err != nil {
+		t.Fatalf("before the first Job: wait %v, err %v", wait, err)
+	}
+	if want := mocks["iad"].settingsWanted; len(want) != 2 || want[0].SyncBinlog != nil || want[0].LocalInfile == nil || !reflect.DeepEqual(want[0], want[1]) {
 		t.Fatalf("settings asked for = %+v", want)
 	}
 	tuned := &batchv1.Job{}
@@ -1235,25 +1238,106 @@ func TestInitRestoreSettlesWithoutItsDeletedJob(t *testing.T) {
 	}
 }
 
-// Without the Job nothing says that it left the server's commit syncing
-// alone, so it counts as tuned, except under a configured value that cannot be
-// put back: a Job built under one never is.
-func TestLoadedInitRestoreJobCountsAsTuned(t *testing.T) {
+func TestLoadedInitRestoreJob(t *testing.T) {
 	fg := fgInitFromMysqlBackup()
 	fg.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseRunning, JobName: "job", JobUID: "uid", TargetSite: "iad", CompletionTime: ptrTime(time.Now())}
-	job := loadedInitRestoreJob(fg)
-	if job == nil || !jobTunesServer(job) || !initRestoreLoaded(fg.Status.Restore, job) {
+	if job := loadedInitRestoreJob(fg); job == nil || !initRestoreLoaded(fg.Status.Restore, job) {
 		t.Fatalf("job = %+v", job)
-	}
-	fg.Spec.MysqlConf = mysqlConf{"sync_binlog": "often"}
-	r, c := newReconciler(fg)
-	withFenceRunner(r, c, fg)
-	if err := r.ensureInitRestoreSettings(context.Background(), fg, "iad", "", loadedInitRestoreJob(fg)); err != nil {
-		t.Fatalf("err = %v for a Job that was not tuned", err)
 	}
 	fg.Status.Restore.CompletionTime = nil
 	if loadedInitRestoreJob(fg) != nil {
 		t.Fatal("a Job that was deleted while it ran counts as loaded")
+	}
+}
+
+// Without the Job nothing says whether it left the server's commit syncing
+// alone. A my.cnf that became one whose value cannot be put back does not let
+// a relaxed setting pass: it gets its durable value, and has to take it.
+func TestInitRestoreSyncsFullyWhenItsJobIsGone(t *testing.T) {
+	ctx := context.Background()
+	for _, end := range []batchv1.JobConditionType{batchv1.JobComplete, batchv1.JobFailed} {
+		t.Run(string(end), func(t *testing.T) {
+			r, c, seed, job := initSettingsFixtureWith(t, func(tm *TopologyManager, seed *mockMySQL) {
+				tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: seed, uuid: func() (string, error) { return "server-a", nil }}
+			})
+			if !jobTunesServer(job) {
+				t.Fatal("the fixture's Job tunes nothing")
+			}
+			seed.settingsErr = errors.New("i/o timeout")
+			endRestoreJob(t, c, job, end)
+			stepInitRestore(t, r, c)
+			fg := fetchGroup(t, c, "lion")
+			fg.Spec.MysqlConf = mysqlConf{"sync_binlog": "5", "maximum_innodb_flush_log_at_trx_commit": "2"}
+			if err := c.Update(ctx, fg); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Delete(ctx, job); err != nil {
+				t.Fatal(err)
+			}
+			rs, wait := stepInitRestore(t, r, c)
+			if _, again := restoreJobExists(t, c, job.Name); again || wait == 0 || rs.Phase == v1beta1.BackupPhaseSucceeded {
+				t.Fatalf("goes on without the settings: %+v, wait %v", rs, wait)
+			}
+			seed.settingsErr, seed.settingsWanted = nil, nil
+			rs, _ = stepInitRestore(t, r, c)
+			if _, again := restoreJobExists(t, c, job.Name); again != (end == batchv1.JobFailed) || !again && rs.Phase != v1beta1.BackupPhaseSucceeded {
+				t.Fatalf("restore = %+v, Job created again: %v", rs, again)
+			}
+			if len(seed.settingsWanted) == 0 {
+				t.Fatal("no settings asked for")
+			}
+			if got := seed.settingsWanted[0]; got.SyncBinlog == nil || *got.SyncBinlog != 5 || got.FlushLogAtTrxCommit == nil || *got.FlushLogAtTrxCommit != 1 {
+				t.Fatalf("settings asked for = %+v", got)
+			}
+		})
+	}
+}
+
+// The cache can go on showing a completed Job that is gone. Where nothing
+// recorded the server it loaded, only the API server's Job certifies it.
+func TestInitRestoreWithoutARecordedServerNeedsItsJob(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		live func(*batchv1.Job) error // changes the Job the API server has
+		want v1beta1.BackupPhase
+	}{
+		{name: "still there", live: func(*batchv1.Job) error { return nil }, want: v1beta1.BackupPhaseSucceeded},
+		{name: "gone", live: func(j *batchv1.Job) error { return apierrors.NewNotFound(batchv1.Resource("jobs"), j.Name) }, want: v1beta1.BackupPhaseFailed},
+		{name: "another one", live: func(j *batchv1.Job) error { j.UID = "another"; return nil }, want: v1beta1.BackupPhaseFailed},
+		{name: "being deleted", live: func(j *batchv1.Job) error { j.DeletionTimestamp = &metav1.Time{Time: time.Now()}; return nil }, want: v1beta1.BackupPhaseFailed},
+		{name: "no answer", live: func(*batchv1.Job) error { return errors.New("the API server is overloaded") }, want: v1beta1.BackupPhaseRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// This checker cannot read a server_uuid, so none is recorded.
+			r, c, seed, job := initSettingsFixture(t)
+			if rs := fetchGroup(t, c, "lion").Status.Restore; restoreJobServerUUID(rs, job) != "" {
+				t.Fatalf("a server is recorded: %+v", rs)
+			}
+			endRestoreJob(t, c, job, batchv1.JobComplete)
+			settled := len(seed.settingsWanted)
+			r.APIReader = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, w client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := w.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if j, ok := obj.(*batchv1.Job); ok {
+						if len(seed.settingsWanted) == settled {
+							t.Error("the Job is read before its target is settled")
+						}
+						return tc.live(j)
+					}
+					return nil
+				}})
+			_, err := r.reconcileRestoreJob(ctx, fetchGroup(t, c, "lion"))
+			rs := fetchGroup(t, c, "lion").Status.Restore
+			if (err != nil) != (tc.want == v1beta1.BackupPhaseRunning) || rs.Phase != tc.want {
+				t.Fatalf("err = %v, restore = %+v, want %s", err, rs, tc.want)
+			}
+			if rs.Phase == v1beta1.BackupPhaseFailed && (!strings.Contains(rs.Message, "nothing recorded which MySQL server it loaded") || !strings.HasSuffix(rs.Message, restoreJobGone)) {
+				t.Fatalf("message = %s", rs.Message)
+			}
+		})
 	}
 }
 
@@ -1472,6 +1556,7 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 		name      string
 		prepare   func(*TopologyManager, *mockMySQL)
 		noManager bool
+		noJob     bool // no restore Job was ever created
 		gone      bool // the seed's Deployment
 		succeeded bool
 		untouched bool   // no statement is sent
@@ -1522,11 +1607,13 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 		{name: "a Ready mysqld does not say which one it is", pod: "ready", held: "i/o timeout", untouched: true, prepare: func(tm *TopologyManager, m *mockMySQL) {
 			tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: m, uuid: func() (string, error) { return "", errors.New("i/o timeout") }}
 		}},
+		{name: "no answer from a Ready mysqld before any restore Job", pod: "ready", noJob: true, prepare: noAnswer(errors.New("i/o timeout"))},
+		{name: "refused by a Ready mysqld before any restore Job", pod: "ready", noJob: true, prepare: noAnswer(&mysqldriver.MySQLError{Number: 1040, Message: "Too many connections"})},
 		{name: "no answer from a node that is lost", pod: "lost", prepare: noAnswer(errors.New("i/o timeout"))},
 		{name: "no answer, and the pods cannot be listed", pod: "not ready", listErr: true, held: "the API server is overloaded", prepare: noAnswer(errors.New("i/o timeout"))},
 		{name: "a Ready mysqld that lets nobody in without TLS", pod: "ready", prepare: noAnswer(&mysqldriver.MySQLError{Number: 3159, Message: "require_secure_transport=ON"})},
 		{name: "a Ready mysqld with an expired certificate", pod: "ready", prepare: noAnswer(&tls.CertificateVerificationError{Err: errors.New("certificate has expired")})},
-		{name: "a Ready mysqld that refuses the operator's certificate", pod: "ready", prepare: noAnswer(&net.OpError{Op: "remote error", Err: errors.New("tls: bad certificate")})},
+		{name: "a Ready mysqld that refuses the operator's certificate under TLS 1.2", pod: "ready", prepare: noAnswer(&net.OpError{Op: "remote error", Err: errors.New("tls: bad certificate")})},
 		{name: "a Ready mysqld without TLS", pod: "ready", prepare: noAnswer(mysqldriver.ErrNoTLS)},
 		{name: "no manager yet", noManager: true, held: errNoTopologyManager.Error()},
 		{name: "a missing Deployment is created", noManager: true, gone: true},
@@ -1566,6 +1653,9 @@ func TestRecreateHoldsTheSeedUntilItsRedoLogIsOn(t *testing.T) {
 			live.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseFailed, JobName: "restore", TargetSite: "iad", TargetServerUUID: "server-a"}
 			if tc.succeeded {
 				live.Status.Restore.Phase = v1beta1.BackupPhaseSucceeded
+			}
+			if tc.noJob {
+				live.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhasePending, TargetSite: "iad"}
 			}
 			if err := c.Status().Update(ctx, live); err != nil {
 				t.Fatal(err)

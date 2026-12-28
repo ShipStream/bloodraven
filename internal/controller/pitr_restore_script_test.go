@@ -1064,7 +1064,7 @@ print('LOCAL_OK')
 				}
 				return
 			}
-			if err == nil || !strings.HasPrefix(term, tc.token+": ") || !strings.Contains(term, tc.detail) {
+			if err == nil || !strings.HasPrefix(term, tc.token+": the restore target is not fresh: ") || !strings.Contains(term, tc.detail) || targetRemedy.MatchString(term) {
 				t.Fatalf("want %s (%q), got err=%v term=%q out=%s", tc.token, tc.detail, err, term, out)
 			}
 		})

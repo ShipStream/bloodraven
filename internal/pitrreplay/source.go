@@ -34,8 +34,9 @@ var stuckAfter = time.Minute
 // files, and never the one with the last transaction.
 func chunkFor(budget int64) int64 { return min(maxChunk, budget/4) }
 
-// wayOut ends the messages of failures that a retry can get past.
-const wayOut = "Empty the target and retry, if needed with the annotation " + v1beta1.PITRReplayModeAnnotation + ": " + v1beta1.PITRReplayModeSerial
+// wayOut ends the messages of failures that another restore can get past. How
+// to prepare the target for one depends on the group, and the operator says it.
+const wayOut = "If this happens again, the annotation " + v1beta1.PITRReplayModeAnnotation + ": " + v1beta1.PITRReplayModeSerial + " on the group makes a restore replay without this connection"
 
 // observation is one reading of the target's channel.
 type observation struct {

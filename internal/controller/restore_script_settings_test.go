@@ -305,7 +305,7 @@ S.refuse['ALTER INSTANCE DISABLE']=0`,
 				env["FAIL_SEGMENT"] = "0"
 			}
 			out, term, err := runPITRScript(t, pythonSettingsRun, env)
-			if (err != nil) != (tc.term != "") || (tc.term != "-" && !strings.HasPrefix(term, tc.term)) {
+			if (err != nil) != (tc.term != "") || (tc.term != "-" && !strings.HasPrefix(term, tc.term)) || targetRemedy.MatchString(term) || targetRemedy.MatchString(out) {
 				t.Fatalf("err=%v term=%q, want %q: %s", err, term, tc.term, out)
 			}
 			if tc.log != "" && !strings.Contains(out, tc.log) {
