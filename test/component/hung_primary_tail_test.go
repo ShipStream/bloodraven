@@ -405,11 +405,15 @@ func TestDownReader_BackWritableIsFencedBeforeThePromotion(t *testing.T) {
 	h.step()
 	h.step()
 	reader.setHung(false)
-	reader.setReadOnly(false)
+	reader.mockMySQL.mu.Lock()
+	reader.readOnly, reader.superReadOnly = false, false
+	reader.mockMySQL.mu.Unlock()
+	beside := false
+	h.standby.onUnfence = func() { beside = beside || !reader.isReadOnly() }
 	h.clock.Advance(time.Minute) // its probe is due at the deciding poll
 	for i := 0; i < 6; i++ {
 		h.step()
-		if !h.standby.isReadOnly() && !reader.isReadOnly() {
+		if beside || (!h.standby.isReadOnly() && !reader.isReadOnly()) {
 			t.Fatalf("poll %d: the standby was promoted while reader1 was writable", i+1)
 		}
 	}

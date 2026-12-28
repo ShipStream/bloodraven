@@ -39,8 +39,10 @@ import (
 // ---------------------------------------------------------------------------
 
 type mockMySQL struct {
-	mu       sync.Mutex
-	readOnly bool
+	// onUnfence, when set, runs before a cleared read_only is applied.
+	onUnfence func()
+	mu        sync.Mutex
+	readOnly  bool
 	// rotations are the sessions of a master key rotation the server runs
 	// (mysql.FenceState.Rotations); fenceBehindRotation counts the fence
 	// writes a pinned session sent to it while it read read-only and
@@ -404,6 +406,9 @@ func (m *mockMySQL) SetReadOnly(_ context.Context, on bool) error { return m.set
 
 func (m *mockMySQL) setReadOnlyStmt(pin *int, on bool) error {
 	return m.stmt("SetReadOnly", pin, func() error {
+		if !on && m.onUnfence != nil {
+			m.onUnfence()
+		}
 		m.readOnly = on
 		if !on {
 			// As in MySQL: clearing read_only clears super_read_only too.
