@@ -569,6 +569,9 @@ type siteTracker struct {
 	// and nothing else: it is no failed probe, so it changes neither
 	// failCount nor the state. Protected by TopologyManager.mu.
 	readFailed bool
+	// silenceConfirmed: the recheck after readFailed was not answered either
+	// (silentThisPoll). Protected by TopologyManager.mu.
+	silenceConfirmed bool
 	// serverUUID is the @@server_uuid the site last reported to the
 	// poll's sample read (startSiteSamples); a failed read keeps it.
 	// gtidExecuted is @@global.gtid_executed from the latest successful
@@ -2991,7 +2994,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			tm.sites[i].lastAnswerWritable = !results[i].readOnly
 		}
 		tm.sites[i].probeFailed = results[i].err != nil
-		tm.sites[i].readFailed = false
+		tm.sites[i].readFailed, tm.sites[i].silenceConfirmed = false, false
 		tm.sites[i].superReadOnly = results[i].superReadOnly
 		tm.sites[i].superReadOnlyKnown = results[i].err == nil && results[i].superReadOnlyKnown
 		prevStates[i] = tm.sites[i].state
@@ -6916,7 +6919,7 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 			tm.mu.RLock()
 			rec := tm.recovery[site.name]
 			inRecovery := rec != nil && (rec.state == v1beta1.RecoveryStateBlocked || rec.state == v1beta1.RecoveryStateInProgress)
-			probeFailed, readFailed := site.probeFailed, site.readFailed
+			probeFailed := site.probeFailed
 			tm.mu.RUnlock()
 			if inRecovery {
 				continue
@@ -6927,7 +6930,7 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 			if probeFailed {
 				continue
 			}
-			if readFailed {
+			if tm.silentThisPoll(ctx, site) {
 				// As a failed read below: nothing is concluded about the
 				// group from a site that stopped answering.
 				if site.role == state.SiteRoleReadOnly {
@@ -6979,7 +6982,7 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 			if rs == nil && emptyDatadir {
 				return active.name, site.name
 			}
-			if tm.silentThisPoll(active) {
+			if tm.silentThisPoll(ctx, active) {
 				// The donor stopped answering (sharesHistory): there is
 				// nothing to clone from, and no other site is compared.
 				return "", ""
@@ -7037,9 +7040,9 @@ func (tm *TopologyManager) detectAndFenceEmptyWritableSite(ctx context.Context) 
 		// With two writable sites a mark from an earlier read decides
 		// nothing: the verdict here picks the site that is fenced and
 		// cloned over, so it takes a read of its own.
-		silent := site.probeFailed || (site.readFailed && tm.activeSiteLocked() != "")
+		probeFailed, single := site.probeFailed, tm.activeSiteLocked() != ""
 		tm.mu.RUnlock()
-		if silent {
+		if probeFailed || (single && tm.silentThisPoll(ctx, site)) {
 			return "", ""
 		}
 		var rs *mysql.ReplicaStatus
@@ -8836,7 +8839,7 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 		return false, true, false
 	}
 	oldGtidStr := oldSnap.GtidExecuted
-	if tm.silentThisPoll(newPrimary) {
+	if tm.silentThisPoll(ctx, newPrimary) {
 		// sharesHistory just read it without an answer. The site stays due:
 		// its comparison may be what makes it promotable again, and the
 		// new primary may not live to the end of a backoff.

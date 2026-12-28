@@ -21,10 +21,12 @@ func TestReadFailed_OwnLossPositionRead(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
+		lose int
 		want bool
 	}{
-		{"no answer", mysqldriver.ErrInvalidConn, true},
-		{"no position to report", mysql.ErrBinlogPositionUnavailable, false},
+		{"no answer", nil, 9, true},
+		{"one lost read", nil, 1, false},
+		{"no position to report", mysql.ErrBinlogPositionUnavailable, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLagFixture(t, lagPrimarySet, lagSiteSet, 3000)
@@ -36,8 +38,13 @@ func TestReadFailed_OwnLossPositionRead(t *testing.T) {
 			clear(f.tm.ownLossProof)
 			clear(f.tm.gtidAudit)
 			f.tm.mu.Unlock()
+			if tc.lose > 0 {
+				primary := &lostReads{posServer: f.primary}
+				primary.arm("ReadBinlogPosition", 1, tc.lose)
+				f.tm.sites[0].mysql = primary
+			}
 			f.tm.Poll(context.Background())
-			if got := f.tm.silentThisPoll(&f.tm.sites[0]); got != tc.want {
+			if got := f.tm.silentThisPoll(context.Background(), &f.tm.sites[0]); got != tc.want {
 				t.Fatalf("primary marked silent = %v, want %v", got, tc.want)
 			}
 			if f.tm.sites[0].state != state.StateWritable || f.tm.sites[0].failCount != 0 {
@@ -59,9 +66,12 @@ func TestReadFailed_RecloneDonorIsReadAnyway(t *testing.T) {
 	if _, err := tm.answeringActivePrimary(ctx); err == nil {
 		t.Fatal("setup: the primary's lost read confirmed it")
 	}
+	if _, err := tm.answeringActivePrimary(ctx); err == nil {
+		t.Fatal("setup: the recheck was answered")
+	}
 	primary.err = nil
 	if _, err := tm.answeringActivePrimary(ctx); err == nil {
-		t.Fatal("an optional step read the primary again in the poll that lost a read")
+		t.Fatal("an optional step read the primary again in the poll that found it silent")
 	}
 	for _, exit := range []bool{false, true} {
 		donor, err := tm.recloneDonor(ctx, "dc2", exit)
@@ -82,7 +92,7 @@ func TestReadFailed_FenceAuditStillRepairs(t *testing.T) {
 	tm.Poll(context.Background())
 	dc2.setSRO(false)
 	tm.mu.Lock()
-	tm.sites[0].readFailed = true
+	tm.sites[0].readFailed, tm.sites[0].silenceConfirmed = true, true
 	tm.sites[1].superReadOnly, tm.sites[1].superReadOnlyKnown = false, true
 	tm.mu.Unlock()
 	tm.auditFollowerFences(context.Background(), state.CrossSiteAction{Reason: state.ReasonHealthy}, false)
@@ -131,8 +141,8 @@ func TestReadFailed_PendingCloneIdentityReadOnce(t *testing.T) {
 		f := setup()
 		f.replica.afterErr = mysqldriver.ErrInvalidConn
 		f.tm.settlePendingCloneIdentities(context.Background())
-		if f.replica.afterReads != 1 || !f.tm.silentThisPoll(&f.tm.sites[1]) {
-			t.Fatalf("reads = %d, marked = %v, want one read and the mark", f.replica.afterReads, f.tm.silentThisPoll(&f.tm.sites[1]))
+		if f.replica.afterReads != 1 || !f.tm.sites[1].readFailed {
+			t.Fatalf("reads = %d, marked = %v, want one read and the mark", f.replica.afterReads, f.tm.sites[1].readFailed)
 		}
 	})
 	t.Run("server_uuid, clone status before the clone unknown", func(t *testing.T) {
@@ -140,24 +150,24 @@ func TestReadFailed_PendingCloneIdentityReadOnce(t *testing.T) {
 		f.tm.cloneIdentity.store.(*memCloneIdentityStore).records["dc2"] = CloneIdentity{ServerUUID: cloneTestUUID0}
 		f.replica.afterErr = mysqldriver.ErrInvalidConn
 		f.tm.settlePendingCloneIdentities(context.Background())
-		if f.replica.afterReads != 1 || !f.tm.silentThisPoll(&f.tm.sites[1]) {
-			t.Fatalf("reads = %d, marked = %v, want one read and the mark", f.replica.afterReads, f.tm.silentThisPoll(&f.tm.sites[1]))
+		if f.replica.afterReads != 1 || !f.tm.sites[1].readFailed {
+			t.Fatalf("reads = %d, marked = %v, want one read and the mark", f.replica.afterReads, f.tm.sites[1].readFailed)
 		}
 	})
 	t.Run("clone_status", func(t *testing.T) {
 		f := setup()
 		f.tm.sites[1].mysql = &cloneStatusReplica{identityMockMySQL: f.replica, err: mysqldriver.ErrInvalidConn}
 		f.tm.settlePendingCloneIdentities(context.Background())
-		if f.replica.afterReads != 0 || !f.tm.silentThisPoll(&f.tm.sites[1]) {
-			t.Fatalf("reads = %d, marked = %v, want no further read and the mark", f.replica.afterReads, f.tm.silentThisPoll(&f.tm.sites[1]))
+		if f.replica.afterReads != 0 || !f.tm.sites[1].readFailed {
+			t.Fatalf("reads = %d, marked = %v, want no further read and the mark", f.replica.afterReads, f.tm.sites[1].readFailed)
 		}
 	})
 	t.Run("bootstrap retries", func(t *testing.T) {
 		f := setup()
 		f.replica.afterErr = mysqldriver.ErrInvalidConn
 		f.tm.settleCloneIdentity(context.Background(), f.replica, "dc2")
-		if f.replica.afterReads != cloneServerUUIDProbeAttempts || f.tm.silentThisPoll(&f.tm.sites[1]) {
-			t.Fatalf("reads = %d, marked = %v, want %d reads and no mark", f.replica.afterReads, f.tm.silentThisPoll(&f.tm.sites[1]), cloneServerUUIDProbeAttempts)
+		if f.replica.afterReads != cloneServerUUIDProbeAttempts || f.tm.sites[1].readFailed {
+			t.Fatalf("reads = %d, marked = %v, want %d reads and no mark", f.replica.afterReads, f.tm.sites[1].readFailed, cloneServerUUIDProbeAttempts)
 		}
 	})
 }
@@ -183,9 +193,10 @@ func TestReadFailed_DecidedCloneRecordRemovedWhileTheRecipientIsDown(t *testing.
 	}
 }
 
-// One lost read does not put a due review of an own-loss report off by its
-// interval: the report keeps the only standby out of a failover.
-func TestReadFailed_OwnLossReviewStaysDue(t *testing.T) {
+// One lost read does not put off a due review of an own-loss report: the
+// report keeps the only standby out of a failover, and the primary may be
+// gone, and with it the proof that ends the report, by the next poll.
+func TestReadFailed_OwnLossReviewRunsAfterOneLostRead(t *testing.T) {
 	f := newWitnessFixture(t, witnessPrimarySet, witnessPrimarySet, witnessHolderSet)
 	f.poll(t, 6)
 	if rec := ownLossOf(f.tm, "dc2"); rec == nil || !rec.witness {
@@ -197,27 +208,24 @@ func TestReadFailed_OwnLossReviewStaysDue(t *testing.T) {
 	f.dc2.mockMySQL.replicaStatusErr = mysqldriver.ErrInvalidConn
 	f.dc2.mockMySQL.mu.Unlock()
 	f.poll(t, 1)
-	if ownLossOf(f.tm, "dc2") == nil {
-		t.Fatal("setup: the report ended in the poll that lost the read")
-	}
-	f.dc2.mockMySQL.mu.Lock()
-	f.dc2.mockMySQL.replicaStatusErr = nil
-	f.dc2.mockMySQL.mu.Unlock()
-	f.poll(t, 2)
 	if rec := ownLossOf(f.tm, "dc2"); rec != nil {
-		t.Fatalf("dc2 own-loss record = %+v two polls after the lost read, want it reviewed and ended", rec)
+		t.Fatalf("dc2 own-loss record = %+v after the poll that lost a read, want it reviewed and ended", rec)
 	}
 }
 
-// lostReads is a primary whose reads fail in transport when told to: the
-// lose-th call of a method since the last arm, once.
+// lostReads is a primary that leaves reads unanswered when told to: from the
+// nth call of a method since the last arm, that many reads of any kind.
 type lostReads struct {
 	*posServer
-	calls, lose map[string]int
+	calls map[string]int
+	from  string
+	nth   int
+	lose  int
+	left  int
 }
 
-func (s *lostReads) arm(method string, nth int) {
-	s.calls, s.lose = map[string]int{}, map[string]int{method: nth}
+func (s *lostReads) arm(method string, nth, lose int) {
+	s.calls, s.from, s.nth, s.lose, s.left = map[string]int{}, method, nth, lose, 0
 }
 
 func (s *lostReads) lost(method string) bool {
@@ -225,7 +233,21 @@ func (s *lostReads) lost(method string) bool {
 		return false
 	}
 	s.calls[method]++
-	return s.calls[method] == s.lose[method]
+	if method == s.from && s.calls[method] == s.nth {
+		s.left = s.lose
+	}
+	if s.left == 0 {
+		return false
+	}
+	s.left--
+	return true
+}
+
+func (s *lostReads) ReadBinlogPosition(ctx context.Context) (mysql.BinlogPosition, error) {
+	if s.lost("ReadBinlogPosition") {
+		return mysql.BinlogPosition{}, mysqldriver.ErrInvalidConn
+	}
+	return s.posServer.ReadBinlogPosition(ctx)
 }
 
 func (s *lostReads) CheckReadOnly(ctx context.Context) (bool, error) {
@@ -242,11 +264,13 @@ func (s *lostReads) GetGtidExecuted(ctx context.Context) (string, error) {
 	return s.posServer.GetGtidExecuted(ctx)
 }
 
-// A read of the primary lost in source convergence skips the audit of that
-// poll, which runs at the next poll and not an interval later: it finds the
-// hole that keeps a standby from being promoted.
+// One read of the primary lost in source convergence does not put off the
+// audit of that poll: it finds the hole that keeps a standby from being
+// promoted, by a failover or by the ordered update the same poll may start.
+// A primary that does not answer the recheck either is audited at the next
+// poll, not an interval later.
 func TestReadFailed_SkippedAuditStaysDue(t *testing.T) {
-	run := func(lossPoll int) (foundAt int) {
+	run := func(lossPoll, lose int) (foundAt int) {
 		f := newLagFixture(t, lagPrimarySet, lagSiteSet, 5000)
 		f.tm.SetKeyringGate(&testKeyringGate{}) // holds the clone
 		primary := &lostReads{posServer: f.primary}
@@ -254,7 +278,7 @@ func TestReadFailed_SkippedAuditStaysDue(t *testing.T) {
 		for i := 1; i <= 20; i++ {
 			if i == lossPoll {
 				// The first read is the probe, the second convergence's.
-				primary.arm("CheckReadOnly", 2)
+				primary.arm("CheckReadOnly", 2, lose)
 			}
 			f.poll(time.Second)
 			if i == lossPoll && primary.calls["CheckReadOnly"] < 2 {
@@ -266,16 +290,19 @@ func TestReadFailed_SkippedAuditStaysDue(t *testing.T) {
 		}
 		return 0
 	}
-	first := run(0)
+	first := run(0, 0)
 	if first == 0 {
 		t.Fatal("setup: the audit never found the hole")
 	}
-	if got := run(first); got != first+1 {
-		t.Fatalf("hole found at poll %d with the read lost at poll %d, want the poll after", got, first)
+	if got := run(first, 1); got != first {
+		t.Fatalf("hole found at poll %d with one read lost at poll %d, want the same poll", got, first)
+	}
+	if got := run(first, 2); got != first+1 {
+		t.Fatalf("hole found at poll %d with two reads lost at poll %d, want the poll after", got, first)
 	}
 }
 
-// Old-primary recovery whose first read of the primary was lost compares
+// Old-primary recovery that finds the primary silent compares
 // again at the next poll: after a repair, that comparison is what makes the
 // site promotable again.
 func TestReadFailed_RecoveryComparisonStaysDue(t *testing.T) {
@@ -297,7 +324,7 @@ func TestReadFailed_RecoveryComparisonStaysDue(t *testing.T) {
 	f.site.mockMySQL.gtidExecuted = lossPrimaryGTID
 	f.site.mockMySQL.mu.Unlock()
 	f.clk.Advance(2 * recoveryRetryDelay)
-	primary.arm("GetGtidExecuted", 1)
+	primary.arm("GetGtidExecuted", 1, 2)
 	poll()
 	if primary.calls["GetGtidExecuted"] != 1 {
 		t.Fatalf("the primary's set was read %d times in the poll that lost a read, want 1", primary.calls["GetGtidExecuted"])

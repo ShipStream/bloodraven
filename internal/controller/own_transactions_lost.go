@@ -1140,11 +1140,26 @@ func (tm *TopologyManager) readOwnLossSubject(ctx context.Context, site *siteTra
 // It runs with or without a primary, and only reads.
 func (tm *TopologyManager) reviewOwnLossReports(ctx context.Context) bool {
 	now := tm.clock.Now()
+	isDue := func(rec *ownLossRecord) bool {
+		return (rec.witness || rec.detectedBy == "") && !now.Before(rec.reviewAfter)
+	}
+	tm.mu.RLock()
+	var marked []*siteTracker
+	for name, rec := range tm.ownLoss {
+		if site := tm.getSite(name); site != nil && site.readFailed && isDue(rec) {
+			marked = append(marked, site)
+		}
+	}
+	tm.mu.RUnlock()
+	silent := make(map[string]bool, len(marked))
+	for _, site := range marked {
+		silent[site.name] = tm.silentThisPoll(ctx, site)
+	}
 	tm.mu.Lock()
 	var due []string
 	for name, rec := range tm.ownLoss {
-		if (rec.witness || rec.detectedBy == "") && !now.Before(rec.reviewAfter) {
-			if site := tm.getSite(name); site != nil && site.readFailed {
+		if isDue(rec) {
+			if silent[name] {
 				// The review stays due: the site may be needed for a
 				// failover before the next interval ends.
 				continue

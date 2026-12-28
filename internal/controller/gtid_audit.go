@@ -148,8 +148,8 @@ func (tm *TopologyManager) auditFollowerDivergence(ctx context.Context, siteRepl
 		return false
 	}
 
-	if tm.silentThisPoll(tm.getSite(activeName)) {
-		// An earlier step of this poll lost a read of the primary. Nothing
+	if tm.silentThisPoll(ctx, tm.getSite(activeName)) {
+		// The primary stopped answering during this poll. Nothing
 		// was tried here, so the followers stay due: a hole found before
 		// the primary is lost keeps a follower from being promoted.
 		return false
@@ -179,8 +179,8 @@ func (tm *TopologyManager) auditFollowerDivergence(ctx context.Context, siteRepl
 		followerChanged, primaryFailed := tm.auditFollower(passCtx, epoch, active, follower)
 		changed = changed || followerChanged
 		exhausted := primaryFailed || passCtx.Err() != nil
-		if !exhausted && tm.silentThisPoll(active) {
-			// The follower's proof lost a read of the primary. The rest of
+		if !exhausted && tm.silentThisPoll(ctx, active) {
+			// The primary stopped answering during the proof. The rest of
 			// the pass was not tried and stays due.
 			break
 		}

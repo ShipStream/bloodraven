@@ -49,17 +49,16 @@ func (tm *TopologyManager) confirmedActivePrimary(ctx context.Context) (*siteTra
 }
 
 // answeringActivePrimary is confirmedActivePrimary for the poll's optional
-// steps: a primary that already left a read of this poll unanswered is not
-// read again (poll_silence.go). A reclone and its detached worker use
+// steps, which skip a primary that stopped answering during the poll
+// (poll_silence.go). A reclone and its detached worker use
 // confirmedActivePrimary: they choose a donor and may use up a request, so
 // they take a read of their own.
 func (tm *TopologyManager) answeringActivePrimary(ctx context.Context) (*siteTracker, error) {
 	tm.mu.RLock()
 	name := tm.activeSiteLocked()
 	site := tm.getSite(name)
-	silent := site != nil && site.readFailed
 	tm.mu.RUnlock()
-	if silent {
+	if site != nil && tm.silentThisPoll(ctx, site) {
 		return nil, fmt.Errorf("active site %q stopped answering during this poll", name)
 	}
 	return tm.confirmedActivePrimary(ctx)
@@ -127,7 +126,7 @@ func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl 
 			changed = tm.setSourceConvergence(site, repl, sourceConvergencePending, sourceReasonSourceMismatch, active.host) || changed
 			continue
 		}
-		if tm.silentThisPoll(active) {
+		if tm.silentThisPoll(ctx, active) {
 			// It stopped answering while an earlier follower was converged.
 			changed = tm.setSourceConvergence(site, repl, sourceConvergencePending, sourceReasonActiveProbeFailed, active.host) || changed
 			continue

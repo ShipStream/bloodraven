@@ -29,8 +29,12 @@ import (
 // runs over its 35s budget).
 
 // hungReadCost is what one read of a hung server costs the poll loop
-// (internal/mysql statusNetTimeout).
-const hungReadCost = 4 * time.Second
+// (internal/mysql statusNetTimeout), and recheckCost what the one recheck
+// after it does (silenceRecheckTimeout in internal/controller).
+const (
+	hungReadCost = 4 * time.Second
+	recheckCost  = 2 * time.Second
+)
 
 // hangingMySQL is a mockMySQL whose reads hang once freeze has been
 // reached. A hung read advances the fake clock by hungReadCost and fails
@@ -244,7 +248,7 @@ func (h *hangHarness) siteState(site string) v1beta1.SiteState {
 }
 
 // A primary that hangs right after it answered a poll's probe costs that
-// poll one read timeout, whichever step reads it first, and is declared
+// poll one read timeout and the recheck, whichever step reads it first, and is declared
 // unreachable after three failed probes, as before.
 func TestHungPrimary_AfterProbeCostsOneReadTimeout(t *testing.T) {
 	for _, tc := range []struct {
@@ -292,8 +296,8 @@ func TestHungPrimary_AfterProbeCostsOneReadTimeout(t *testing.T) {
 			if len(reads) == 0 || steps[0] != tc.step {
 				t.Fatalf("setup: the primary hung in %v (%v), want first in %s", steps, reads, tc.step)
 			}
-			if len(reads) != 1 || took > hungReadCost {
-				t.Errorf("the poll read the hung primary %d times (%v) and took %s; want one read and at most %s", len(reads), reads, took, hungReadCost)
+			if len(reads) > 2 || took > hungReadCost+recheckCost {
+				t.Errorf("the poll read the hung primary %d times (%v) and took %s; want one read, one recheck and at most %s", len(reads), reads, took, hungReadCost+recheckCost)
 			}
 			if got := h.siteState("dc1"); got != v1beta1.SiteStateWritable {
 				t.Fatalf("dc1 = %s after a poll whose probe it answered, want Writable: a failed later read is no failed probe", got)
@@ -301,10 +305,10 @@ func TestHungPrimary_AfterProbeCostsOneReadTimeout(t *testing.T) {
 
 			for probe := 1; probe <= 3; probe++ {
 				if probe == 3 {
-					// The lost read, two failed probes and three poll
-					// intervals; the third probe is the last thing left.
-					if d := h.clock.Since(frozen); d > 3*hungReadCost+3*2*time.Second {
-						t.Errorf("the third failed probe started %s after the freeze, want at most 18s", d)
+					// The lost read, its recheck, two failed probes and three
+					// poll intervals; the third probe is the last thing left.
+					if d := h.clock.Since(frozen); d > 3*hungReadCost+recheckCost+3*2*time.Second {
+						t.Errorf("the third failed probe started %s after the freeze, want at most 20s", d)
 					}
 				}
 				h.step()
@@ -344,15 +348,15 @@ func TestHungPrimary_SlowButLiveIsNotFailedOver(t *testing.T) {
 	}
 }
 
-// The mark a failed read leaves ends with its poll, and only a server that
-// did not answer leaves one: a SQL error is an answer.
-func TestHungPrimary_FailedReadDefersOnlyItsPoll(t *testing.T) {
+// One lost read costs a recheck and defers nothing. A SQL error is an answer
+// and costs nothing.
+func TestHungPrimary_OneLostReadDefersNothing(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		err   error
-		skips bool
+		name     string
+		err      error
+		rechecks int
 	}{
-		{name: "no answer", err: mysqldriver.ErrInvalidConn, skips: true},
+		{name: "no answer", err: mysqldriver.ErrInvalidConn, rechecks: 1},
 		{name: "SQL error", err: &mysqldriver.MySQLError{Number: 1227, Message: "access denied"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -362,12 +366,8 @@ func TestHungPrimary_FailedReadDefersOnlyItsPoll(t *testing.T) {
 			h.primary.failNextWith("GetGtidExecuted", tc.err)
 			before := h.primary.callCount("CheckReadOnly")
 			h.step()
-			// The probe, convergence and recovery confirm the primary; the
-			// empty-site check after them does only when it still answers.
-			want := 4
-			if tc.skips {
-				want = 3
-			}
+			// The probe, convergence, recovery and the empty-site check.
+			want := 4 + tc.rechecks
 			if got := h.primary.callCount("CheckReadOnly") - before; got != want {
 				t.Errorf("the poll confirmed the primary %d times, want %d", got, want)
 			}

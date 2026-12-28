@@ -502,7 +502,7 @@ func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient my
 		tm.finishCloneIdentity(ctx, site)
 		return
 	}
-	if polled != nil && tm.silentThisPoll(polled) {
+	if polled != nil && tm.silentThisPoll(ctx, polled) {
 		// It would only cost the poll another timeout. A site that
 		// answered its probe is looked at again at the next poll.
 		tm.mu.RLock()
