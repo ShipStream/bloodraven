@@ -41,16 +41,30 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 )
 
-// The operator's leader election timing. LeaseDuration and RenewDeadline
-// are controller-runtime's defaults: the old leader stops at its renew
-// deadline, 5 seconds before another replica may take an unreleased Lease.
+// The operator's leader election timing.
+//
+// LeaseDuration bounds how long a group has no operator after a leader that
+// died without releasing its Lease (a killed or lost pod). While a site is
+// down, so that its sidecar cannot attest the outage, the primary's MySQL
+// stays writable for the sidecar's operator lease only (20s by default,
+// from the last answer it got). A failover leaves a group in exactly that
+// state, so the Lease must run out, and the next leader answer the
+// sidecars, well inside those 20 seconds. controller-runtime's default of
+// 15 seconds left no time for either.
+//
+// RenewDeadline is when a leader that cannot renew stops: 4 seconds before
+// another replica may take the unreleased Lease. That margin covers what the
+// old process still has in flight and the clocks' drift over one Lease. The
+// price is that an API server outage of 6 seconds, not 10, restarts the
+// operator; at RetryPeriod the leader makes several attempts within it.
+//
 // RetryPeriod is how often a standby replica tries to acquire, with up to
 // 120% jitter: 800ms keeps a released Lease's handover under 2 seconds
 // (at most 1.76s plus one request), where the 2s default takes up to 4.4s.
 // The leader also renews at that period.
 const (
-	LeaseDuration = 15 * time.Second
-	RenewDeadline = 10 * time.Second
+	LeaseDuration = 10 * time.Second
+	RenewDeadline = 6 * time.Second
 	RetryPeriod   = 800 * time.Millisecond
 )
 
@@ -342,10 +356,10 @@ const renewWindow = RenewDeadline + RetryPeriod
 // has passed, the only caller left is client-go's release after a failed
 // renewal, and with leader-only work running Update would refuse that
 // release anyway. Get then fails at once: the read would otherwise take up
-// to the client timeout (5s) on an API server that stopped answering, and
+// to the client timeout (half of RenewDeadline) on an API server that stopped answering, and
 // client-go stops this process's runnables only after the release returns,
-// which would eat the margin between the renew deadline (10s) and the
-// Lease's expiry (15s).
+// which would eat the margin between RenewDeadline and the Lease's expiry
+// (LeaseDuration).
 func (l *Lock) Get(ctx context.Context) (*resourcelock.LeaderElectionRecord, []byte, error) {
 	if l.inner == nil {
 		return nil, nil, errUnbound

@@ -60,7 +60,7 @@ spec:
         {{- end }}
         {{- toYaml $podSecurityContext | nindent 8 }}
       # The operator waits up to 10s for its leader-only work to stop, then
-      # releases the leader lease (a request bounded at 10s) and exits. The
+      # releases the leader lease (a request bounded at 6s) and exits. The
       # rest is margin, so the kubelet does not kill it mid-release.
       terminationGracePeriodSeconds: 25
       containers:
@@ -140,10 +140,22 @@ spec:
             httpGet:
               path: /readyz
               port: health
+            # Sidecars reach the operator through its Service, which lists
+            # ready pods only. After a crash they must get an answer before
+            # their lease (20s) runs out, so readiness is noticed within
+            # about 2 seconds. A ready pod still has about 30 seconds of
+            # failed probes before it leaves the Service. The delay keeps a
+            # pod that leads at once out of the Service until its first polls
+            # have named the primaries: a peer sidecar that is answered
+            # before that stops attesting the outage without relaying a
+            # lease, and an operator gone again before the primary's own
+            # sidecar asks would leave that primary fenced. It costs a
+            # takeover after a crash nothing: that waits longer for the
+            # leader lease.
             initialDelaySeconds: 5
-            periodSeconds: 10
-            timeoutSeconds: 5
-            failureThreshold: 3
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 15
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:

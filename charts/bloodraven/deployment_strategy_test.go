@@ -70,3 +70,22 @@ func TestOperatorDeploymentStrategy(t *testing.T) {
 		})
 	}
 }
+
+// The Service must list a new operator pod soon enough for the sidecars'
+// lease (20s) after a crash, and not before the first polls of a pod that
+// leads at once have named the primaries (about 3 seconds): scenario 84.
+func TestOperatorReadinessProbeTiming(t *testing.T) {
+	requireHelm(t)
+	out, err := exec.Command("helm", "template", "test", ".", "--namespace", "operator-system", "--show-only", "templates/deployment.yaml").CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template: %v: %s", err, out)
+	}
+	var deployment appsv1.Deployment
+	if err := yaml.UnmarshalStrict(out, &deployment); err != nil {
+		t.Fatalf("decode the Deployment: %v\n%s", err, out)
+	}
+	p := deployment.Spec.Template.Spec.Containers[0].ReadinessProbe
+	if p == nil || p.InitialDelaySeconds != 5 || p.PeriodSeconds != 2 {
+		t.Fatalf("readiness probe = %+v, want an initial delay of 5s and a period of 2s", p)
+	}
+}

@@ -281,6 +281,7 @@ func (f *FailoverController) executeEmergency(ctx context.Context, candidate mys
 		required:     required,
 		gate:         gate,
 		candidatePod: opts.CandidatePod,
+		onlyPod:      opts.OnlyPod,
 		attempt:      attempt,
 		intent:       intent,
 	})
@@ -301,6 +302,8 @@ type promoteOptions struct {
 	// candidatePod is the candidate's pod as the decision knew it, used by
 	// the gate when the promotion cannot identify the candidate itself.
 	candidatePod string
+	// onlyPod is FailoverOptions.OnlyPod.
+	onlyPod string
 	// attempt is the attempt marker's hooks (nil: no marker), and intent
 	// its phase-1 write in flight (nil: reused or none).
 	attempt *attemptHooks
@@ -450,6 +453,12 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 		return err
 	}); err != nil {
 		return "", fmt.Errorf("identify the candidate %q on the promotion's connection: %w", candidateSite, err)
+	}
+	if o.onlyPod != "" && (!hc.identified || hc.probe.Hostname != o.onlyPod) {
+		// Refused before anything is sent to the candidate; the next
+		// decision sees the other pod and waits for the cooldown.
+		return "", fmt.Errorf("the candidate %q answers from pod %q; only pod %q, promoted before, may be promoted now",
+			candidateSite, hc.probe.Hostname, o.onlyPod)
 	}
 	// Nothing changes the candidate unless its sidecar can find this
 	// session by its tag (promotion_session_discoverability.go): a server

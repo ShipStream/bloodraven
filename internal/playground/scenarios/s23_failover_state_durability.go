@@ -8,6 +8,7 @@ import (
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	brcontroller "github.com/shipstream/bloodraven/internal/controller"
+	pgmysql "github.com/shipstream/bloodraven/internal/playground/mysql"
 	"github.com/shipstream/bloodraven/internal/playground/runner"
 )
 
@@ -21,6 +22,12 @@ import (
 // than the observed enrichment cadence and matches what
 // playground/chaos-scenarios.md §23 documents.
 const s23PostRestartStampDrift = 90 * time.Second
+
+// s23Watch is how long after the operator kill the new primary is watched.
+// It must cover the sidecar's lease (20s, counted from its last answer) and
+// the replacement's first decisions: a pod respawn, the leader Lease of the
+// killed process running out, and a few polls.
+const s23Watch = 45 * time.Second
 
 func init() {
 	runner.Register(scenario23FailoverStateDurability())
@@ -46,6 +53,12 @@ func init() {
 //     failover primary so the operator hasn't "forgotten" who is
 //     primary and re-promoted from scratch.
 //
+// The kill gives the operator no time to release its leader Lease, and the
+// old primary's site is down, so no peer can attest the outage: the new
+// primary's sidecar keeps it writable for its operator lease only. Step 3
+// reads the new primary every second and fails if it turns read-only: the
+// replacement must take over before that lease runs out.
+//
 // What this does NOT cover: the wishlist also flags "related anti-
 // flap state and old-primary-recovery dispatch keys" as in-memory
 // only and not durable across restart. Those are not surfaced in the
@@ -59,7 +72,7 @@ func scenario23FailoverStateDurability() runner.Scenario {
 		Title: "both durable failover-state copies survive operator restart",
 		Hypothesis: "After a clean failover, killing and restarting the operator pod must NOT clear " +
 			"the status or annotation anti-flap records. The post-restart operator must rehydrate " +
-			"the effective record; activeSite must remain at the post-failover primary.",
+			"the effective record; activeSite must remain at the post-failover primary, which stays writable throughout.",
 		Risk:     "low",
 		DocLink:  "playground/chaos-scenarios.md#23-failover-state-durability",
 		Timeout:  4 * time.Minute,
@@ -143,33 +156,81 @@ func s23ObserveFailoverComplete() runner.Step {
 func s23InjectKillOperator() runner.Step {
 	return runner.Step{
 		Phase: runner.PhaseInject,
-		Name:  "kill operator pod and wait for Deployment respawn",
+		Name:  "kill operator pod; the new primary stays writable while the Deployment replaces it",
 		Do: func(ctx context.Context, env *runner.Env) error {
 			env.Capture.Note("killing operator to force a fresh process to rehydrate from CR")
 			if err := env.Chaos.KillOperator(ctx); err != nil {
 				return err
 			}
-			// The operator Deployment respawns the pod within a few
-			// seconds. We sleep enough to cover the kill + restart +
-			// initial reconcile cycle so by the time the verify step
-			// reads the CR the new operator has had a chance to (a)
-			// observe the CR, (b) rehydrate its in-memory state, and
-			// (c) rewrite status if it disagreed with what was there.
-			//
-			// 30s = pod respawn (~5–10s) + first reconcile (~5–15s) +
-			// margin. Going much lower risks reading the CR before
-			// the new operator has done anything; the assertion would
-			// pass spuriously because the old operator's status writes
-			// haven't been overwritten yet.
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(30 * time.Second):
-			}
-			env.Capture.Note("30s elapsed since operator kill; reading CR for post-restart state")
-			return nil
+			// The watch also covers the kill + restart + initial
+			// reconcile cycle, so by the time the verify step reads the
+			// CR the new operator has had a chance to (a) observe the
+			// CR, (b) rehydrate its in-memory state, and (c) rewrite
+			// status if it disagreed with what was there. A much shorter
+			// one risks reading the CR before the new operator has done
+			// anything; the assertion would pass spuriously because the
+			// old operator's status writes haven't been overwritten yet.
+			return s23WatchNewPrimary(ctx, env, ctxFetch(env, "preRestartActive"), time.Now())
 		},
 	}
+}
+
+// s23WatchNewPrimary reads site's @@read_only every second for s23Watch
+// after killed, and fails if it answered read-only. It watches to the end
+// either way, so a failure says how long the group had no writable site. A
+// read that fails says nothing about the server and is only counted.
+func s23WatchNewPrimary(ctx context.Context, env *runner.Env, site string, killed time.Time) error {
+	var firstReadOnly, lastReadOnly time.Duration
+	reads, readOnlyReads, failed := 0, 0, 0
+	for {
+		since := time.Since(killed)
+		if since >= s23Watch {
+			break
+		}
+		readOnly, err := s23ReadOnly(ctx, env, site)
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case err != nil:
+			failed++
+		default:
+			reads++
+			if readOnly {
+				if readOnlyReads == 0 {
+					firstReadOnly = since
+				}
+				lastReadOnly = since
+				readOnlyReads++
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	if readOnlyReads > 0 {
+		env.Capture.Measure(fmt.Sprintf("%s read-only from %s to %s after the operator kill (%d of %d reads)",
+			site, firstReadOnly.Round(100*time.Millisecond), lastReadOnly.Round(100*time.Millisecond), readOnlyReads, reads))
+		return fmt.Errorf("the new primary %s turned read-only %s after the operator was killed: the next operator took over too late for its sidecar's lease",
+			site, firstReadOnly.Round(100*time.Millisecond))
+	}
+	if reads < int(s23Watch/time.Second)/2 {
+		return fmt.Errorf("only %d reads of %s answered in the %s after the operator kill (%d failed)", reads, site, s23Watch, failed)
+	}
+	env.Capture.Measure(fmt.Sprintf("%s stayed writable for %s after the operator kill (%d reads, %d failed)", site, s23Watch, reads, failed))
+	return nil
+}
+
+func s23ReadOnly(ctx context.Context, env *runner.Env, site string) (bool, error) {
+	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	c, err := pgmysql.Open(readCtx, env.Kube, env.Namespace, env.FG, site, env.Creds)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = c.Close() }()
+	return c.ReadOnly(readCtx)
 }
 
 func s23VerifyStateSurvivedRestart() runner.Step {

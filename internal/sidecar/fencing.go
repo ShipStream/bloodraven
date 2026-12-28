@@ -407,6 +407,13 @@ type peerState struct {
 	pod     string
 	fence   FenceState
 	fenceAt time.Time
+	// cannotAttest: the latest ping of this peer was not answered, or by a
+	// sidecar before protocol 2, so the peer would not attest an operator
+	// outage (attestedLocked). False before the first ping.
+	cannotAttest bool
+	// failing: its latest answer said that its MySQL is down or that it
+	// terminates (PeerPing.MySQLDown). It may not attest much longer.
+	failing bool
 }
 
 // SuperReadOnlyClearer is the one write the deferred safety net needs
@@ -417,10 +424,10 @@ type SuperReadOnlyClearer interface {
 }
 
 const (
-	// mysqlProbeTimeout bounds each read the monitor issues against local
+	// MySQLProbeTimeout bounds each read the monitor issues against local
 	// MySQL. A hung mysqld (SIGSTOP, long crash recovery, a CLONE restart)
 	// costs one bounded probe per tick, never the loop.
-	mysqlProbeTimeout = 5 * time.Second
+	MySQLProbeTimeout = 5 * time.Second
 
 	// httpRequestTimeout bounds each operator and peer request on the
 	// monitor goroutine, whatever http.Client was injected.
@@ -438,7 +445,7 @@ const (
 	// does not fence: the read_only probe, then one super_read_only probe
 	// and one write with its confirming read (the safety net, or an
 	// ambiguous fence being resolved).
-	evaluateNoFenceMax = 2*mysqlProbeTimeout + fenceWriteTimeout + fenceProbeTimeout
+	evaluateNoFenceMax = 2*MySQLProbeTimeout + fenceWriteTimeout + fenceProbeTimeout
 
 	// evaluateTimeout caps all MySQL work in one tick, eviction included.
 	// Each step has its own shorter bound too; the cap keeps a tick bounded
@@ -452,7 +459,7 @@ const (
 	// write lock held elsewhere, a step added later) asks again on the next
 	// one instead, so DeferredSafetyNetClearBound holds whatever the tick
 	// did in between.
-	deferredSafetyNetAnswerMaxAge = httpRequestTimeout + 2*mysqlProbeTimeout
+	deferredSafetyNetAnswerMaxAge = httpRequestTimeout + 2*MySQLProbeTimeout
 
 	// safetyNetOutageRearm is how long MySQL must stay unreachable before
 	// the monitor re-arms the startup safety net. A mysqld gone this long
@@ -1017,6 +1024,14 @@ func (f *FencingMonitor) checkPeer(ctx context.Context, addr string, tickStart t
 	if addr == "" {
 		return
 	}
+	var modern bool
+	defer func() {
+		f.mu.Lock()
+		if ps := f.peers[addr]; ps != nil {
+			ps.cannotAttest = !modern
+		}
+		f.mu.Unlock()
+	}()
 
 	reqCtx, cancel := context.WithTimeout(ctx, httpRequestTimeout)
 	defer cancel()
@@ -1040,7 +1055,7 @@ func (f *FencingMonitor) checkPeer(ctx context.Context, addr string, tickStart t
 	}
 
 	var ping PeerPing
-	modern := json.Unmarshal(body, &ping) == nil && ping.Protocol >= FenceProtocolLease
+	modern = json.Unmarshal(body, &ping) == nil && ping.Protocol >= FenceProtocolLease
 
 	f.mu.Lock()
 	f.lastPeerOK[addr] = f.clock.Now()
@@ -1050,7 +1065,7 @@ func (f *FencingMonitor) checkPeer(ctx context.Context, addr string, tickStart t
 		f.peers[addr] = ps
 	}
 	if !modern {
-		ps.attestedAt = time.Time{}
+		ps.attestedAt, ps.failing = time.Time{}, false
 		ps.site, ps.pod, ps.fence, ps.fenceAt = "", "", FenceStateUnknown, time.Time{}
 		f.mu.Unlock()
 		if f.topologyEnabled() && !f.operatorAnswered {
@@ -1058,6 +1073,7 @@ func (f *FencingMonitor) checkPeer(ctx context.Context, addr string, tickStart t
 		}
 		return
 	}
+	ps.failing = ping.MySQLDown
 	ps.site = ping.Site
 	ps.pod = ping.Pod
 	ps.fence = ping.Fence.State
@@ -1145,8 +1161,10 @@ func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent t
 //   - checkActiveSite (direct renewal) and takePeerView (relay renewal):
 //     renewsLease, so only a pod the view addresses and only a site that
 //     is not a member of the demotion set. The operator watch renews by the
-//     same direct rule only from an answer that withdraws this site's
-//     membership (applyOperatorAnswer), as the tick would from it.
+//     same direct rule: from an answer that withdraws this site's membership
+//     (applyOperatorAnswer), as the tick would from it, and from any other
+//     that the tick would not drop, dated from the request's send
+//     (renewFromWatch).
 //   - rearm: only after MySQL turned writable, and only to leaseAnchor,
 //     the latest answer that renewed the lease or anchors it
 //     (answerAnchorsLease): the lift itself grants nothing, since a late
@@ -1304,6 +1322,7 @@ func (f *FencingMonitor) PeerPing() PeerPing {
 		Pod:               f.pod,
 		OperatorReachable: f.operatorReachable,
 		Fence:             fenceReport(f.fenceState, f.fenceStateAt, now),
+		MySQLDown:         f.probeFailed || f.term.active,
 	}
 	f.mu.Unlock()
 	if f.topology != nil {
@@ -1389,9 +1408,10 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 }
 
 // sentReport is one /active-site request as sent: its place in the order
-// of requests and the report it carried.
+// of requests, when it was sent and the report it carried.
 type sentReport struct {
 	seq    uint64
+	at     time.Time
 	report SidecarReport
 	// sent is false when no request went out (it could not be built).
 	sent bool
@@ -1401,7 +1421,7 @@ type sentReport struct {
 func (f *FencingMonitor) queryOperator(ctx context.Context) (ActiveSiteAnswer, sentReport, bool) {
 	ctx, cancel := context.WithTimeout(ctx, httpRequestTimeout)
 	defer cancel()
-	s := sentReport{seq: f.nextViewSeq(), report: f.Report()}
+	s := sentReport{seq: f.nextViewSeq(), at: f.clock.Now(), report: f.Report()}
 	endpoint := activeSiteURL(f.bloodravenAddr, f.namespace, f.group, &s.report)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -2315,16 +2335,16 @@ func (f *FencingMonitor) recheckOperatorAfterLift(ctx context.Context) uint64 {
 	return freshFrom
 }
 
-// probeReadOnly reads @@read_only within mysqlProbeTimeout.
+// probeReadOnly reads @@read_only within MySQLProbeTimeout.
 func (f *FencingMonitor) probeReadOnly(ctx context.Context) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, mysqlProbeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, MySQLProbeTimeout)
 	defer cancel()
 	return f.mysql.IsReadOnly(ctx)
 }
 
-// probeSuperReadOnly reads @@super_read_only within mysqlProbeTimeout.
+// probeSuperReadOnly reads @@super_read_only within MySQLProbeTimeout.
 func (f *FencingMonitor) probeSuperReadOnly(ctx context.Context) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, mysqlProbeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, MySQLProbeTimeout)
 	defer cancel()
 	return f.mysql.IsSuperReadOnly(ctx)
 }

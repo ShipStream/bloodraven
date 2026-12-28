@@ -106,6 +106,9 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 	// The emergency promotion attempt invariants (emergency_attempt.go;
 	// ClearWithoutDurableMarker is checked as each clear is sent).
 	r.checkAttemptInvariants(p)
+	if n := len(r.activeSeen); st.ActiveSite != "" && (n == 0 || r.activeSeen[n-1].site != st.ActiveSite) {
+		r.activeSeen = append(r.activeSeen, activeSeen{poll: p, site: st.ActiveSite})
+	}
 	for _, e := range events {
 		// Fault-injection events are INPUT shape, not observed behavior:
 		// folding them into the signature multiplies the signature space by
@@ -166,20 +169,20 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 		// are Execute's (the topology manager's) properties; the planned
 		// run's have their own invariants (planned_invariants.go).
 		for _, pr := range r.pl.promotions(events) {
-			r.notePromotionPoll(p)
+			r.notePromotionPoll(p, pr.site)
 			r.promotionActors = append(r.promotionActors, pr.actor)
 			r.promotionRuns = append(r.promotionRuns, pr.runID)
 		}
 		physical = tmEvents(events)
 		// An unread clear is armed by armUnreadAttempts.
 		if target, _ := promotionTarget(physical, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) {
-			r.notePromotionPoll(p)
+			r.notePromotionPoll(p, target)
 			r.promotionActors = append(r.promotionActors, ActorTM)
 			r.promotionRuns = append(r.promotionRuns, "")
 			r.armPromotion(target, r.pollStartAt)
 		}
 	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) { // an unread clear: armUnreadAttempts
-		r.notePromotionPoll(p)
+		r.notePromotionPoll(p, target)
 		// The operator stamped the promotion during this poll, so at or
 		// after the poll's start (a slow binary log rotation may have
 		// advanced the clock inside the poll); every earlier promotion was
@@ -363,10 +366,12 @@ func (r *trialRunner) checkEnd() []Violation {
 	// carried the cooldown across the restart).
 	cooldownPolls := r.trial.CooldownSec // 1s per poll
 	cooldown := time.Duration(r.trial.CooldownSec) * time.Second
+	again := 0 // promotions in a row that promotedAgain excused
 	for i := 1; i < len(r.promotionPolls); i++ {
 		if i < len(r.promotionActors) && r.promotionActors[i] == ActorUpdate {
 			// An ordered update is a deliberate maintenance handoff: it
 			// stamps the cooldown for what follows but is not held by it.
+			again = 0
 			continue
 		}
 		if i-1 < len(r.promotionRuns) && r.promotionRuns[i-1] != "" && r.pl != nil && !r.pl.mon.runRecorded(r.promotionRuns[i-1]) {
@@ -375,6 +380,7 @@ func (r *trialRunner) checkEnd() []Violation {
 			// stamps no cooldown by rule (§10.1): emergency failover may
 			// follow it, and an acknowledged hold hands the decision to
 			// automation again.
+			again = 0
 			continue
 		}
 		gap := r.promotionPolls[i] - r.promotionPolls[i-1]
@@ -404,6 +410,13 @@ func (r *trialRunner) checkEnd() []Violation {
 			}
 			detail := fmt.Sprintf("promotions %d polls apart (cooldown %d polls, operator restarts between: %d, of which lost the durable anti-flap record: %d)",
 				gap, cooldownPolls, restarts, lost)
+			if restarts > 0 {
+				again = 0
+			}
+			if r.promotedAgain(i) && again < maxPromotedAgain {
+				again++
+				continue
+			}
 			if r.retiredRecordPolls[r.promotionPolls[i-1]] {
 				detail += " " + replacedBeforeRecordMarker
 			}
@@ -412,6 +425,8 @@ func (r *trialRunner) checkEnd() []Violation {
 				Poll:      r.promotionPolls[i],
 				Detail:    detail,
 			})
+		} else {
+			again = 0
 		}
 	}
 
@@ -839,6 +854,38 @@ func (r *trialRunner) reassertPodWindowOver(target string) bool {
 	return r.trial.Polls-1-last >= polls
 }
 
+// maxPromotedAgain is how many times in a row the operator may promote the
+// last failover's target again inside the cooldown (its
+// maxReassertUndoRetries; an operator restart starts the count again).
+const maxPromotedAgain = 2
+
+// activeSeen is a change of the active site the operator's status showed.
+type activeSeen struct {
+	poll int
+	site string
+}
+
+// promotedAgain reports whether promotion i is an emergency promotion of the
+// site the previous promotion made primary, at least the operator's
+// 10-second retry backoff after it, with no other site shown as the active
+// one in between: the cooldown holds the primary back from moving between
+// sites, and this moves nothing (TopologyManager.repromotionAt).
+func (r *trialRunner) promotedAgain(i int) bool {
+	if len(r.promotionTargets) != len(r.promotionPolls) || len(r.promotionSpans) != len(r.promotionPolls) || r.promotionTargets[i] == "" {
+		return false
+	}
+	if i < len(r.promotionActors) && r.promotionActors[i] != ActorTM {
+		return false
+	}
+	for _, a := range r.activeSeen {
+		if a.poll > r.promotionPolls[i-1] && a.poll < r.promotionPolls[i] && a.site != r.promotionTargets[i] {
+			return false
+		}
+	}
+	return r.promotionTargets[i] == r.promotionTargets[i-1] &&
+		r.promotionSpans[i].end.Sub(r.promotionSpans[i-1].start) >= 10*time.Second
+}
+
 // claimSettlePolls is how long after its last write grant the final
 // primary's status claim and DNS record are given to follow it.
 const claimSettlePolls = 3
@@ -854,9 +901,10 @@ const convergeSettlePolls = 45
 // WedgedNoPrimary(noHistory): issue #391, fixed, so a regression).
 const noHistoryWedgeMarker = "(no failover history: lastPrimary)"
 
-// notePromotionPoll records a promotion detected in poll p with the poll's
-// fake-clock window.
-func (r *trialRunner) notePromotionPoll(p int) {
+// notePromotionPoll records a promotion of target detected in poll p with
+// the poll's fake-clock window.
+func (r *trialRunner) notePromotionPoll(p int, target string) {
+	r.promotionTargets = append(r.promotionTargets, target)
 	r.promotionPolls = append(r.promotionPolls, p)
 	r.promotionSpans = append(r.promotionSpans, clockSpan{start: r.pollStartAt, end: r.clk.Now()})
 }

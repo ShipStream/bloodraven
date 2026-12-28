@@ -1608,6 +1608,7 @@ func (r *trialRunner) armUnreadAttempts() {
 		u.prevDropped, u.prevReplaced, u.prevRestarts = r.statusDroppedPromotion, r.replacedBeforeRecord, r.promotionRestarts
 		r.promotionPolls = append(r.promotionPolls, u.poll)
 		r.promotionSpans = append(r.promotionSpans, clockSpan{start: u.at, end: u.at.Add(simPollInterval)})
+		r.promotionTargets = append(r.promotionTargets, u.site)
 		if r.pl != nil {
 			r.promotionActors = append(r.promotionActors, ActorTM)
 			r.promotionRuns = append(r.promotionRuns, "")
@@ -1657,6 +1658,9 @@ func (r *trialRunner) disarmUnread(u *unreadArm) {
 		if r.promotionPolls[i] == u.poll && i < len(r.promotionSpans) && r.promotionSpans[i].start.Equal(u.at) {
 			r.promotionPolls = slices.Delete(r.promotionPolls, i, i+1)
 			r.promotionSpans = slices.Delete(r.promotionSpans, i, i+1)
+			if len(r.promotionTargets) == n {
+				r.promotionTargets = slices.Delete(r.promotionTargets, i, i+1)
+			}
 			if r.pl != nil && len(r.promotionActors) == n {
 				r.promotionActors = slices.Delete(r.promotionActors, i, i+1)
 				r.promotionRuns = slices.Delete(r.promotionRuns, i, i+1)

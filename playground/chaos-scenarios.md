@@ -763,9 +763,9 @@ Fail-back behavior is intentionally GTID-freshest/current-state-driven. When an 
 
 **Why this regression test exists**: WISHLIST #38 noted that failover history and old-primary-recovery dispatch keys were partly in-memory. The operator now persists and rehydrates failover timestamps plus `RecoveryInProgress`/`RecoveryBlocked`, so a restart during recovery keeps the CR-visible lifecycle and retries safely instead of waiting for another failover.
 
-**Injection**: `make chaos-run SCENARIO=23-failover-state-durability`. The runner scales the primary to 0, waits for failover, snapshots `lastFailover.target` / `lastFailover.time` / `activeSite`, kills the operator pod, sleeps 30s for the new pod to come up and reconcile, then re-reads the CR.
+**Injection**: `make chaos-run SCENARIO=23-failover-state-durability`. The runner scales the primary to 0, waits for failover, snapshots `lastFailover.target` / `lastFailover.time` / `activeSite`, force-deletes the operator pod, reads `@@read_only` of the new primary every second for 45s while the new pod comes up and reconciles, then re-reads the CR.
 
-**Verify**: Post-restart values match the pre-restart snapshot. `lastFailover.time` is allowed to advance by up to 90s within tolerance (a status-enrichment loop may rewrite the field with a slightly later timestamp); a regression to zero or a "fresh failover happened just now" jump is rejected.
+**Verify**: The new primary never reads read-only in those 45s; the scenario reports the result as a measurement. The killed operator does not release its leader Lease, and the old primary's site is scaled to 0, so no peer attests the outage and the new primary's sidecar keeps it writable for its 20s operator lease only. The replacement must take over inside it. With the previous 15s Lease it did so about 18s after the kill, and the new primary had often fenced itself just before. Post-restart values match the pre-restart snapshot. `lastFailover.time` is allowed to advance by up to 90s within tolerance (a status-enrichment loop may rewrite the field with a slightly later timestamp); a regression to zero or a "fresh failover happened just now" jump is rejected.
 
 **Cleanup**: Standard runner cleanup. The operator's auto-recovery brings the original primary back up as a replica.
 

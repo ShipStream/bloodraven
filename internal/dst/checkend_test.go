@@ -2,6 +2,7 @@ package dst
 
 import (
 	"testing"
+	"time"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 )
@@ -85,5 +86,52 @@ func TestCheckEnd_UnrecordedPlannedPromotionStampsNoCooldown(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("planned run %s, then a manager promotion inside the cooldown: CooldownViolated=%v, want %v", tc.outcome, got, tc.want)
 		}
+	}
+}
+
+// The cooldown excuses only an emergency promotion of the site the previous
+// promotion made primary, twice in a row, and not when another site was the
+// active one in between.
+func TestCheckEnd_PromotedAgainInsideTheCooldown(t *testing.T) {
+	at := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		targets []string
+		actors  []Actor
+		active  []activeSeen
+		want    int
+	}{
+		{name: "same target twice more", targets: []string{"beta", "beta", "beta"}, want: 0},
+		{name: "same target three times more", targets: []string{"beta", "beta", "beta", "beta"}, want: 1},
+		{name: "another target", targets: []string{"beta", "alpha"}, want: 1},
+		{name: "a planned promotion", targets: []string{"beta", "beta"}, actors: []Actor{ActorTM, ActorPF}, want: 1},
+		{name: "another site was active in between", targets: []string{"beta", "beta"}, active: []activeSeen{{poll: 15, site: "alpha"}}, want: 1},
+		{name: "the count starts again after an ordered update", targets: []string{"beta", "beta", "beta", "alpha", "alpha"},
+			actors: []Actor{ActorTM, ActorTM, ActorTM, ActorUpdate, ActorTM}, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := twoSiteHandTrial(100, true, 60)
+			tr.CooldownSec = 60
+			r := &trialRunner{trial: tr, logger: discardLogger(), operatorDeadUntil: -1,
+				kindsSeen: map[string]struct{}{}, reasonsSeen: map[string]struct{}{}}
+			r.setup(false)
+			for i, target := range tc.targets {
+				poll := 10 + 11*i
+				start := at.Add(time.Duration(poll) * time.Second)
+				r.promotionPolls = append(r.promotionPolls, poll)
+				r.promotionSpans = append(r.promotionSpans, clockSpan{start: start, end: start.Add(time.Second)})
+				r.promotionTargets = append(r.promotionTargets, target)
+			}
+			r.promotionActors, r.activeSeen = tc.actors, tc.active
+			got := 0
+			for _, v := range r.checkEnd() {
+				if v.Invariant == "CooldownViolated" {
+					got++
+				}
+			}
+			if got != tc.want {
+				t.Errorf("%d CooldownViolated, want %d", got, tc.want)
+			}
+		})
 	}
 }

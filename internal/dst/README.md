@@ -1151,7 +1151,9 @@ At end of trial (post-heal, post-settle):
   never came back (inherent async-DR RPO). Anything else is data loss the
   operator failed to surface.
 - **CooldownViolated** — successive promotions respect the anti-flap
-  cooldown.
+  cooldown. Promoting the last failover's target again is excused, as
+  production allows it (`repromotionAt`): at least 10 seconds later, and at
+  most twice in a row between operator restarts.
 - **StatusClaimMismatch / DNSStale** — the CR's `activeSite` claim and the
   DNS record match ground truth once settled.
 

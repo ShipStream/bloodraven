@@ -162,7 +162,9 @@ func (p *podSidecar) terminated() bool {
 // over HTTP and one sidecar per site.
 type sidecarGate struct {
 	*testHarness
-	srv  *httptest.Server
+	srv *httptest.Server
+	// away: the operator answers no request (guarded by mu).
+	away bool
 	dc1  *podSidecar
 	dc2  *podSidecar
 	acks map[string]int
@@ -198,6 +200,13 @@ func newSidecarGateNamed(t *testing.T, dc1Pod, dc2Pod string, auth *gateAuth) *s
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	mux.HandleFunc("/active-site", func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		away := g.away
+		g.mu.Unlock()
+		if away {
+			http.Error(w, "no leader", http.StatusServiceUnavailable)
+			return
+		}
 		q := r.URL.Query()
 		var report *sidecar.SidecarReport
 		if rep, ok := sidecar.ParseSidecarReport(q); ok {
@@ -246,8 +255,9 @@ func (g *sidecarGate) newPod(t *testing.T, site, pod string, readOnly bool) *pod
 	return p
 }
 
-// newPodProcess is a pod whose sidecar process starts now.
-func (g *sidecarGate) newPodProcess(t *testing.T, site, pod string, readOnly bool) *podSidecar {
+// newPodProcess is a pod whose sidecar process starts now, with the peers
+// at the given addresses (none by default).
+func (g *sidecarGate) newPodProcess(t *testing.T, site, pod string, readOnly bool, peers ...string) *podSidecar {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})).With("site", site)
 	p := &podSidecar{
@@ -261,7 +271,7 @@ func (g *sidecarGate) newPodProcess(t *testing.T, site, pod string, readOnly boo
 		p.db.mu.Unlock()
 	}
 	addr := strings.TrimPrefix(g.srv.URL, "http://")
-	p.fm = sidecar.NewFencingMonitorFull(p.db, addr, nil, gateTiming.CheckInterval, gateTiming.LeaseTimeout,
+	p.fm = sidecar.NewFencingMonitorFull(p.db, addr, peers, gateTiming.CheckInterval, gateTiming.LeaseTimeout,
 		logger, g.clock, &http.Client{Timeout: 2 * time.Second}).
 		WithTopology(site, "default", "lion", &sidecar.TopologyCache{}).
 		WithPod(pod).

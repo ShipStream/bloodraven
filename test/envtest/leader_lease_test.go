@@ -185,7 +185,8 @@ func TestLeaderLeaseReleasedOnGracefulShutdown(t *testing.T) {
 	handover := elected.Sub(stopped)
 	t.Logf("standby elected %s after the leader stopped", handover)
 	// RetryPeriod with its jitter is at most 1.76s; the rest is margin for
-	// a loaded CI host. Without the release this takes up to 15s.
+	// a loaded CI host. Without the release this takes up to
+	// leaderlease.LeaseDuration.
 	if handover > 3*time.Second {
 		t.Fatalf("handover took %s; a released lease is taken within a retry period", handover)
 	}
@@ -287,8 +288,8 @@ func TestLeaderLeaseKeptAfterFailedRenewal(t *testing.T) {
 		expires := lease.Spec.RenewTime.Add(leaderlease.LeaseDuration)
 		margin := expires.Sub(stopped)
 		t.Logf("old leader stopped %s before its lease expired", margin)
-		// The renew deadline leaves 5s; a release that waited on the API
-		// server's client timeout (5s) would leave none.
+		// The renew deadline leaves 4s; a release that waited on the API
+		// server's client timeout (3s) would leave 1s.
 		if margin < 2*time.Second {
 			t.Fatalf("old leader stopped only %s before its lease expired", margin)
 		}

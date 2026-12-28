@@ -647,6 +647,10 @@ type RetiredFailoverRecord struct {
 	// is known or the record has none: the manager that takes the record
 	// takes the hold with it.
 	WatermarkUnavailable string
+	// Repromotions is how many failovers in a row up to the record promoted
+	// its target again inside the cooldown (TopologyManager.repromotions):
+	// a replacement of the manager does not start the count again.
+	Repromotions int
 }
 
 // KeepNewerRetiredFailover replaces *stash with rec when rec is newer by the
@@ -663,6 +667,7 @@ func KeepNewerRetiredFailover(stash **RetiredFailoverRecord, rec RetiredFailover
 	if cur.PromotionGtidExecuted != "" {
 		cur.WatermarkUnavailable = ""
 	}
+	cur.Repromotions = max(cur.Repromotions, rec.Repromotions)
 	*stash = &cur
 }
 
@@ -674,7 +679,7 @@ func (tm *TopologyManager) retiredFailoverRecord() (RetiredFailoverRecord, bool)
 	if tm.lastFailover.IsZero() || tm.lastFailoverTarget == "" {
 		return RetiredFailoverRecord{}, false
 	}
-	rec := RetiredFailoverRecord{FailoverRecord: tm.inMemoryFailoverRecordLocked(), Local: tm.lastFailoverLocal}
+	rec := RetiredFailoverRecord{FailoverRecord: tm.inMemoryFailoverRecordLocked(), Local: tm.lastFailoverLocal, Repromotions: tm.repromotions}
 	if rec.PromotionGtidExecuted == "" && tm.promotionWatermarkEvent.sameEvent(rec.FailoverRecord) {
 		rec.WatermarkUnavailable = tm.promotionWatermarkUnavailable
 	}
@@ -723,9 +728,11 @@ func (tm *TopologyManager) carryFailoverRecord(rec RetiredFailoverRecord) bool {
 	if !tm.lastFailover.IsZero() && compareFailoverRecords(rec.FailoverRecord, current) <= 0 {
 		if rec.sameEvent(current) {
 			tm.lastFailoverSequence = mergeFailoverRecord(current, rec.FailoverRecord, tieKeepsStored).Sequence
+			tm.repromotions = max(tm.repromotions, rec.Repromotions)
 		}
 		return false
 	}
+	tm.repromotions = rec.Repromotions
 	tm.lastFailover, tm.lastFailoverTarget = rec.LastFailover, rec.LastFailoverTarget
 	tm.lastFailoverNameOnly = false
 	tm.lastFailoverSequence = rec.Sequence

@@ -15,6 +15,7 @@ import (
 
 	"github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
+	"github.com/shipstream/bloodraven/internal/leaderlease"
 	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
@@ -651,8 +652,8 @@ func TestEmergencyAttemptLeadershipValid(t *testing.T) {
 		want bool
 	}{
 		{now, true},
-		{now.Add(-7 * time.Second), true},
-		{now.Add(-8 * time.Second), false},
+		{now.Add(attemptClearBudget + time.Second - leaderlease.RenewDeadline), true},
+		{now.Add(attemptClearBudget - leaderlease.RenewDeadline), false},
 		{now.Add(-time.Minute), false},
 		{time.Time{}, false},
 	} {
