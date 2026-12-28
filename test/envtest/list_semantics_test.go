@@ -269,6 +269,24 @@ func TestE4_SchemaListsAreSets(t *testing.T) {
 			fg.Spec.RestoreInPlace = &v1beta1.RestoreInPlaceSpec{Confirm: "2026-01-01T00:00:00Z", Source: backupRef,
 				LoadOptions: &v1beta1.LoadOptions{IncludeSchemas: []string{""}}}
 		}, []string{"includeSchemas", "at least 1"}},
+		{"deferTableIndexes All", func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: backupRef, LoadOptions: &v1beta1.LoadOptions{DeferTableIndexes: v1beta1.DeferTableIndexesAll}}
+		}, nil},
+		{"loadIndexes false alone", func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: backupRef, LoadOptions: &v1beta1.LoadOptions{LoadIndexes: new(false)}}
+		}, nil},
+		{"loadIndexes false with deferTableIndexes Fulltext", func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: backupRef,
+				LoadOptions: &v1beta1.LoadOptions{LoadIndexes: new(false), DeferTableIndexes: v1beta1.DeferTableIndexesFulltext}}
+		}, nil},
+		{"loadIndexes false with deferTableIndexes All", func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: backupRef,
+				LoadOptions: &v1beta1.LoadOptions{LoadIndexes: new(false), DeferTableIndexes: v1beta1.DeferTableIndexesAll}}
+		}, []string{"deferTableIndexes: All requires loadIndexes to be true"}},
+		{"deferTableIndexes unknown", func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.RestoreInPlace = &v1beta1.RestoreInPlaceSpec{Confirm: "2026-01-01T00:00:00Z", Source: backupRef,
+				LoadOptions: &v1beta1.LoadOptions{DeferTableIndexes: "all"}}
+		}, []string{"deferTableIndexes", "Unsupported value"}},
 		{"initFromBackup excludeSchemas empty name", func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: backupRef, LoadOptions: &v1beta1.LoadOptions{ExcludeSchemas: []string{""}}}
 		}, []string{"excludeSchemas", "at least 1"}},

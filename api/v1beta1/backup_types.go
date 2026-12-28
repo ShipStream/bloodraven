@@ -1029,7 +1029,21 @@ type InitFromBackupPVCSource struct {
 	SubPath string `json:"subPath,omitempty"`
 }
 
+// DeferTableIndexes selects which secondary indexes a load builds after the
+// table data. It maps onto util.loadDump()'s deferTableIndexes.
+// +kubebuilder:validation:Enum=All;Fulltext
+type DeferTableIndexes string
+
+const (
+	// DeferTableIndexesAll builds every secondary index that can be added
+	// later once a table's data is loaded.
+	DeferTableIndexesAll DeferTableIndexes = "All"
+	// DeferTableIndexesFulltext defers full-text indexes only.
+	DeferTableIndexesFulltext DeferTableIndexes = "Fulltext"
+)
+
 // LoadOptions maps onto the options argument of util.loadDump().
+// +kubebuilder:validation:XValidation:rule="!has(self.deferTableIndexes) || self.deferTableIndexes != 'All' || !has(self.loadIndexes) || self.loadIndexes",message="deferTableIndexes: All requires loadIndexes to be true: with loadIndexes: false the deferred indexes would never be built"
 type LoadOptions struct {
 	// Threads is the number of parallel load threads.
 	// +kubebuilder:default=4
@@ -1050,6 +1064,18 @@ type LoadOptions struct {
 	// +kubebuilder:default=true
 	// +optional
 	LoadIndexes *bool `json:"loadIndexes,omitempty"`
+
+	// DeferTableIndexes selects the secondary indexes that are built after
+	// a table's data is loaded instead of while it is loaded. All keeps a
+	// large load from slowing down as its indexes grow, but each build
+	// sorts its index in temporary files on the MySQL server
+	// (innodb_tmpdir, else tmpdir), which need free space there. Fulltext
+	// defers full-text indexes only and needs far less temporary space.
+	// Omitted means All for initFromBackup and a full-instance
+	// restoreInPlace, and Fulltext for a single-schema restoreInPlace or
+	// when loadIndexes is false. All is refused with loadIndexes: false.
+	// +optional
+	DeferTableIndexes DeferTableIndexes `json:"deferTableIndexes,omitempty"`
 
 	// IncludeSchemas, if non-empty, restricts the load to these schemas.
 	// Useful for carving a single tenant out of a full-instance dump
@@ -1673,11 +1699,19 @@ type RestoreStatus struct {
 	// +optional
 	TargetSite string `json:"targetSite,omitempty"`
 
+	// TargetServerUUID is the `server_uuid` of the MySQL server the restore
+	// Job was created to load. The restore succeeds only while TargetSite
+	// runs that server.
+	// +optional
+	TargetServerUUID string `json:"targetServerUUID,omitempty"`
+
 	// StartTime is when the restore Job was created.
 	// +optional
 	StartTime *metav1.Time `json:"startTime,omitempty"`
 
 	// CompletionTime is when the restore Job reached a terminal state.
+	// With phase Running it means that the Job succeeded and the operator
+	// has not finished checking the target yet.
 	// +optional
 	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
 

@@ -1227,8 +1227,12 @@ type TopologyManager struct {
 	// detachedWork counts the other goroutines Run's polls start that can
 	// write and outlive the poll: a bootstrap (clone, replication setup,
 	// keyring hold release) and the background load of the server_uuid
-	// history. joinWork waits for it.
+	// history. joinWork waits for it. So does the work a restore starts
+	// (startRedoLogEnable), which a retired manager refuses.
 	detachedWork sync.WaitGroup
+	// redoLogEnable cancels the wait for the ALTER INSTANCE ENABLE INNODB
+	// REDO_LOG that runs now, nil when none does. Protected by mu.
+	redoLogEnable context.CancelFunc
 	// cloneRecipient serializes a bootstrap's work on its recipient with
 	// the resolution of an emergency promotion attempt naming that site
 	// (clone_recipient_guard.go). Its own mutex; never taken under mu.
@@ -5334,6 +5338,12 @@ func (tm *TopologyManager) SetAutoBootstrapSuppressed(v bool) {
 	tm.mu.Unlock()
 }
 
+func (tm *TopologyManager) isAutoBootstrapSuppressed() bool {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.autoBootstrapSuppressed
+}
+
 // SetAppliedGeneration records that the manager's configuration is current
 // for the CR's metadata.generation gen: the generation it was built from,
 // or a newer one whose configuration equals the running one and has been
@@ -5904,6 +5914,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 
 	tm.mu.Lock()
 	activeName := tm.activeSiteLocked()
+	initRestoreUnfinished := tm.autoBootstrapSuppressed
 	updateAuthorityEpoch := tm.authorityEpoch
 	driftSites := append([]string(nil), tm.specDriftSites...)
 	refusedSites := append([]string(nil), tm.specRefusedSites...)
@@ -5947,6 +5958,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 		KeyringRollBlocked: tm.keyringRollProbe(activeName),
 		PreflushRestore:    tm.preflushRestore(activeName),
 		PreflushObserved:   tm.preflushObserved(),
+		RestoreUnfinished:  initRestoreUnfinished,
 	}
 	followers := make([]UpdateTarget, 0, len(tm.sites)-1)
 	for i := range tm.sites {
@@ -5987,7 +5999,14 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			}(),
 		})
 	}
-	if drifted[activeName] {
+	if active.Drifted && active.RestoreUnfinished {
+		// The active site is the seed of an initFromBackup restore. Only its
+		// followers may be updated.
+		if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted, cloneRecipient, reseal) {
+			tm.noteRestoreSeedHeld(activeName, driftSites)
+			return false
+		}
+	} else if drifted[activeName] {
 		if tm.bootstrapCfg.ReplUser == "" {
 			return false
 		}
@@ -6250,7 +6269,7 @@ func (tm *TopologyManager) clearCloneUnsealWaitLocked(recipient string) {
 // cloneUnsealIntentLiveLocked returns the recorded clone deferral when it
 // still stands for an update whose active site is active: the recipient is
 // not the active site and the donor is; the clone is still admissible (no
-// in-place restore holds the recipient); a reclone's request is still
+// restore holds the recipient); a reclone's request is still
 // pending; and, when fresh is set, the deferral was recorded by this poll
 // or the one before (every poll repeats it while the clone waits, before
 // or after the update check depending on the clone's source). A record
@@ -6261,7 +6280,7 @@ func (tm *TopologyManager) cloneUnsealIntentLiveLocked(active string, fresh bool
 		return nil
 	}
 	live := in.site != active && in.donor == active &&
-		!tm.bootstrapAdmissionRefusedLocked(in.site) &&
+		tm.bootstrapAdmissionRefusedLocked(in.site) == "" &&
 		(in.source != "reclone" || tm.reclonePendingSite == in.site)
 	if !live {
 		tm.cloneUnseal = nil
@@ -6489,6 +6508,20 @@ func (tm *TopologyManager) recheckUpdateStall(ctx context.Context) {
 			tm.emitStatusSnapshot()
 		}
 	}()
+}
+
+// noteRestoreSeedHeld logs, at most every recoveryRetryDelay, that the drift
+// of the initFromBackup restore's seed waits for the restore.
+func (tm *TopologyManager) noteRestoreSeedHeld(active string, driftSites []string) {
+	tm.mu.Lock()
+	quiet := !tm.lastFollowerDriftDeferredLog.IsZero() && tm.clock.Since(tm.lastFollowerDriftDeferredLog) < recoveryRetryDelay
+	if !quiet {
+		tm.lastFollowerDriftDeferredLog = tm.clock.Now()
+	}
+	tm.mu.Unlock()
+	if !quiet {
+		tm.logger.Info(restoreSeedHeldLog, "active", active, "driftSites", driftSites)
+	}
 }
 
 // noteFollowerDriftDeferred logs, at most every recoveryRetryDelay, that
@@ -7228,11 +7261,11 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 		// is wanted (releaseAbandonedCloneHolds).
 		tm.noteCloneHoldWantedLocked(recipient)
 	}
-	if refused := tm.bootstrapAdmissionRefusedLocked(recipient); refused || tm.bootstrapAdmitting != "" ||
+	if refused := tm.bootstrapAdmissionRefusedLocked(recipient); refused != "" || tm.bootstrapAdmitting != "" ||
 		tm.cloneHoldReleasing == recipient || tm.predecessorCloneHoldSweep {
 		tm.mu.Unlock()
-		if refused {
-			tm.noteBootstrapRefused(recipient, source)
+		if refused != "" {
+			tm.noteBootstrapRefused(recipient, source, refused)
 		}
 		return false
 	}
@@ -7315,8 +7348,8 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 	}
 	tm.clearCloneUnsealWait(recipient)
 	recloneOwner, why := tm.claimBootstrap(recipient, source, request)
-	if why == bootstrapRefusedRestoreHold {
-		tm.noteBootstrapRefused(recipient, source)
+	if why == bootstrapRefusedRestoreHold || why == bootstrapRefusedInitRestore {
+		tm.noteBootstrapRefused(recipient, source, why)
 		return false
 	}
 	if why == bootstrapRefusedRequestGone {
@@ -8937,18 +8970,33 @@ func (tm *TopologyManager) executeRecovery(ctx context.Context, oldPrimaryIdx, n
 	tm.logger.Info("old primary recovery complete", "site", oldPrimary.name, "source", newPrimaryHost)
 }
 
-// bootstrapAdmissionRefusedLocked reports whether a clone into recipient
-// must not start: an in-place restore froze the topology, or queued the
-// recipient in an Armed (the restore runs) or Held (the primary is no
-// trusted donor) queue. A Draining site's clone is the reclone that takes
-// it over. Caller holds tm.mu.
-func (tm *TopologyManager) bootstrapAdmissionRefusedLocked(recipient string) bool {
-	return tm.topologyFrozen || slices.Contains(tm.restoreRecloneBlocked, recipient)
+// bootstrapAdmissionRefusedLocked says why a clone into recipient must not
+// start, "" when it may: an in-place restore froze the topology, or queued
+// the recipient in an Armed (the restore runs) or Held (the primary is no
+// trusted donor) queue; or the group's initFromBackup restore has not
+// succeeded, so the seed holds part of a load, or settings and a redo log
+// that are not back. A Draining site's clone is the reclone that takes it
+// over. Caller holds tm.mu.
+func (tm *TopologyManager) bootstrapAdmissionRefusedLocked(recipient string) string {
+	switch {
+	case tm.topologyFrozen || slices.Contains(tm.restoreRecloneBlocked, recipient):
+		return bootstrapRefusedRestoreHold
+	case tm.autoBootstrapSuppressed:
+		return bootstrapRefusedInitRestore
+	}
+	return ""
 }
 
-// noteBootstrapRefused logs a refused clone once per site and surfaces it
-// to the runner, which emits a BootstrapRefusedRestoreHold Event.
-func (tm *TopologyManager) noteBootstrapRefused(recipient, source string) {
+// noteBootstrapRefused logs a refused clone. One an in-place restore refused
+// is logged once per site and surfaced to the runner, which emits a
+// BootstrapRefusedRestoreHold Event.
+func (tm *TopologyManager) noteBootstrapRefused(recipient, source, why string) {
+	if why == bootstrapRefusedInitRestore {
+		// Only a request that raced the start of the restore gets here:
+		// checkReclone defers, and the automatic clones are not planned.
+		tm.logger.Warn("bootstrap refused: the initFromBackup restore has not succeeded", "recipient", recipient, "source", source)
+		return
+	}
 	tm.mu.Lock()
 	first := tm.bootstrapRefusedSite != recipient
 	tm.bootstrapRefusedSite = recipient
@@ -9367,6 +9415,11 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 
 	if tm.isTopologyFrozen() {
 		tm.logger.Info("reclone request deferred, in-place restore in progress", "site", site)
+		return false
+	}
+
+	if tm.isAutoBootstrapSuppressed() {
+		tm.logger.Info("reclone request deferred, the initFromBackup restore has not succeeded", "site", site)
 		return false
 	}
 

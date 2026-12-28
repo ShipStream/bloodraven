@@ -377,7 +377,6 @@ func recloneTailHarness(t *testing.T, tail *sidecarTail, announced *[]string) *t
 	dc2 := &mockMySQL{readOnly: true, gtidExecuted: gtid,
 		replicaStatus: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "mysql-dc1"}}
 	h := newRecloneHarness(t, dc1, dc2)
-	h.tm.SetAutoBootstrapSuppressed(true)
 	h.tm.ArchiveTail = tail
 	h.tm.SetRecloneTailStepRunnerForSim(func(step func()) { step() })
 	h.tm.ArchiveTailNotArchivedCallback = func(site, reason string) { *announced = append(*announced, site+": "+reason) }
@@ -531,7 +530,6 @@ func TestReclone_OperatorRestartMidWaitStartsOver(t *testing.T) {
 	// The replacement process over the same servers.
 	h2 := newRecloneHarness(t, h.dc1MySQL, h.dc2MySQL)
 	h2.clock.Set(h.clock.Now())
-	h2.tm.SetAutoBootstrapSuppressed(true)
 	var announced2 []string
 	// The first process's rotation opened binlog.000002, which the sidecar
 	// has seen; the new process's rotation opens binlog.000003.
@@ -563,7 +561,6 @@ func TestReclone_WithoutPITRClonesAtOnce(t *testing.T) {
 	dc2 := &mockMySQL{readOnly: true, gtidExecuted: gtid,
 		replicaStatus: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "mysql-dc1"}}
 	h := newRecloneHarness(t, dc1, dc2)
-	h.tm.SetAutoBootstrapSuppressed(true)
 	tail := &sidecarTail{pitrOff: true} // PITR not enabled for the group
 	h.tm.ArchiveTail = tail
 	h.pollN(2)
@@ -624,7 +621,6 @@ func TestReclone_HungRecipientDoesNotSlowThePollLoop(t *testing.T) {
 		dc2 := &mockMySQL{readOnly: true, gtidExecuted: gtid,
 			replicaStatus: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "mysql-dc1"}}
 		h := newRecloneHarness(t, dc1, dc2)
-		h.tm.SetAutoBootstrapSuppressed(true)
 		h.pollN(2)
 		return h
 	}

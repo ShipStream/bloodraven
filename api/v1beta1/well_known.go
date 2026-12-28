@@ -458,6 +458,16 @@ const (
 	// Value: the MysqlBackup's metadata.uid.
 	// Stability: Internal (may change).
 	RestoreBackupUIDAnnotation = "bloodraven.shipstream.io/restore-backup-uid"
+
+	// RestoreTargetServerUUIDAnnotation records the MySQL server a bootstrap
+	// restore Job was created to load. The restore succeeds only while the
+	// target site still runs that server.
+	//
+	// On: bootstrap restore Jobs.
+	// Writer: operator.
+	// Value: the target's @@server_uuid.
+	// Stability: Internal (may change).
+	RestoreTargetServerUUIDAnnotation = "bloodraven.shipstream.io/restore-target-server-uuid"
 )
 
 // Keys: Finalizers.

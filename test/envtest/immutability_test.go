@@ -262,6 +262,9 @@ func TestE6_TransitionRules(t *testing.T) {
 		{"initFromBackup loadOptions skipBinlog", e6FG(e6WithInit), e6OnFG(func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.InitFromBackup.LoadOptions.SkipBinlog = new(false)
 		}), initFixed},
+		{"initFromBackup loadOptions deferTableIndexes", e6FG(e6WithInit), e6OnFG(func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.InitFromBackup.LoadOptions.DeferTableIndexes = v1beta1.DeferTableIndexesFulltext
+		}), initFixed},
 		{"initFromBackup loadOptions excludeSchemas", e6FG(e6WithInit), e6OnFG(func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.InitFromBackup.LoadOptions.ExcludeSchemas = nil
 		}), initFixed},

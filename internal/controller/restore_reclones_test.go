@@ -848,8 +848,7 @@ func TestTopologyManager_RecloneOwnerReachesCompletionCallback(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tm, _, _ := newTestTopologyManagerWithBootstrap(&mockMySQL{readOnly: false}, &mockMySQL{readOnly: true})
-			tm.autoBootstrapSuppressed = true
-			pollN(tm, 2)
+			pollNoAutoClone(tm, 2)
 			done := make(chan RecloneOutcome, 1)
 			tm.RecloneCompleteCallback = func(_ context.Context, site string, outcome RecloneOutcome) error {
 				if site == "dc2" {

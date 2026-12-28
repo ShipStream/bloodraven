@@ -103,14 +103,18 @@ func configuredDirtyPageSettings(fg *v1beta1.MysqlFailoverGroup, site string) (m
 }
 
 // effectiveMySQLOption returns the key and value MySQL applies for opt from
-// the merged settings: loose-<opt> when present (it sorts after <opt> in the
-// rendered my.cnf, and the last occurrence wins), else <opt>.
+// the merged settings: the last of <opt> and loose-<opt> in the rendered
+// my.cnf, whose lines are sorted. That is the loose one for the innodb
+// options, and the plain one for an option after "l".
 func effectiveMySQLOption(settings map[string]string, opt string) (string, string, bool) {
-	if v, ok := settings["loose-"+opt]; ok {
-		return "loose-" + opt, v, true
+	first, last := opt, "loose-"+opt
+	if first > last {
+		first, last = last, first
 	}
-	if v, ok := settings[opt]; ok {
-		return opt, v, true
+	for _, key := range []string{last, first} {
+		if v, ok := settings[key]; ok {
+			return key, v, true
+		}
 	}
 	return "", "", false
 }

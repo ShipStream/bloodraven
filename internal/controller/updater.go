@@ -194,6 +194,12 @@ type UpdateTarget struct {
 	// the update was planned, which can be minutes older after follower
 	// rollouts. Production always sets it; nil skips the live check.
 	HandoffBlocked func() error
+	// RestoreUnfinished is true on the active site while the group's
+	// initFromBackup restore has not succeeded. The site is the seed: its
+	// followers, if any, are updated, and it is neither handed off (which
+	// would promote a copy of an uncertified load) nor rolled. Its drift
+	// stays.
+	RestoreUnfinished bool
 	// KeyringRollBlocked, when set, reports why the site's pod must not be
 	// replaced now: its memory-backed keyring holds keys the new pod would
 	// not get (SiteKeyringRollRefusal). It is asked live before a follower
@@ -249,6 +255,10 @@ type UpdateTarget struct {
 // reads of the group, its Deployment, its pods and an escrow Secret, and
 // the sidecar's keyring status.
 const keyringRollProbeTimeout = 10 * time.Second
+
+// restoreSeedHeldLog says that the active site's update waits for the group's
+// initFromBackup restore.
+const restoreSeedHeldLog = "ordered update: holding the active site; its initFromBackup restore has not succeeded"
 
 // KeyringRollHeldError reports that the ordered update did not roll sites
 // because replacing their pods now would lose keyring keys that only the
@@ -617,6 +627,11 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 	}
 
 	if !active.Drifted {
+		u.setPhase(UpdatePhaseNone)
+		return processed, heldError(held, cloneHeld)
+	}
+	if active.RestoreUnfinished {
+		u.logger.Info(restoreSeedHeldLog, "active", active.Name, "driftSites", []string{active.Name})
 		u.setPhase(UpdatePhaseNone)
 		return processed, heldError(held, cloneHeld)
 	}

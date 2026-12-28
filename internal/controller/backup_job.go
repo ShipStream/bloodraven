@@ -1038,6 +1038,23 @@ func marshalDumpGtidBaselineLoadOptions(l *v1beta1.LoadOptions) (string, error) 
 	return string(b), nil
 }
 
+// deferIndexesByDefault returns a copy of l, never nil, that builds every
+// secondary index after the table data unless l says otherwise. It leaves
+// loadIndexes=false alone: util.loadDump() never builds an index it
+// deferred there, so All would drop every secondary index. Do not use it
+// for a per-schema restore of a live primary, where the late index builds
+// would stall replication and the other schemas.
+func deferIndexesByDefault(l *v1beta1.LoadOptions) *v1beta1.LoadOptions {
+	out := l.DeepCopy()
+	if out == nil {
+		out = &v1beta1.LoadOptions{}
+	}
+	if out.DeferTableIndexes == "" && (out.LoadIndexes == nil || *out.LoadIndexes) {
+		out.DeferTableIndexes = v1beta1.DeferTableIndexesAll
+	}
+	return out
+}
+
 // marshalLoadOptions serializes LoadOptions into the shape expected by
 // mysqlsh util.loadDump().
 func marshalLoadOptions(l *v1beta1.LoadOptions) (string, error) {
@@ -1053,6 +1070,10 @@ func marshalLoadOptions(l *v1beta1.LoadOptions) (string, error) {
 	}
 	if l.LoadIndexes != nil {
 		opts["loadIndexes"] = *l.LoadIndexes
+	}
+	if l.DeferTableIndexes != "" {
+		// util.loadDump() spells the values "all" and "fulltext".
+		opts["deferTableIndexes"] = strings.ToLower(string(l.DeferTableIndexes))
 	}
 	if len(l.IncludeSchemas) > 0 {
 		opts["includeSchemas"] = l.IncludeSchemas

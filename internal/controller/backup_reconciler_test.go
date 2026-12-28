@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -454,6 +455,40 @@ func TestMarshalLoadOptions_AllFields(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("want %s in output, got %q", want, got)
 		}
+	}
+}
+
+// deferTableIndexes is written only when it is set, and the default sets it
+// only where loadIndexes builds the deferred indexes.
+func TestMarshalLoadOptions_DeferTableIndexes(t *testing.T) {
+	tr, f := true, false
+	for _, tc := range []struct {
+		name               string
+		in                 *v1beta1.LoadOptions
+		plain, withDefault string
+	}{
+		{name: "nil", plain: `{}`, withDefault: `{"deferTableIndexes":"all"}`},
+		{name: "empty", in: &v1beta1.LoadOptions{}, plain: `{}`, withDefault: `{"deferTableIndexes":"all"}`},
+		{name: "loadIndexes true", in: &v1beta1.LoadOptions{LoadIndexes: &tr, Threads: 2}, plain: `{"loadIndexes":true,"threads":2}`,
+			withDefault: `{"deferTableIndexes":"all","loadIndexes":true,"threads":2}`},
+		{name: "loadIndexes false", in: &v1beta1.LoadOptions{LoadIndexes: &f}, plain: `{"loadIndexes":false}`, withDefault: `{"loadIndexes":false}`},
+		{name: "explicit Fulltext", in: &v1beta1.LoadOptions{DeferTableIndexes: v1beta1.DeferTableIndexesFulltext}, plain: `{"deferTableIndexes":"fulltext"}`,
+			withDefault: `{"deferTableIndexes":"fulltext"}`},
+		{name: "explicit All", in: &v1beta1.LoadOptions{DeferTableIndexes: v1beta1.DeferTableIndexesAll}, plain: `{"deferTableIndexes":"all"}`,
+			withDefault: `{"deferTableIndexes":"all"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := tc.in.DeepCopy()
+			if got, err := marshalLoadOptions(tc.in); err != nil || got != tc.plain {
+				t.Errorf("plain: got %q err %v, want %q", got, err, tc.plain)
+			}
+			if got, err := marshalLoadOptions(deferIndexesByDefault(tc.in)); err != nil || got != tc.withDefault {
+				t.Errorf("default: got %q err %v, want %q", got, err, tc.withDefault)
+			}
+			if !reflect.DeepEqual(before, tc.in) {
+				t.Errorf("the input changed: %+v", tc.in)
+			}
+		})
 	}
 }
 

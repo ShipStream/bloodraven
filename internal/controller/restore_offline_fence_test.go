@@ -490,10 +490,10 @@ func TestFullRestore_ReappliedAfterCancelGetsItsOwnFence(t *testing.T) {
 			stepFullRestore(t, r, c, fg) // new run -> Preflight
 			if tc.releaseFails {
 				stepFullRestore(t, r, c, fg)
-				// The primary is unreachable, so the new run waits in
-				// Preflight; the cancelled run's record is not taken over.
-				if st := fg.Status.RestoreInPlace; st.Phase != v1beta1.RestoreInPlacePreflight {
-					t.Fatalf("status = %+v, want Preflight waiting while the cancelled run's fence is unreleased", st)
+				// The primary is unreachable, so the new run does not start
+				// yet; the cancelled run's record is not taken over.
+				if st := fg.Status.RestoreInPlace; st.Phase != v1beta1.RestoreInPlaceFailed || !strings.Contains(st.Message, "cancelled") {
+					t.Fatalf("status = %+v, want the cancelled run's while its fence is unreleased", st)
 				}
 				if q := fg.Status.RestoreOfflineFence; q == nil || !q.SessionsEvicted {
 					t.Fatalf("fence record = %+v, want the cancelled run's record kept until it is released", q)
