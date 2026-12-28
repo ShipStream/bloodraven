@@ -294,6 +294,7 @@ func (s *annotationFailoverStateRecorder) RecordLastWriter(ctx context.Context, 
 		return s.record(ctx, rec, &w)
 	}
 	var lastErr error
+	unknown := false // an earlier try may have landed
 	for attempt := 0; attempt < failoverStateConflictRetries; attempt++ {
 		var cur v1beta1.MysqlFailoverGroup
 		if err := s.reader.Get(ctx, s.nn, &cur); err != nil {
@@ -303,19 +304,34 @@ func (s *annotationFailoverStateRecorder) RecordLastWriter(ctx context.Context, 
 			return fmt.Errorf("%w: %s has UID %s, the record is of UID %s", errFailoverGroupReplaced, s.nn, cur.UID, s.uid), nil
 		}
 		stored, ok := cur.GetAnnotations()[v1beta1.LastWriterAnnotation]
-		if !w.accepts(stored, ok) {
+		if w.Request != "" && w.Value != "" && stored == w.Value {
+			return nil, nil // an earlier try landed
+		}
+		if w.Value != "" && !w.accepts(stored, ok) {
 			return &foreignLastWriterError{stored: stored}, nil
+		}
+		if w.Request != "" && cur.GetAnnotations()[v1beta1.ConfirmPodGoneAnnotation] != w.Request {
+			if w.Value == "" && unknown {
+				return errors.New("the confirm-pod-gone request left the group, perhaps by a write that got no answer"), nil
+			}
+			return errConfirmPodGoneWithdrawn, nil
 		}
 		base := cur.DeepCopy()
 		ann := maps.Clone(cur.GetAnnotations())
 		if ann == nil {
 			ann = map[string]string{}
 		}
-		ann[v1beta1.LastWriterAnnotation] = w.Value
+		if w.Value != "" {
+			ann[v1beta1.LastWriterAnnotation] = w.Value
+		}
+		if w.Request != "" {
+			delete(ann, v1beta1.ConfirmPodGoneAnnotation)
+		}
 		cur.SetAnnotations(ann)
 		err := s.client.Patch(ctx, &cur, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
-		if apierrors.IsConflict(err) {
-			lastErr = err
+		if apierrors.IsConflict(err) || (w.Request != "" && err != nil && !lastWriterWriteRefused(err)) {
+			// Of a request's write the next read tells whether it landed.
+			lastErr, unknown = err, unknown || !apierrors.IsConflict(err)
 			continue
 		}
 		if err != nil {
@@ -323,13 +339,17 @@ func (s *annotationFailoverStateRecorder) RecordLastWriter(ctx context.Context, 
 		}
 		return lastWriterAdmitted(&cur, w), nil
 	}
-	return fmt.Errorf("last-writer record kept conflicting: %w", lastErr), nil
+	if unknown {
+		// Not wrapped: a conflict that came last would read as a refusal.
+		return fmt.Errorf("last-writer record: an earlier try may have written it: %v", lastErr), nil
+	}
+	return fmt.Errorf("last-writer record not written: %w", lastErr), nil
 }
 
 // lastWriterAdmitted reports whether the object the API server admitted
 // holds w as written.
 func lastWriterAdmitted(cur *v1beta1.MysqlFailoverGroup, w LastWriterWrite) error {
-	if got := cur.GetAnnotations()[v1beta1.LastWriterAnnotation]; got != w.Value {
+	if got := cur.GetAnnotations()[v1beta1.LastWriterAnnotation]; w.Value != "" && got != w.Value {
 		return fmt.Errorf("the API server admitted the write without the last-writer record as written: it holds %q", got)
 	}
 	return nil

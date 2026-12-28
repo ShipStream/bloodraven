@@ -93,6 +93,7 @@ Currently automated (every `runner.Register` entry in `internal/playground/scena
 - `77-pitr-archive-store-init-failure` ([§77](#77-pitr-archive-store-init-failure); full profile; encrypted PITR enabled while RustFS is scaled to 0: the ordered update finishes, every pod stays Ready, nothing fails over, and the group reports `PITRArchiveReady=False/ArchiveStoreInitFailed`; once RustFS is back the same pods create the archive and archive a sealed binlog as BRV1, issue #214 item 5)
 - `79-expanded-replica-claim-loss` ([§79](#79-expanded-replica-claim-loss); full profile; an auxiliary group adopts claims an administrator expanded earlier, the replica's `storage.size` is raised to match, and after the replica claim is lost the replacement is created at that size and recloned with a payload larger than the original request, while the same operator process keeps reconciling another group, #302)
 - `84-operator-outage-self-fenced-primary-reasserted` ([§84](#84-operator-outage-self-fenced-primary-reasserted); release profile; #391: an auxiliary group with no failover record and a follower whose sidecar cannot start loses the operator for longer than the sidecar lease, its primary fences itself, and the returning operator re-asserts the same pod within 30s (`podCheck=samePod`), also when it is restarted right after it wrote the NO PRIMARY status; never two writable sites, no acknowledged write lost)
+- `86-primary-pod-replaced-while-peer-down` ([§86](#86-primary-pod-replaced-while-peer-down); release profile; #417, #423: with the other site of an auxiliary group at 0, a primary's pod that shuts down cleanly is replaced and the replacement gets writes without the 15m failover cooldown, also when the operator is killed right after; after a force-delete the replacement stays read-only until `confirm-pod-gone`)
 
 Scenarios `32`–`36`, `38` and `39` (seven scenarios) are **full-profile-only** by allowlist omission — none are in the `smoke` or `release` subsets — until they accumulate broader repeated live-pass history with no destructive leakage. Scenario `37` is not among them: #206 replaced it with `37-pitr-planned-failback-no-reclone`, which is in the `release` profile and has no live-pass history yet. As of 2026-07-11 the seven full-only scenarios and the retired original scenario 37 (`37-pitr-archive-handoff-across-failover`) had passed on the k3d playground; scenarios `34`, `35`, `36`, and `38` also passed post-review reruns with the final code. Those passes belong to the retired scenario 37, not to its replacement. Scenario `36` needed three diagnosed-and-fixed failed attempts first (see §36's "Actual live result"). The seven remain full-profile-only while this new, high-risk coverage matures. Scenarios `36`, `37`, `68`, `69` and `70` additionally run `ResetBeforeRunAll` because they exercise backup/PITR/restore-in-place state that can leak into later scenarios if cleanup is interrupted.
 
@@ -2071,3 +2072,30 @@ A failure names the claim's last event. A helper pod evicted by the taint shows 
 **What it does not cover**: a different pod of the primary's site (a replacement while the old pod may still write), which waits for the pods the operator has not heard to be bounded (`podCheck=ghostFree`, or never while a sidecar without the operator lease may run); the component tests cover it.
 
 **Status**: needs the operator's re-assert of an observed site (issue #391) to pass; not run on a cluster yet. Expected runtime about 6 to 8 minutes, unmeasured.
+
+### 86. The Primary's Pod Is Replaced While the Other Site Is Down {#86-primary-pod-replaced-while-peer-down}
+**Category**: Failover, fence gate (#417, #423) | **Risk**: Medium | **Automated**: `86-primary-pod-replaced-while-peer-down` (release profile)
+
+**Hypothesis**: Another pod of the last primary's site gets writes once the old pod is proven stopped, and not before. The old pod's own shutdown report proves it, is stored, and needs no failover cooldown. Without a report and without another site's sidecar nothing proves it, and the group stays read-only until an administrator confirms.
+
+**Setup**: A healthy baseline. The scenario creates an auxiliary two-site group, `s86-replaced`, as [§84](#84-operator-outage-self-fenced-primary-reasserted) does, with `failoverCooldown: 15m`, longer than any wait below. A row is committed on `one` in every step.
+
+**Injection**:
+
+1. `two` is scaled to 0.
+2. The pod of `one` is deleted with its own grace period.
+3. The same again, and the operator is force-deleted as soon as the old pod is gone. The sidecar leaves only after the operator has stored and acknowledged its report.
+4. The pod of `one` is force-deleted. The API server drops it at once, so no listing shows it as ending and its report does not count, as for a pod on a lost node.
+5. After 100 seconds the scenario writes the annotation that `kubectl bloodraven confirm-pod-gone` writes.
+6. `two` is scaled back to 1.
+
+**Verify**:
+
+- After step 2 the operator logs `last primary pod: the pod has ended; its mysqld cannot start again` for the old pod, and the replacement takes writes within 150 seconds. After step 3, within 180 seconds of the new operator being Available.
+- After step 4 the replacement stays read-only for 100 seconds, and the Event `LastPrimaryPodUnproven` names the old pod and the command.
+- After step 5 the replacement takes writes within 120 seconds, the Event `PodConfirmedGone` is there and the annotation is gone.
+- After step 6 the group is healthy, and both sites hold all four rows.
+
+**Before the fix**: After step 2 the replacement stayed read-only for the rest of the cooldown, and after step 3 for good. After step 4 nothing could end the wait but the other site.
+
+**Cleanup**: Scales the operator back to 1 if a step left it at 0, and deletes the auxiliary group with its pods and claims.

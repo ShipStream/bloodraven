@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -81,9 +82,12 @@ const (
 )
 
 // maxEndedPods bounds fenceGate.ended, maxWriterPods the entries of the
-// writer set (more collapse into ""), and maxExcludedWriters the names the
-// record keeps of pods it no longer holds.
+// writer set (more collapse into ""), maxExcludedWriters the names the
+// record keeps of pods it no longer holds, and maxConfirmedPods the other pods
+// it holds an administrator's word about: more than the fence failures status
+// keeps and the candidates of attempts together, which one statement may cover.
 const (
+	maxConfirmedPods   = 48
 	maxEndedPods       = 256
 	maxWriterPods      = 8
 	maxExcludedWriters = 8
@@ -119,10 +123,10 @@ type lastWriter struct {
 	foreign bool
 }
 
-// writerAttempt is a write of the record: its value, and what that says
-// (writerContentKey).
+// writerAttempt is a write of the record: its value, what that says
+// (writerContentKey), and the confirm-pod-gone request it serves.
 type writerAttempt struct {
-	value, content string
+	value, content, request string
 	// unknown: the outcome of a write of it is not known. Until then a
 	// refusal of the API server says that it is stored nowhere.
 	unknown bool
@@ -141,6 +145,15 @@ type lastWriterJSON struct {
 	Site       string                  `json:"site"`
 	Pods       []lastWriterPodJSON     `json:"pods"`
 	Excluded   []string                `json:"excluded,omitempty"`
+	// Confirmed are the other pods an administrator said have stopped: the
+	// candidate of an attempt, or one that failed to fence.
+	Confirmed []lastWriterConfirmedJSON `json:"confirmed,omitempty"`
+}
+
+type lastWriterConfirmedJSON struct {
+	Site string    `json:"site"`
+	Pod  string    `json:"pod"`
+	At   time.Time `json:"at"`
 }
 
 type lastWriterFailoverJSON struct {
@@ -169,6 +182,9 @@ func (j lastWriterJSON) event() FailoverRecord {
 }
 
 func (j lastWriterJSON) ended(site, pod string) bool {
+	if j.confirmed(site, pod) {
+		return true
+	}
 	if j.Site != site {
 		return false
 	}
@@ -178,6 +194,26 @@ func (j lastWriterJSON) ended(site, pod string) bool {
 		}
 	}
 	return false
+}
+
+func (j lastWriterJSON) confirmed(site, pod string) bool {
+	return slices.ContainsFunc(j.Confirmed, func(c lastWriterConfirmedJSON) bool { return c.Site == site && c.Pod == pod })
+}
+
+// setConfirmed keeps the latest maxConfirmedPods of ends in j, without the
+// pods of the writer set, whose entries say it themselves. Excluded does not:
+// it says only that a pod left the set.
+func (j *lastWriterJSON) setConfirmed(ends []lastWriterConfirmedJSON) {
+	ends = slices.DeleteFunc(slices.Clone(ends), func(c lastWriterConfirmedJSON) bool {
+		return c.Site == j.Site && slices.ContainsFunc(j.Pods, func(p lastWriterPodJSON) bool { return p.Pod == c.Pod })
+	})
+	slices.SortFunc(ends, func(a, b lastWriterConfirmedJSON) int {
+		return cmp.Or(a.At.Compare(b.At), strings.Compare(a.Site, b.Site), strings.Compare(a.Pod, b.Pod))
+	})
+	if n := len(ends) - maxConfirmedPods; n > 0 {
+		ends = ends[n:]
+	}
+	j.Confirmed = append([]lastWriterConfirmedJSON(nil), ends...)
 }
 
 // decodeLastWriter reads a LastWriterAnnotation value.
@@ -195,9 +231,13 @@ func decodeLastWriter(raw string) (lastWriterJSON, error) {
 
 // LastWriterWrite is one write of the last-writer record: Value replaces the
 // stored value when that is one of Accept or absent.
+// With Request set, the write serves that confirm-pod-gone request: it is made
+// only while the group holds the request, and takes it off the group. Value ""
+// leaves the record alone then.
 type LastWriterWrite struct {
-	Value  string
-	Accept []string
+	Value   string
+	Accept  []string
+	Request string
 }
 
 // LastWriterRecorder is a FailoverStateRecorder that also stores the
@@ -302,10 +342,14 @@ func (tm *TopologyManager) noteEndedLocked(site, pod, reason string, at time.Tim
 }
 
 // endedNeededLocked reports whether a decision rests on k having ended: it
-// is in the writer set, or the candidate pod of an unresolved attempt.
+// is in the writer set, the candidate pod of an unresolved attempt, a pod a
+// promotion that was never recorded sent its clears to, one heard after an
+// administrator said that it has stopped, or one that failed to fence.
 func (tm *TopologyManager) endedNeededLocked(k podKey) bool {
+	g, noted := tm.fence.unrecorded[k.site]
 	return (tm.fence.writer.site == k.site && slices.Contains(tm.fence.writer.pods, k.pod)) ||
-		slices.Contains(tm.fence.attemptCandidatePods[k.site], k.pod)
+		slices.Contains(tm.fence.attemptCandidatePods[k.site], k.pod) || (noted && !g.out && g.pod == k.pod) ||
+		slices.Contains(tm.heardSinceGoneLocked(k.site, ""), k.pod) || tm.fenceFailedLocked(k)
 }
 
 // voidEndedLocked forgets that pod of site has ended: it was heard again.
@@ -727,6 +771,11 @@ func (tm *TopologyManager) writersExcludedLocked(site, p string, lastSite, lastP
 	if name, may := tm.unrecordedGrantLocked(site, now); may && !slices.Contains(pods, name) {
 		pods = append(pods, name)
 	}
+	for _, name := range tm.heardSinceGoneLocked(site, p) {
+		if !slices.Contains(pods, name) {
+			pods = append(pods, name)
+		}
+	}
 	if len(pods) == 0 {
 		return writerVerdict{ok: true}
 	}
@@ -819,6 +868,9 @@ func (tm *TopologyManager) writersEndedLocked(site, p string) bool {
 			return false
 		}
 	}
+	if len(tm.heardSinceGoneLocked(site, p)) > 0 {
+		return false
+	}
 	g, ok := tm.fence.unrecorded[site]
 	return !ok || g.out || (g.pod != "" && (g.pod == p || tm.endedLocked(site, g.pod)))
 }
@@ -889,6 +941,7 @@ func (tm *TopologyManager) observeWriterLocked(site, pod string, event FailoverR
 		g.out, g.taken = true, true
 		tm.fence.unrecorded[site] = g
 	}
+	tm.fence.podsGone = nil
 	if w.site != site {
 		w.site, w.pods, w.excluded = site, []string{pod}, nil
 	}
@@ -942,10 +995,20 @@ func (tm *TopologyManager) excludeWriterLocked(pod string) {
 	if pod == "" || slices.Contains(w.excluded, pod) || !tm.stoppedLocked(w.site, pod) {
 		return
 	}
-	w.excluded = append(w.excluded, pod)
-	if n := len(w.excluded) - maxExcludedWriters; n > 0 {
-		w.excluded = append([]string(nil), w.excluded[n:]...)
+	w.excluded = appendExcluded(w.excluded, pod)
+}
+
+// appendExcluded adds pod to excluded, unless it is unknown or there already,
+// and keeps the latest maxExcludedWriters.
+func appendExcluded(excluded []string, pod string) []string {
+	if pod == "" || slices.Contains(excluded, pod) {
+		return excluded
 	}
+	excluded = append(slices.Clone(excluded), pod)
+	if n := len(excluded) - maxExcludedWriters; n > 0 {
+		excluded = append([]string(nil), excluded[n:]...)
+	}
+	return excluded
 }
 
 // advanceEvent moves the set to the failover event, and never back: a manager
@@ -977,7 +1040,20 @@ func (tm *TopologyManager) writerContentLocked(event FailoverRecord) lastWriterJ
 		}
 		j.Pods = append(j.Pods, p)
 	}
+	j.setConfirmed(tm.confirmedEndsLocked())
 	return j
+}
+
+// confirmedEndsLocked is every pod an administrator said has stopped. Callers
+// hold tm.fence.mu.
+func (tm *TopologyManager) confirmedEndsLocked() []lastWriterConfirmedJSON {
+	var out []lastWriterConfirmedJSON
+	for k, e := range tm.fence.ended {
+		if e.reason == endedConfirmed {
+			out = append(out, lastWriterConfirmedJSON{Site: k.site, Pod: k.pod, At: e.at.UTC().Truncate(time.Second)})
+		}
+	}
+	return out
 }
 
 // writerContentKey is what j says, whoever wrote it and when.
@@ -1004,13 +1080,21 @@ func (tm *TopologyManager) writerDirtyLocked() bool {
 	}
 	want := tm.writerContentLocked(w.event)
 	if w.stored == "" {
-		if len(want.Pods) != 1 || want.Pods[0].Ended != nil {
+		for _, g := range tm.fence.unrecorded {
+			if g.pod == "" && !g.out {
+				// A confirmation about it names the record's generation
+				// (confirmPodGoneRequest).
+				return true
+			}
+		}
+		if len(want.Pods) != 1 || want.Pods[0].Ended != nil || len(want.Confirmed) > 0 {
 			return true
 		}
 		return want.Pods[0].Pod == "" && tm.fence.sqlIdentified[w.site]
 	}
 	have, err := decodeLastWriter(w.stored)
 	if err != nil || have.GroupUID != want.GroupUID || have.Site != want.Site || !slices.Equal(have.Excluded, want.Excluded) ||
+		!slices.EqualFunc(have.Confirmed, want.Confirmed, func(a, b lastWriterConfirmedJSON) bool { return a.Site == b.Site && a.Pod == b.Pod }) ||
 		compareFailoverRecords(want.event(), have.event()) > 0 {
 		return true
 	}
@@ -1031,13 +1115,24 @@ func (tm *TopologyManager) beginWriterWriteLocked(rec FailoverRecord) (LastWrite
 	if !rec.IsZero() {
 		w.advanceEvent(rec)
 	}
-	j := tm.writerContentLocked(w.event)
-	a := writerAttempt{content: writerContentKey(j)}
-	out := LastWriterWrite{Accept: []string{w.stored}}
+	return tm.beginWriterContentLocked(tm.writerContentLocked(w.event), "")
+}
+
+// beginWriterContentLocked is beginWriterWriteLocked for what j says, and for
+// the confirm-pod-gone request it serves ("" for none). Only a write for the
+// same request is sent again under its value: that value on the group says
+// that this very request was taken off it.
+func (tm *TopologyManager) beginWriterContentLocked(j lastWriterJSON, request string) (LastWriterWrite, bool) {
+	w := &tm.fence.writer
+	if w.foreign {
+		return LastWriterWrite{}, false
+	}
+	a := writerAttempt{content: writerContentKey(j), request: request}
+	out := LastWriterWrite{Accept: []string{w.stored}, Request: request}
 	kept := make([]writerAttempt, 0, len(w.attempted)+1)
 	for _, old := range w.attempted {
 		out.Accept = append(out.Accept, old.value)
-		if old.content == a.content {
+		if old.content == a.content && old.request == a.request {
 			a.value, a.unknown = old.value, old.unknown
 			continue
 		}
@@ -1092,7 +1187,7 @@ func (tm *TopologyManager) endWriterWriteLocked(write LastWriterWrite, err error
 // record outright, so that nothing of it is stored or can land later.
 func lastWriterWriteRefused(err error) bool {
 	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsNotFound(err) || apierrors.IsBadRequest(err) ||
-		apierrors.IsConflict(err) || errors.Is(err, errFailoverGroupReplaced)
+		apierrors.IsConflict(err) || errors.Is(err, errFailoverGroupReplaced) || errors.Is(err, errConfirmPodGoneWithdrawn)
 }
 
 // flushLastWriter stores the writer set when its durable copy differs. nil
@@ -1190,19 +1285,25 @@ func (tm *TopologyManager) writeLastWriter(ctx context.Context, rec FailoverReco
 		return nil, tm.failoverState.RecordFailoverState(ctx, rec)
 	}
 	writerErr, recErr = recorder.RecordLastWriter(ctx, rec, w)
-	h.fence.mu.Lock()
-	h.endWriterWriteLocked(w, writerErr)
-	foreign := h.fence.writer.foreign
-	h.fence.mu.Unlock()
-	if errors.Is(writerErr, errLastWriterForeign) && foreign {
-		h.logger.Error("last-writer record refused: another process wrote it; the manager is started again from the group", "fg", h.cfg.Name)
-		h.mu.Lock()
-		if h.rehydrationRequested == "" {
-			h.rehydrationRequested = "the stored last-writer record was written by another process"
-		}
-		h.mu.Unlock()
-	}
+	h.noteWriterWrite(w, writerErr)
 	return writerErr, recErr
+}
+
+// noteWriterWrite takes the outcome of a write of the record. Called on the
+// manager that holds the gate.
+func (tm *TopologyManager) noteWriterWrite(w LastWriterWrite, err error) {
+	tm.fence.mu.Lock()
+	tm.endWriterWriteLocked(w, err)
+	foreign := tm.fence.writer.foreign
+	tm.fence.mu.Unlock()
+	if errors.Is(err, errLastWriterForeign) && foreign {
+		tm.logger.Error("last-writer record refused: another process wrote it; the manager is started again from the group", "fg", tm.cfg.Name)
+		tm.mu.Lock()
+		if tm.rehydrationRequested == "" {
+			tm.rehydrationRequested = "the stored last-writer record was written by another process"
+		}
+		tm.mu.Unlock()
+	}
 }
 
 // writerAhead makes pod of site the only entry of the writer set, durably,
@@ -1345,6 +1446,7 @@ func (tm *TopologyManager) settleLastWriter(ctx context.Context) {
 	tm.expireWritersLocked(tm.clock.Now())
 	tm.fence.mu.Unlock()
 	tm.serveWriterWake(ctx)
+	tm.noteUnprovenWriters()
 }
 
 // carryLastWriter is takeWriterLocked for a manager that starts after its
@@ -1463,6 +1565,12 @@ func (tm *TopologyManager) restoreLastWriter(annotations map[string]string, uid 
 			w.pods = append(w.pods, name)
 		}
 	}
+	if raw != "" && !unreadable {
+		tm.restoreConfirmedLocked(slices.DeleteFunc(slices.Clone(j.Confirmed), func(c lastWriterConfirmedJSON) bool {
+			// Seen as the primary after it: it was wrong.
+			return c.Site == statusSite && c.Pod == statusPod && statusAt.After(c.At)
+		}), now)
+	}
 	if raw != "" && !unreadable && tm.getSite(j.Site) != nil {
 		w.generation = j.Generation
 		older := compareFailoverRecords(rec, j.event())
@@ -1515,6 +1623,26 @@ func (tm *TopologyManager) restoreLastWriter(annotations map[string]string, uid 
 		tm.logger.Warn("the last-writer record cannot be used; the last primary's pod is taken as unknown", "site", w.site, "error", err)
 	}
 	tm.logger.Info("restored the last primary's pods", "site", w.site, "pods", writerOpenText(w.pods), "source", "status")
+}
+
+// restoreConfirmedLocked takes up the other pods an administrator said have
+// stopped, whichever failover the record is from: a pod's name is never used
+// again. What status says of an earlier failure to fence is lifted with it.
+// Callers hold tm.fence.mu.
+func (tm *TopologyManager) restoreConfirmedLocked(confirmed []lastWriterConfirmedJSON, now time.Time) {
+	for _, c := range confirmed {
+		if tm.getSite(c.Site) == nil {
+			continue
+		}
+		if p := tm.fence.pods[c.Site][c.Pod]; p != nil && p.failedSeen.After(c.At) {
+			continue // it was heard after that
+		}
+		at := c.At
+		if at.After(now) {
+			at = now
+		}
+		tm.noteEndedLocked(c.Site, c.Pod, endedConfirmed, at)
+	}
 }
 
 // LastWriterForSim is the writer set: its site, its pods in name order, and

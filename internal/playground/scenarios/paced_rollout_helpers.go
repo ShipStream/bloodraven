@@ -1256,3 +1256,66 @@ func pacedWaitRollout(ctx context.Context, env *runner.Env, group, what string, 
 		}
 	}
 }
+
+// deleteAuxGroup deletes an auxiliary group and waits until it, its
+// pods and its volume claims are gone.
+func deleteAuxGroup(ctx context.Context, env *runner.Env, group string) error {
+	fg := &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Namespace: env.Namespace, Name: group}}
+	if err := env.Kube.Controller.Delete(ctx, fg, client.PropagationPolicy(metav1.DeletePropagationForeground)); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("delete group %s: %w", group, err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	last := ""
+	for {
+		var left []string
+		if _, err := env.Kube.GetMFGNamed(waitCtx, env.Namespace, group); err == nil {
+			left = append(left, "group")
+		}
+		if pods, err := env.Kube.Kubernetes.CoreV1().Pods(env.Namespace).List(waitCtx, metav1.ListOptions{
+			LabelSelector: "app.kubernetes.io/name=mysql,app.kubernetes.io/instance=" + group}); err != nil || len(pods.Items) > 0 {
+			left = append(left, "pods")
+		}
+		if pvcs, err := env.Kube.Kubernetes.CoreV1().PersistentVolumeClaims(env.Namespace).List(waitCtx, metav1.ListOptions{
+			LabelSelector: "app.kubernetes.io/instance=" + group}); err != nil || len(pvcs.Items) > 0 {
+			left = append(left, "volume claims")
+		}
+		if len(left) == 0 {
+			return nil
+		}
+		last = strings.Join(left, ", ")
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("group %s not removed (%s still present): kubectl -n %s delete mysqlfailovergroup %s, and if the operator is down also kubectl -n %s patch mysqlfailovergroup %s --type merge -p '{\"metadata\":{\"finalizers\":null}}'",
+				group, last, env.Namespace, group, env.Namespace, group)
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// waitAuxGroup polls an auxiliary group until cond holds.
+func waitAuxGroup(ctx context.Context, env *runner.Env, group, what string, timeout time.Duration, cond func(*v1beta1.MysqlFailoverGroup) (bool, string)) error {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	last := ""
+	for {
+		fg, err := env.Kube.GetMFGNamed(waitCtx, env.Namespace, group)
+		if err == nil {
+			ok, msg := cond(fg)
+			if ok {
+				return nil
+			}
+			last = msg
+		} else {
+			last = err.Error()
+		}
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("group %s: %s not reached within %s: %s", group, what, timeout, last)
+		case <-time.After(time.Second):
+		}
+	}
+}

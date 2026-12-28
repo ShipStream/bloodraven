@@ -14,7 +14,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
@@ -188,10 +190,94 @@ func TestRecordLastWriter(t *testing.T) {
 		t.Fatalf("writer %v, record %v", werr, rerr)
 	}
 	want("an older failover", "w2", "dc2")
+
+	// A write that serves a confirm-pod-gone request takes it off the group,
+	// and is made only while the group holds it.
+	request := func(v string) {
+		t.Helper()
+		var cur v1beta1.MysqlFailoverGroup
+		if err := c.Get(ctx, nn, &cur); err != nil {
+			t.Fatal(err)
+		}
+		cur.Annotations[v1beta1.ConfirmPodGoneAnnotation] = v
+		if err := c.Update(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func() string {
+		t.Helper()
+		var cur v1beta1.MysqlFailoverGroup
+		if err := c.Get(ctx, nn, &cur); err != nil {
+			t.Fatal(err)
+		}
+		return cur.Annotations[v1beta1.ConfirmPodGoneAnnotation]
+	}
+	request("q2")
+	serve := LastWriterWrite{Value: "w5", Accept: []string{"w2"}, Request: "q1"}
+	if werr, _ := rec.RecordLastWriter(ctx, FailoverRecord{}, serve); !errors.Is(werr, errConfirmPodGoneWithdrawn) {
+		t.Fatalf("a replaced request was served: %v", werr)
+	}
+	want("a replaced request", "w2", "dc2")
+	if werr, _ := rec.RecordLastWriter(ctx, FailoverRecord{}, LastWriterWrite{Request: "q1"}); !errors.Is(werr, errConfirmPodGoneWithdrawn) {
+		t.Fatalf("a replaced request was served without a record: %v", werr)
+	}
+	if werr, _ := rec.RecordLastWriter(ctx, FailoverRecord{}, LastWriterWrite{Request: "q2"}); werr != nil || held() != "" {
+		t.Fatalf("a request alone: %v, the group holds %q", werr, held())
+	}
+	want("a request alone", "w2", "dc2")
+	request("q2")
+	serve.Request = "q2"
+	if werr, _ := rec.RecordLastWriter(ctx, FailoverRecord{}, serve); werr != nil || held() != "" {
+		t.Fatalf("%v, request %q left", werr, held())
+	}
+	want("a request", "w5", "dc2")
+	// Its answer was lost, and it is tried again.
+	if werr, _ := rec.RecordLastWriter(ctx, FailoverRecord{}, serve); werr != nil {
+		t.Fatalf("the write that landed is refused: %v", werr)
+	}
 	if err := rec.RecordFailoverState(ctx, FailoverRecord{}); err != nil {
 		t.Fatal(err)
 	}
 	want("cleared", "", "")
+}
+
+// The write that only takes a request off the group landed late, after a
+// conflict: that the request is gone is no sign that it was withdrawn.
+func TestRecordLastWriter_RequestTakenOffByALateWrite(t *testing.T) {
+	// Also when the try that got no answer is the last but one: no read
+	// follows the conflict then.
+	for _, unanswered := range []int{1, failoverStateConflictRetries - 1} {
+		t.Run(fmt.Sprintf("try %d", unanswered), func(t *testing.T) { testLateWrite(t, unanswered) })
+	}
+}
+
+func testLateWrite(t *testing.T, unanswered int) {
+	ctx := context.Background()
+	fg := failoverStateFG()
+	fg.Annotations = map[string]string{v1beta1.ConfirmPodGoneAnnotation: "q"}
+	base := fake.NewClientBuilder().WithScheme(failoverStateScheme(t)).WithObjects(fg).Build()
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	patches := 0
+	c := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			conflict := apierrors.NewConflict(schema.GroupResource{}, fg.Name, errors.New("changed"))
+			if patches++; patches < unanswered {
+				return conflict
+			} else if patches == unanswered {
+				return context.DeadlineExceeded
+			}
+			// The one that got no answer lands now.
+			if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+				return err
+			}
+			return conflict
+		},
+	})
+	rec := NewAnnotationFailoverStateRecorderWithClock(c, c, nn, clock.NewFakeClock(writerBase)).(LastWriterRecorder)
+	werr, _ := rec.RecordLastWriter(ctx, FailoverRecord{}, LastWriterWrite{Request: "q"})
+	if werr == nil || lastWriterWriteRefused(werr) {
+		t.Errorf("%v, want an outcome that is not known", werr)
+	}
 }
 
 func TestObserveWriter(t *testing.T) {

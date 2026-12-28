@@ -404,6 +404,21 @@ const (
 	// recorded. The operator never resolves it automatically: compare the
 	// sets and decide which site holds the data.
 	EventFailoverAttemptDiverged = "FailoverAttemptDiverged"
+	// The site that answers cannot get the last primary's writes: another
+	// pod of it may still be writable, and no other site's sidecar can rule
+	// that out: none runs, or a sidecar of the group is from an older release.
+	// The group stays read-only until that changes, or an administrator
+	// confirms with
+	// `kubectl bloodraven confirm-pod-gone` that the pod's `mysqld` is
+	// stopped for good. At most every 5 minutes.
+	EventLastPrimaryPodUnproven = "LastPrimaryPodUnproven"
+	// An administrator's `confirm-pod-gone` was accepted and stored; the
+	// site's other pod may get the writes.
+	EventPodConfirmedGone = "PodConfirmedGone"
+	// An administrator's `confirm-pod-gone` was refused and removed; the
+	// message says why (the pod was heard again, the Kubernetes API still
+	// runs it, or no decision waits for it).
+	EventConfirmPodGoneRejected = "ConfirmPodGoneRejected"
 	// A poll adopted a single writable site that is neither the recorded
 	// failover target nor the candidate of an attempt: a promotion the
 	// operator did not make (by hand or by another tool). Nothing is
