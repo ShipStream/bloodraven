@@ -503,8 +503,16 @@ func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient my
 		return
 	}
 	if polled != nil && tm.silentThisPoll(polled) {
-		// It would only cost the poll another timeout; the record waits
-		// for the next look.
+		// It would only cost the poll another timeout. A site that
+		// answered its probe is looked at again at the next poll.
+		tm.mu.RLock()
+		answered := !polled.probeFailed
+		tm.mu.RUnlock()
+		if answered {
+			tm.cloneIdentity.mu.Lock()
+			tm.cloneIdentity.nextLook = time.Time{}
+			tm.cloneIdentity.mu.Unlock()
+		}
 		return
 	}
 	var st *mysql.CloneStatus

@@ -8,6 +8,7 @@ import (
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/state"
 )
@@ -196,5 +197,107 @@ func TestReadFailed_OwnLossReviewStaysDue(t *testing.T) {
 	f.poll(t, 2)
 	if rec := ownLossOf(f.tm, "dc2"); rec != nil {
 		t.Fatalf("dc2 own-loss record = %+v two polls after the lost read, want it reviewed and ended", rec)
+	}
+}
+
+// lostReads is a primary whose reads fail in transport when told to: the
+// lose-th call of a method since the last arm, once.
+type lostReads struct {
+	*posServer
+	calls, lose map[string]int
+}
+
+func (s *lostReads) arm(method string, nth int) {
+	s.calls, s.lose = map[string]int{}, map[string]int{method: nth}
+}
+
+func (s *lostReads) lost(method string) bool {
+	if s.calls == nil {
+		return false
+	}
+	s.calls[method]++
+	return s.calls[method] == s.lose[method]
+}
+
+func (s *lostReads) CheckReadOnly(ctx context.Context) (bool, error) {
+	if s.lost("CheckReadOnly") {
+		return false, mysqldriver.ErrInvalidConn
+	}
+	return s.posServer.CheckReadOnly(ctx)
+}
+
+func (s *lostReads) GetGtidExecuted(ctx context.Context) (string, error) {
+	if s.lost("GetGtidExecuted") {
+		return "", mysqldriver.ErrInvalidConn
+	}
+	return s.posServer.GetGtidExecuted(ctx)
+}
+
+// A read of the primary lost in source convergence skips the audit of that
+// poll, which runs at the next poll and not an interval later: it finds the
+// hole that keeps a standby from being promoted.
+func TestReadFailed_SkippedAuditStaysDue(t *testing.T) {
+	run := func(lossPoll int) (foundAt int) {
+		f := newLagFixture(t, lagPrimarySet, lagSiteSet, 5000)
+		f.tm.SetKeyringGate(&testKeyringGate{}) // holds the clone
+		primary := &lostReads{posServer: f.primary}
+		f.tm.sites[0].mysql = primary
+		for i := 1; i <= 20; i++ {
+			if i == lossPoll {
+				// The first read is the probe, the second convergence's.
+				primary.arm("CheckReadOnly", 2)
+			}
+			f.poll(time.Second)
+			if i == lossPoll && primary.calls["CheckReadOnly"] < 2 {
+				t.Fatal("setup: convergence did not confirm the primary")
+			}
+			if ownLossOf(f.tm, "dc2") != nil {
+				return i
+			}
+		}
+		return 0
+	}
+	first := run(0)
+	if first == 0 {
+		t.Fatal("setup: the audit never found the hole")
+	}
+	if got := run(first); got != first+1 {
+		t.Fatalf("hole found at poll %d with the read lost at poll %d, want the poll after", got, first)
+	}
+}
+
+// Old-primary recovery whose first read of the primary was lost compares
+// again at the next poll: after a repair, that comparison is what makes the
+// site promotable again.
+func TestReadFailed_RecoveryComparisonStaysDue(t *testing.T) {
+	// 101-105 never reached dc1; 91-100 were lost on dc2.
+	f := newLossFixture(t, lossPrimaryGTID, lossUUIDOld+":1-90:101-105", true)
+	primary := &lostReads{posServer: &posServer{lossServer: f.primary}}
+	f.tm.sites[0].mysql = primary
+	poll := func() {
+		f.tm.Poll(context.Background())
+		f.waitBootstrapEnd(t)
+	}
+	for i := 0; i < 8; i++ {
+		poll()
+	}
+	if rec := recoveryOf(f.tm, "dc2"); rec.state != v1beta1.RecoveryStateBlocked {
+		t.Fatalf("setup: recovery = %+v, want RecoveryBlocked", rec)
+	}
+	f.site.mockMySQL.mu.Lock()
+	f.site.mockMySQL.gtidExecuted = lossPrimaryGTID
+	f.site.mockMySQL.mu.Unlock()
+	f.clk.Advance(2 * recoveryRetryDelay)
+	primary.arm("GetGtidExecuted", 1)
+	poll()
+	if primary.calls["GetGtidExecuted"] != 1 {
+		t.Fatalf("the primary's set was read %d times in the poll that lost a read, want 1", primary.calls["GetGtidExecuted"])
+	}
+	if rec := recoveryOf(f.tm, "dc2"); rec.state != v1beta1.RecoveryStateBlocked {
+		t.Fatalf("setup: recovery = %+v right after the lost read, want it unchanged", rec)
+	}
+	poll()
+	if rec := recoveryOf(f.tm, "dc2"); rec.state == v1beta1.RecoveryStateBlocked {
+		t.Fatalf("recovery = %+v at the poll after the lost read, want the repaired site compared", rec)
 	}
 }

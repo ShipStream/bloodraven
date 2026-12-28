@@ -6798,9 +6798,6 @@ func (tm *TopologyManager) isFreshDeploy(ctx context.Context) bool {
 		// Every probe is bounded: this runs on the split-brain retry path, so a
 		// single stalled MySQL must not hold the poll (and every site behind it)
 		// hostage. Same discipline as detectEmptySite.
-		if tm.silentThisPoll(&tm.sites[i]) {
-			return false
-		}
 		var rs *mysql.ReplicaStatus
 		err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 			var probeErr error
@@ -7036,7 +7033,13 @@ func (tm *TopologyManager) detectAndFenceEmptyWritableSite(ctx context.Context) 
 		if site.state != state.StateWritable || site.role == state.SiteRoleReadOnly {
 			continue
 		}
-		if tm.silentThisPoll(site) {
+		tm.mu.RLock()
+		// With two writable sites a mark from an earlier read decides
+		// nothing: the verdict here picks the site that is fenced and
+		// cloned over, so it takes a read of its own.
+		silent := site.probeFailed || (site.readFailed && tm.activeSiteLocked() != "")
+		tm.mu.RUnlock()
+		if silent {
 			return "", ""
 		}
 		var rs *mysql.ReplicaStatus
@@ -8834,8 +8837,9 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 	}
 	oldGtidStr := oldSnap.GtidExecuted
 	if tm.silentThisPoll(newPrimary) {
-		// sharesHistory just read it without an answer.
-		tm.stampRecoveryBackoff(oldPrimary.name)
+		// sharesHistory just read it without an answer. The site stays due:
+		// its comparison may be what makes it promotable again, and the
+		// new primary may not live to the end of a backoff.
 		return false, true, false
 	}
 	newGtidStr, err := newPrimary.mysql.GetGtidExecuted(ctx)
