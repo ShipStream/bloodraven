@@ -764,6 +764,9 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 			if deleted, err = r.restoreJobDeleted(ctx, &job); err != nil {
 				return 0, err
 			}
+			if lost, err = r.restoreVolumeReplaced(ctx, fg, &job, targetSite); err != nil {
+				return 0, err
+			}
 		}
 		if unrecorded && deleted {
 			// Its target may be another, empty server by now.
@@ -841,6 +844,28 @@ func (r *MysqlFailoverGroupReconciler) restoreJobDeleted(ctx context.Context, jo
 		return false, fmt.Errorf("get restore job: %w", err)
 	}
 	return live.UID != job.UID || !live.DeletionTimestamp.IsZero(), nil
+}
+
+// restoreVolumeReplaced says that the data claim of site is not the one job
+// loaded, "" when it is. The operator creates a claim once and only ever grows
+// it, and the seed was up, on its claim, before job was created.
+func (r *MysqlFailoverGroupReconciler) restoreVolumeReplaced(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, job *batchv1.Job, site string) (string, error) {
+	var pvc corev1.PersistentVolumeClaim
+	key := types.NamespacedName{Namespace: fg.Namespace, Name: resourceName(fg.Name, site) + "-data"}
+	why := ""
+	switch err := r.restoreHoldReader().Get(ctx, key, &pvc); {
+	case apierrors.IsNotFound(err):
+		why = "is gone"
+	case err != nil:
+		return "", fmt.Errorf("get the data claim of site %s: %w", site, err)
+	case !pvc.DeletionTimestamp.IsZero():
+		why = "is being deleted"
+	case pvc.CreationTimestamp.After(job.CreationTimestamp.Time):
+		why = "was created after that Job"
+	default:
+		return "", nil
+	}
+	return fmt.Sprintf("the restore Job succeeded, but PersistentVolumeClaim %s of site %s %s: the volume was replaced, and what was restored is not in the new one", key.Name, site, why), nil
 }
 
 // restoreJobServerUUID is the server_uuid of the server job was created to

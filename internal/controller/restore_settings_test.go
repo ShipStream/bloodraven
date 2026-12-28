@@ -1293,6 +1293,113 @@ func TestInitRestoreSyncsFullyWhenItsJobIsGone(t *testing.T) {
 	}
 }
 
+// A cleanup that is done is so for the my.cnf it read. One that changed since
+// to a value that cannot be put back gets it checked again before the record
+// of the attempt goes, which a target that is not ready is enough for.
+func TestInitRestoreRetrySyncsFullyAfterTheConfigurationChanged(t *testing.T) {
+	ctx := context.Background()
+	r, c, seed, job := initSettingsFixture(t)
+	configure := func(conf mysqlConf) {
+		t.Helper()
+		fg := fetchGroup(t, c, "lion")
+		fg.Spec.MysqlConf = conf
+		if err := c.Update(ctx, fg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configure(mysqlConf{"innodb_flush_log_at_trx_commit": "0"})
+	endRestoreJob(t, c, job, batchv1.JobFailed)
+	stepInitRestore(t, r, c)
+	if got := seed.settingsWanted[len(seed.settingsWanted)-1]; *got.FlushLogAtTrxCommit != 0 || !r.initRestoreCleanupOf(fetchGroup(t, c, "lion")).done {
+		t.Fatalf("the cleanup asked for %+v", got)
+	}
+	configure(mysqlConf{"maximum_innodb_flush_log_at_trx_commit": "2"})
+	if err := c.Delete(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	deploy := primaryReadyDeployment("lion", "iad")
+	if err := c.Get(ctx, client.ObjectKeyFromObject(deploy), deploy); err != nil {
+		t.Fatal(err)
+	}
+	deploy.Generation, deploy.Status.ReadyReplicas = 2, 0
+	if err := c.Update(ctx, deploy); err != nil {
+		t.Fatal(err)
+	}
+	seed.settingsErr = errors.New("i/o timeout")
+	if rs, wait := stepInitRestore(t, r, c); rs.Phase != v1beta1.BackupPhaseFailed || rs.JobName != job.Name || wait == 0 {
+		t.Fatalf("the record is gone before the settings are set: %+v, wait %v", rs, wait)
+	}
+	seed.settingsErr = nil
+	if rs, _ := stepInitRestore(t, r, c); rs.Phase != v1beta1.BackupPhasePending || rs.JobName != "" {
+		t.Fatalf("restore = %+v, want it to wait for the Deployment", rs)
+	}
+	if got := seed.settingsWanted[len(seed.settingsWanted)-1]; got.FlushLogAtTrxCommit == nil || *got.FlushLogAtTrxCommit != 1 {
+		t.Fatalf("the retry asked for %+v", got)
+	}
+}
+
+// The Job is still there, but the seed's volume may not be the one it loaded.
+func TestInitRestoreWithoutARecordedServerNeedsItsVolume(t *testing.T) {
+	ctx := context.Background()
+	created := time.Now().Truncate(time.Second)
+	for _, tc := range []struct {
+		name  string
+		claim func(*corev1.PersistentVolumeClaim) error // changes the claim the API server has
+		want  v1beta1.BackupPhase
+		why   string
+	}{
+		{name: "older than the Job", claim: func(p *corev1.PersistentVolumeClaim) error {
+			p.CreationTimestamp = metav1.NewTime(created.Add(-time.Second))
+			return nil
+		}, want: v1beta1.BackupPhaseSucceeded},
+		{name: "from the same second", claim: func(p *corev1.PersistentVolumeClaim) error { p.CreationTimestamp = metav1.NewTime(created); return nil }, want: v1beta1.BackupPhaseSucceeded},
+		{name: "newer than the Job", claim: func(p *corev1.PersistentVolumeClaim) error {
+			p.CreationTimestamp = metav1.NewTime(created.Add(time.Second))
+			return nil
+		}, want: v1beta1.BackupPhaseFailed, why: "was created after that Job"},
+		{name: "being deleted", claim: func(p *corev1.PersistentVolumeClaim) error {
+			p.DeletionTimestamp = &metav1.Time{Time: created}
+			return nil
+		}, want: v1beta1.BackupPhaseFailed, why: "is being deleted"},
+		{name: "gone", claim: func(p *corev1.PersistentVolumeClaim) error {
+			return apierrors.NewNotFound(corev1.Resource("persistentvolumeclaims"), p.Name)
+		}, want: v1beta1.BackupPhaseFailed, why: "is gone"},
+		{name: "no answer", claim: func(*corev1.PersistentVolumeClaim) error { return errors.New("the API server is overloaded") }, want: v1beta1.BackupPhaseRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, c, _, job := initSettingsFixture(t)
+			job.CreationTimestamp = metav1.NewTime(created)
+			if err := c.Update(ctx, job); err != nil {
+				t.Fatal(err)
+			}
+			endRestoreJob(t, c, job, batchv1.JobComplete)
+			if getJob(t, c, job).CreationTimestamp.IsZero() {
+				t.Fatal("the Job has no creation time")
+			}
+			r.APIReader = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, w client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := w.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if p, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+						return tc.claim(p)
+					}
+					return nil
+				}})
+			_, err := r.reconcileRestoreJob(ctx, fetchGroup(t, c, "lion"))
+			fg := fetchGroup(t, c, "lion")
+			if rs := fg.Status.Restore; (err != nil) != (tc.want == v1beta1.BackupPhaseRunning) || rs.Phase != tc.want || !strings.Contains(rs.Message, tc.why) {
+				t.Fatalf("err = %v, restore = %+v, want %s", err, rs, tc.want)
+			}
+			if tc.want == v1beta1.BackupPhaseFailed {
+				if _, ready := initRestoreReadyCondition(fg); !strings.Contains(ready, "then delete the restore Job") {
+					t.Fatalf("the Job is still there to delete: %s", ready)
+				}
+			}
+		})
+	}
+}
+
 // The cache can go on showing a completed Job that is gone. Where nothing
 // recorded the server it loaded, only the API server's Job certifies it.
 func TestInitRestoreWithoutARecordedServerNeedsItsJob(t *testing.T) {

@@ -324,7 +324,8 @@ func TestStreamBoundsRelayLog(t *testing.T) {
 	go func() {
 		for hold := true; ; hold = !hold {
 			r.mu.Lock()
-			r.hold = hold
+			// The first hold lasts until the relay log has filled up.
+			r.hold = hold || r.largest < budget/2
 			r.mu.Unlock()
 			select {
 			case <-stop:

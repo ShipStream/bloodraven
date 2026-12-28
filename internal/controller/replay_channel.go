@@ -298,7 +298,12 @@ func (r *MysqlFailoverGroupReconciler) settlePreviousInitRestore(ctx context.Con
 	}
 	failed := rs.Phase == v1beta1.BackupPhaseFailed
 	if failed && r.initRestoreCleanupOf(fg).done {
-		return 0, nil
+		// The my.cnf may have changed since. prepareInitRestoreSettings sets
+		// what can be put back and leaves the rest alone, so that is set here,
+		// while the attempt is still recorded.
+		if _, err := restoreSettingsForSite(fg, rs.TargetSite); err == nil {
+			return 0, nil
+		}
 	}
 	var live batchv1.Job
 	if err := r.restoreHoldReader().Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: rs.JobName}, &live); err == nil && live.DeletionTimestamp.IsZero() {

@@ -642,7 +642,7 @@ func initRestoreFixture(t *testing.T, seed *v1beta1.MysqlBackup) (*MysqlFailover
 	fg := fgInitFromMysqlBackup()
 	seedPublished(fg)
 	site := fg.Spec.Sites[0].Name
-	r, c := newReconciler(fg, seed, primaryReadyDeployment("lion", site), operatorCredsSecret())
+	r, c := newReconciler(fg, seed, primaryReadyDeployment("lion", site), seedDataClaim("lion"), operatorCredsSecret())
 	return r, c, restoreJobName("lion", site)
 }
 

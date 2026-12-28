@@ -113,7 +113,7 @@ func TestReconcileRestoreJob_JobSucceeded_EmitsMetricsOnce(t *testing.T) {
 	setTestArtifactLocation(seed, fggroup+"/seed/")
 	seed.Status.SizeBytes = 2048
 	deploy := primaryReadyDeployment(fggroup, fg.Spec.Sites[0].Name)
-	r, c := newReconciler(fg, seed, deploy, operatorCredsSecret())
+	r, c := newReconciler(fg, seed, deploy, seedDataClaim(fggroup), operatorCredsSecret())
 	defer bmetrics.RestoreDurationSeconds.DeleteLabelValues("ns", fggroup, "init_from_backup", "iad")
 	defer bmetrics.RestoreLastSuccessTimestamp.DeleteLabelValues("ns", fggroup, "init_from_backup", "iad")
 	defer bmetrics.RestoreLastSourceSizeBytes.DeleteLabelValues("ns", fggroup, "init_from_backup", "iad")
