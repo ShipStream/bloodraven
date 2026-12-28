@@ -155,6 +155,10 @@ func (tm *TopologyManager) SetReadyForSim() {
 	tm.mu.Unlock()
 }
 
+// PollAsRunForSim is one poll as Run makes it: with per-site probe backoff,
+// which Poll leaves out.
+func (tm *TopologyManager) PollAsRunForSim(ctx context.Context) { tm.poll(ctx, true) }
+
 // Yield points the planned-failover engine and its topology facade pass to
 // SimHooks.Yield (§15.1). A statement point carries ":<site>:<statement>".
 const (

@@ -1575,6 +1575,8 @@ Found on a k3d playground with the `playground/ledger` workload, which records e
 
 **History**: Before the fixes, every poll re-probed the hung site in several follow-up checks, and promotion took ~48s (now ~25s). The sidecar's liveness probe followed MySQL, and its startup safety net blocked unbounded before the HTTP server started. The sidecar crash-looped during the hang, and the old primary stayed writable for 21-43s after resuming (now 0.5s).
 
+A freeze that landed just after a poll's probe had been answered still cost up to four more read timeouts: the rest of that poll read the frozen primary once per step, and promotion came after 37s or more (2 of 47 CI runs over the 35s budget; the others took 19-22s). The first read without an answer now defers those steps, so such a freeze costs one read timeout. The scenario reports its freeze-to-promotion time as a measurement, also when it passes.
+
 ### 58. Hung Reader {#58-hung-reader}
 **Category**: Gray failure / RTO | **Risk**: Medium | **Automated**: `58-hung-reader-does-not-slow-failover`
 
@@ -1582,7 +1584,7 @@ Found on a k3d playground with the `playground/ledger` workload, which records e
 
 **Precheck**: resolves the reader topology, then waits up to 2 minutes for `bloodraven_fence_gate_pod_proof_armed` to read 1 (`AwaitFenceGatePodProofArmed`): the 15s budget is the warm one.
 
-**History**: The poll loop's backoff used to be shared, sized by the worst site's failure count. A reader or DR site that stayed down slowed probing of every site to a 30s cap. Measured: 24s to promote with a hung reader, and 65.6s with the reader scaled to 0 for 90s. Backoff is now per site; the same measurements are 11s and 6.0s.
+**History**: The poll loop's backoff used to be shared, sized by the worst site's failure count. A reader or DR site that stayed down slowed probing of every site to a 30s cap. Measured: 24s to promote with a hung reader, and 65.6s with the reader scaled to 0 for 90s. Backoff is now per site; the same measurements are 11s and 6.0s. A due probe of the hung reader could still add its 4s timeout to one of the three polls that count the primary's failure; such a reader is now left out of those polls. The scenario reports its loss-to-promotion time as a measurement.
 
 **Still open**: During a hung site's first `failureThreshold` polls, before it is declared unreachable, every poll still waits for its probe timeout. A primary lost in that window is detected more slowly (~15s instead of ~6s). Fixing that means decoupling poll completion from the slowest probe.
 

@@ -126,7 +126,7 @@ func s57ObserveFailover(st *s57State) runner.Step {
 			if err != nil {
 				return fmt.Errorf("hung primary not replaced within %s: %w", s57DetectBudget, err)
 			}
-			env.Capture.Note(fmt.Sprintf("promotion observed %s after the freeze",
+			env.Capture.Measure(fmt.Sprintf("promotion observed %s after the freeze",
 				time.Since(st.freeze.FrozenAt).Round(100*time.Millisecond)))
 			return nil
 		},

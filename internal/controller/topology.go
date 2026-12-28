@@ -563,6 +563,12 @@ type siteTracker struct {
 	// would stretch every poll and multiply detection time. Protected by
 	// TopologyManager.mu.
 	probeFailed bool
+	// readFailed is true when the site answered this poll's liveness probe
+	// (or was not probed) and a later read of the same poll got no answer
+	// (poll_silence.go). It defers the optional reads left in that poll,
+	// and nothing else: it is no failed probe, so it changes neither
+	// failCount nor the state. Protected by TopologyManager.mu.
+	readFailed bool
 	// serverUUID is the @@server_uuid the site last reported to the
 	// poll's sample read (startSiteSamples); a failed read keeps it.
 	// gtidExecuted is @@global.gtid_executed from the latest successful
@@ -2606,6 +2612,7 @@ func (tm *TopologyManager) confirmWritable(ctx context.Context, site *siteTracke
 	defer cancel()
 	readOnly, err := site.mysql.CheckReadOnly(confirmCtx)
 	if err != nil {
+		tm.noteReadFailed(site, err)
 		return fmt.Errorf("confirm writable on %q: %w", site.name, err)
 	}
 	if readOnly {
@@ -2777,6 +2784,10 @@ type pollOptions struct {
 	// is in probe backoff or currently classified Unreachable (used by
 	// pollOnPromotionWake for promotionAwaitingPoll).
 	alwaysProbe string
+	// deferDownReaders skips every reader that is Unreachable, as if it were
+	// in probe backoff: the poll decides an emergency failover, which a hung
+	// reader's probe would hold up for a full timeout.
+	deferDownReaders bool
 	// retryNow runs an armed cross-site retry whose guards are released
 	// without waiting for its time bound (crossSiteRetryNotBefore).
 	retryNow bool
@@ -2847,12 +2858,14 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// would cost a full timeout per poll if it hangs rather than refuses.
 	base := tm.cfg.PollIntervalDuration()
 	probeStart := tm.clock.Now()
+	deferReaders := opts.deferDownReaders || (backoff && tm.primaryFailureCounting())
 	results := make([]pollResult, len(tm.sites))
 	var wg sync.WaitGroup
 	for i := range tm.sites {
 		mustProbe := opts.alwaysProbe != "" && tm.sites[i].name == opts.alwaysProbe
 		if !mustProbe && ((backoff && !tm.sites[i].nextProbe.IsZero() && probeStart.Before(tm.sites[i].nextProbe)) ||
 			tm.sites[i].name == opts.skipProbe ||
+			(deferReaders && tm.sites[i].role == state.SiteRoleReadOnly && tm.sites[i].state == state.StateUnreachable) ||
 			(opts.skipUnreachable && tm.sites[i].state == state.StateUnreachable)) {
 			results[i] = pollResult{deferred: true, err: errProbeDeferred}
 			continue
@@ -2984,6 +2997,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			tm.sites[i].lastAnswerWritable = !results[i].readOnly
 		}
 		tm.sites[i].probeFailed = results[i].err != nil
+		tm.sites[i].readFailed = false
 		tm.sites[i].superReadOnly = results[i].superReadOnly
 		tm.sites[i].superReadOnlyKnown = results[i].err == nil && results[i].superReadOnlyKnown
 		prevStates[i] = tm.sites[i].state
@@ -3171,6 +3185,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 		}
 		if err != nil {
 			tm.logger.Warn("failed to check replica status", "site", tm.sites[i].name, "error", err)
+			tm.noteReadFailed(&tm.sites[i], err)
 			tm.mu.Lock()
 			wasReplicating := tm.sites[i].replicating
 			tm.sites[i].replicating = false
@@ -6789,6 +6804,9 @@ func (tm *TopologyManager) isFreshDeploy(ctx context.Context) bool {
 		// Every probe is bounded: this runs on the split-brain retry path, so a
 		// single stalled MySQL must not hold the poll (and every site behind it)
 		// hostage. Same discipline as detectEmptySite.
+		if tm.silentThisPoll(&tm.sites[i]) {
+			return false
+		}
 		var rs *mysql.ReplicaStatus
 		err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 			var probeErr error
@@ -6904,7 +6922,7 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 			tm.mu.RLock()
 			rec := tm.recovery[site.name]
 			inRecovery := rec != nil && (rec.state == v1beta1.RecoveryStateBlocked || rec.state == v1beta1.RecoveryStateInProgress)
-			probeFailed := site.probeFailed
+			probeFailed, readFailed := site.probeFailed, site.readFailed
 			tm.mu.RUnlock()
 			if inRecovery {
 				continue
@@ -6914,6 +6932,14 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 			}
 			if probeFailed {
 				continue
+			}
+			if readFailed {
+				// As a failed read below: nothing is concluded about the
+				// group from a site that stopped answering.
+				if site.role == state.SiteRoleReadOnly {
+					continue
+				}
+				return "", ""
 			}
 			var rs *mysql.ReplicaStatus
 			var gtid mysql.GTIDSet
@@ -6939,6 +6965,7 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 				return err
 			})
 			if probeErr != nil {
+				tm.noteReadFailed(site, probeErr)
 				if site.role == state.SiteRoleReadOnly {
 					continue
 				}
@@ -6957,6 +6984,11 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 			}
 			if rs == nil && emptyDatadir {
 				return active.name, site.name
+			}
+			if tm.silentThisPoll(active) {
+				// The donor stopped answering (sharesHistory): there is
+				// nothing to clone from, and no other site is compared.
+				return "", ""
 			}
 		}
 	}
@@ -7007,10 +7039,7 @@ func (tm *TopologyManager) detectAndFenceEmptyWritableSite(ctx context.Context) 
 		if site.state != state.StateWritable || site.role == state.SiteRoleReadOnly {
 			continue
 		}
-		tm.mu.RLock()
-		probeFailed := site.probeFailed
-		tm.mu.RUnlock()
-		if probeFailed {
+		if tm.silentThisPoll(site) {
 			return "", ""
 		}
 		var rs *mysql.ReplicaStatus
@@ -7036,6 +7065,7 @@ func (tm *TopologyManager) detectAndFenceEmptyWritableSite(ctx context.Context) 
 			return err
 		})
 		if err != nil || rs != nil {
+			tm.noteReadFailed(site, err)
 			return "", ""
 		}
 		if hasSchemas {
@@ -8693,6 +8723,7 @@ func (tm *TopologyManager) sharesHistory(ctx context.Context, gtid mysql.GTIDSet
 		return probeErr
 	})
 	if err != nil {
+		tm.noteReadFailed(newPrimary, err)
 		// Debug, not Warn: the conservative "shares" verdict lets the caller
 		// proceed, and the caller's own read of the same GTID fails moments
 		// later at ERROR with a probe backoff. One unreachable new primary
@@ -8805,8 +8836,14 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 		return false, true, false
 	}
 	oldGtidStr := oldSnap.GtidExecuted
+	if tm.silentThisPoll(newPrimary) {
+		// sharesHistory just read it without an answer.
+		tm.stampRecoveryBackoff(oldPrimary.name)
+		return false, true, false
+	}
 	newGtidStr, err := newPrimary.mysql.GetGtidExecuted(ctx)
 	if err != nil {
+		tm.noteReadFailed(newPrimary, err)
 		tm.logger.Error("recovery: failed to get new primary GTID", "site", newPrimary.name, "error", err)
 		tm.stampRecoveryBackoff(oldPrimary.name)
 		return false, true, false

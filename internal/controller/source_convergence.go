@@ -37,10 +37,13 @@ func (tm *TopologyManager) confirmedActivePrimary(ctx context.Context) (*siteTra
 		return nil, fmt.Errorf("active site %q is not a valid donor", name)
 	}
 	tm.mu.RLock()
-	probeFailed := site.probeFailed
+	probeFailed, readFailed := site.probeFailed, site.readFailed
 	tm.mu.RUnlock()
 	if probeFailed {
 		return nil, fmt.Errorf("active site %q failed its liveness probe this poll", name)
+	}
+	if readFailed {
+		return nil, fmt.Errorf("active site %q stopped answering during this poll", name)
 	}
 	if err := tm.confirmWritable(ctx, site); err != nil {
 		return nil, err
@@ -108,6 +111,11 @@ func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl 
 		}
 		if suppressed {
 			changed = tm.setSourceConvergence(site, repl, sourceConvergencePending, sourceReasonSourceMismatch, active.host) || changed
+			continue
+		}
+		if tm.silentThisPoll(active) {
+			// It stopped answering while an earlier follower was converged.
+			changed = tm.setSourceConvergence(site, repl, sourceConvergencePending, sourceReasonActiveProbeFailed, active.host) || changed
 			continue
 		}
 		// The mutation runs as an admitted follower mutation, so a handoff
@@ -224,11 +232,13 @@ func (tm *TopologyManager) repointReplica(ctx context.Context, active, follower 
 func (tm *TopologyManager) ensureGTIDContained(ctx context.Context, active, follower *siteTracker, stage string) error {
 	activeRaw, err := active.mysql.GetGtidExecuted(ctx)
 	if err != nil {
+		tm.noteReadFailed(active, err)
 		tm.logSourceFailure(follower, active, stage, err)
 		return fmt.Errorf("%s: %w", sourceReasonActiveProbeFailed, err)
 	}
 	followerSnap, identityKnown, err := readSiteGTIDSnapshot(ctx, follower.mysql)
 	if err != nil {
+		tm.noteReadFailed(follower, err)
 		tm.logSourceFailure(follower, active, stage, err)
 		return fmt.Errorf("%s: %w", sourceReasonProbeFailed, err)
 	}

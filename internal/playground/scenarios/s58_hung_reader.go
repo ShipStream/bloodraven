@@ -126,7 +126,7 @@ func scenario58HungReader() runner.Scenario {
 					if err != nil {
 						return fmt.Errorf("failover with a hung reader took longer than %s: %w", s58FailoverBudget, err)
 					}
-					env.Capture.Note(fmt.Sprintf("promoted %s %s after the primary loss",
+					env.Capture.Measure(fmt.Sprintf("promoted %s %s after the primary loss",
 						candidate, time.Since(st.killedAt).Round(100*time.Millisecond)))
 					return nil
 				},

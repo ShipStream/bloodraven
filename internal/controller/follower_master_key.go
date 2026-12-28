@@ -595,7 +595,7 @@ func (tm *TopologyManager) followerMasterKeyWindow(action state.CrossSiteAction,
 			continue
 		}
 		writable++
-		if s.name == active && (s.probeFailed || s.failCount > 0) {
+		if s.name == active && (s.probeFailed || s.readFailed || s.failCount > 0) {
 			return false
 		}
 	}

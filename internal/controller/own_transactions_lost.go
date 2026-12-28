@@ -1154,7 +1154,7 @@ func (tm *TopologyManager) reviewOwnLossReports(ctx context.Context) bool {
 	changed := false
 	for _, name := range due {
 		site := tm.getSite(name)
-		if site == nil || site.state != state.StateReadOnly {
+		if site == nil || site.state != state.StateReadOnly || tm.silentThisPoll(site) {
 			continue
 		}
 		// Only a read-only site is reviewed, by its live flag (the tracked

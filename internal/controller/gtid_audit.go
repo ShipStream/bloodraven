@@ -205,7 +205,8 @@ func (tm *TopologyManager) wakeGTIDAudit(site string) {
 // reports whether the report changed, and whether a primary read failed,
 // which leaves the rest of the pass unverified.
 func (tm *TopologyManager) auditFollower(ctx context.Context, epoch uint64, active, follower *siteTracker) (changed, primaryFailed bool) {
-	read := func(c mysql.Checker) (mysql.GTIDSnapshot, error) {
+	read := func(site *siteTracker) (mysql.GTIDSnapshot, error) {
+		c := site.mysql
 		var snap mysql.GTIDSnapshot
 		err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 			if r, ok := c.(gtidSnapshotReader); ok {
@@ -217,6 +218,7 @@ func (tm *TopologyManager) auditFollower(ctx context.Context, epoch uint64, acti
 			snap = mysql.GTIDSnapshot{GtidExecuted: raw}
 			return err
 		})
+		tm.noteReadFailed(site, err)
 		return snap, err
 	}
 	unverified := func(err error) bool {
@@ -226,19 +228,19 @@ func (tm *TopologyManager) auditFollower(ctx context.Context, epoch uint64, acti
 		return false
 	}
 
-	primaryBefore, err := read(active.mysql)
+	primaryBefore, err := read(active)
 	if err != nil {
 		return unverified(fmt.Errorf("read primary: %w", err)), true
 	}
-	followerSnap, err := read(follower.mysql)
+	followerSnap, err := read(follower)
 	if err != nil {
 		return unverified(fmt.Errorf("read follower: %w", err)), false
 	}
-	primarySnap, err := read(active.mysql)
+	primarySnap, err := read(active)
 	if err != nil {
 		return unverified(fmt.Errorf("read primary: %w", err)), true
 	}
-	followerAfter, err := read(follower.mysql)
+	followerAfter, err := read(follower)
 	if err != nil {
 		return unverified(fmt.Errorf("read follower: %w", err)), false
 	}

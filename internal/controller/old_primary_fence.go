@@ -2463,7 +2463,8 @@ func (tm *TopologyManager) signalFenceWake() {
 // gate, a demotion is published and the gate now proves it. It then polls
 // at once, without the retry's time bound, which the proof supersedes, and
 // without probing an Unreachable member: probing it again can cost a full
-// probe timeout on a hung server. Every other site is probed as in any
+// probe timeout on a hung server. An Unreachable reader is left out for the
+// same reason, as if in probe backoff. Every other site is probed as in any
 // poll, so the decision rests on a fresh observation, and every guard of
 // the retry still applies. It reports whether it polled.
 func (tm *TopologyManager) decideOnFenceWake(ctx context.Context) bool {
@@ -2489,7 +2490,7 @@ func (tm *TopologyManager) decideOnFenceWake(ctx context.Context) bool {
 	}
 	tm.logger.Info("emergency failover: a sidecar report proved the old primary's fence; deciding now",
 		"oldPrimary", sites[0])
-	tm.pollWith(ctx, pollOptions{backoff: true, skipProbe: skip, retryNow: true})
+	tm.pollWith(ctx, pollOptions{backoff: true, skipProbe: skip, deferDownReaders: true, retryNow: true})
 	return true
 }
 
