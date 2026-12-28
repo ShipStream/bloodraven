@@ -67,7 +67,7 @@ func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl 
 	tm.mu.Lock()
 	changed := tm.clearActiveSourceConvergenceLocked()
 	tm.mu.Unlock()
-	active, err := tm.confirmedActivePrimary(ctx)
+	active, err := tm.polledActivePrimary(ctx)
 	if err != nil {
 		return handled, changed
 	}
@@ -130,6 +130,7 @@ func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl 
 			return tm.repointReplica(opCtx, active, site, repl.SourceHost)
 		})
 		if errors.Is(err, errRestorePeerHeld) {
+			release()
 			cancel()
 			changed = tm.setSourceConvergence(site, repl, sourceConvergencePending, sourceReasonRestoreHold, active.host) || changed
 			continue
@@ -222,7 +223,9 @@ func (tm *TopologyManager) repointReplica(ctx context.Context, active, follower 
 }
 
 func (tm *TopologyManager) ensureGTIDContained(ctx context.Context, active, follower *siteTracker, stage string) error {
+	start := tm.clock.Now()
 	activeRaw, err := active.mysql.GetGtidExecuted(ctx)
+	tm.notePollRead(active, start, err)
 	if err != nil {
 		tm.logSourceFailure(follower, active, stage, err)
 		return fmt.Errorf("%s: %w", sourceReasonActiveProbeFailed, err)

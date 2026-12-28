@@ -1366,7 +1366,7 @@ func (tm *TopologyManager) proveOwnLossHole(ctx context.Context, primary, site *
 		tm.mu.RUnlock()
 		if proof == nil || proof.primary != primary.name || proof.primaryUUID != primaryUUID {
 			var pos mysql.BinlogPosition
-			if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+			if err := tm.pollRead(ctx, primary, func(probeCtx context.Context) error {
 				var err error
 				pos, err = positions.ReadBinlogPosition(probeCtx)
 				return err
@@ -1415,7 +1415,7 @@ func (tm *TopologyManager) proveOwnLossHole(ctx context.Context, primary, site *
 			// primary's log as it is now (the log was reset) can never be
 			// passed: it is dropped, and the next look takes another.
 			var now mysql.BinlogPosition
-			if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+			if err := tm.pollRead(ctx, primary, func(probeCtx context.Context) error {
 				var err error
 				now, err = positions.ReadBinlogPosition(probeCtx)
 				return err
@@ -1435,7 +1435,9 @@ func (tm *TopologyManager) proveOwnLossHole(ctx context.Context, primary, site *
 		delete(tm.ownLossProof, site.name)
 		tm.mu.Unlock()
 		if round == 0 {
+			start := tm.clock.Now()
 			_, primarySet, err := readGTIDSetRaw(ctx, primary.mysql)
+			tm.notePollRead(primary, start, err)
 			if err != nil || ownLostTransactions(primarySet, siteSet, uuids).IsEmpty() {
 				return mysql.GTIDSet{}, err == nil
 			}

@@ -150,7 +150,7 @@ func (tm *TopologyManager) auditFollowerDivergence(ctx context.Context, siteRepl
 
 	passCtx, cancel := context.WithTimeout(ctx, gtidAuditBudget)
 	defer cancel()
-	active, err := tm.confirmedActivePrimary(passCtx)
+	active, err := tm.polledActivePrimary(passCtx)
 	if err != nil || active.name != activeName {
 		// Unverified authority: nothing is published, and the due
 		// followers wait out the interval rather than spend the budget
@@ -205,9 +205,10 @@ func (tm *TopologyManager) wakeGTIDAudit(site string) {
 // reports whether the report changed, and whether a primary read failed,
 // which leaves the rest of the pass unverified.
 func (tm *TopologyManager) auditFollower(ctx context.Context, epoch uint64, active, follower *siteTracker) (changed, primaryFailed bool) {
-	read := func(c mysql.Checker) (mysql.GTIDSnapshot, error) {
+	read := func(site *siteTracker) (mysql.GTIDSnapshot, error) {
+		c := site.mysql
 		var snap mysql.GTIDSnapshot
-		err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		err := tm.pollRead(ctx, site, func(probeCtx context.Context) error {
 			if r, ok := c.(gtidSnapshotReader); ok {
 				var err error
 				snap, err = r.ReadGTIDSnapshot(probeCtx)
@@ -226,19 +227,19 @@ func (tm *TopologyManager) auditFollower(ctx context.Context, epoch uint64, acti
 		return false
 	}
 
-	primaryBefore, err := read(active.mysql)
+	primaryBefore, err := read(active)
 	if err != nil {
 		return unverified(fmt.Errorf("read primary: %w", err)), true
 	}
-	followerSnap, err := read(follower.mysql)
+	followerSnap, err := read(follower)
 	if err != nil {
 		return unverified(fmt.Errorf("read follower: %w", err)), false
 	}
-	primarySnap, err := read(active.mysql)
+	primarySnap, err := read(active)
 	if err != nil {
 		return unverified(fmt.Errorf("read primary: %w", err)), true
 	}
-	followerAfter, err := read(follower.mysql)
+	followerAfter, err := read(follower)
 	if err != nil {
 		return unverified(fmt.Errorf("read follower: %w", err)), false
 	}

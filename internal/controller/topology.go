@@ -563,6 +563,15 @@ type siteTracker struct {
 	// would stretch every poll and multiply detection time. Protected by
 	// TopologyManager.mu.
 	probeFailed bool
+	// readTimedOut: the site answered this poll's liveness probe, and its
+	// latest read since ran into its timeout (poll_silence.go).
+	// It defers the empty-site check to the next poll, and nothing else: it is
+	// no failed probe, so it changes neither failCount nor the state.
+	// lookDeferred: the empty-site check was put off for that and has not
+	// asked the site since, so the next one does. Protected by
+	// TopologyManager.mu.
+	readTimedOut bool
+	lookDeferred bool
 	// serverUUID is the @@server_uuid the site last reported to the
 	// poll's sample read (startSiteSamples); a failed read keeps it.
 	// gtidExecuted is @@global.gtid_executed from the latest successful
@@ -2984,6 +2993,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			tm.sites[i].lastAnswerWritable = !results[i].readOnly
 		}
 		tm.sites[i].probeFailed = results[i].err != nil
+		tm.sites[i].readTimedOut = false
 		tm.sites[i].superReadOnly = results[i].superReadOnly
 		tm.sites[i].superReadOnlyKnown = results[i].err == nil && results[i].superReadOnlyKnown
 		prevStates[i] = tm.sites[i].state
@@ -6861,7 +6871,7 @@ type userSchemaChecker interface {
 // the operator clones one per poll cycle. Returns ("", "") when no eligible
 // pair exists.
 func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty string) {
-	active, err := tm.confirmedActivePrimary(ctx)
+	active, err := tm.answeringActivePrimary(ctx)
 	if err != nil {
 		// A freshly recreated empty candidate can be writable (a pod that
 		// predates the read_only=ON boot flag). Identify and fence that empty
@@ -7008,9 +7018,12 @@ func (tm *TopologyManager) detectAndFenceEmptyWritableSite(ctx context.Context) 
 			continue
 		}
 		tm.mu.RLock()
-		probeFailed := site.probeFailed
+		// With two writable sites the verdict here picks the site that is
+		// fenced and cloned over, so it takes a read of its own whatever
+		// earlier reads of this poll ran into.
+		probeFailed, single := site.probeFailed, tm.activeSiteLocked() != ""
 		tm.mu.RUnlock()
-		if probeFailed {
+		if probeFailed || (single && tm.silentThisPoll(site)) {
 			return "", ""
 		}
 		var rs *mysql.ReplicaStatus
@@ -7887,7 +7900,7 @@ func (tm *TopologyManager) checkRecoveryWithConvergence(ctx context.Context, sit
 	// Recovery is destructive to replication metadata, so it uses the same
 	// unique, directly confirmed, promotable authority gate as convergence and
 	// clone/reclone paths.
-	active, err := tm.confirmedActivePrimary(ctx)
+	active, err := tm.polledActivePrimary(ctx)
 	if err != nil {
 		return false
 	}
@@ -8687,7 +8700,7 @@ func (tm *TopologyManager) stampRecoveryBackoff(name string) {
 // verdict; recovery's own bounded comparison is the safe place to decide.
 func (tm *TopologyManager) sharesHistory(ctx context.Context, gtid mysql.GTIDSet, newPrimary *siteTracker) bool {
 	var raw string
-	err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+	err := tm.pollRead(ctx, newPrimary, func(probeCtx context.Context) error {
 		var probeErr error
 		raw, probeErr = newPrimary.mysql.GetGtidExecuted(probeCtx)
 		return probeErr
@@ -8805,7 +8818,9 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 		return false, true, false
 	}
 	oldGtidStr := oldSnap.GtidExecuted
+	start := tm.clock.Now()
 	newGtidStr, err := newPrimary.mysql.GetGtidExecuted(ctx)
+	tm.notePollRead(newPrimary, start, err)
 	if err != nil {
 		tm.logger.Error("recovery: failed to get new primary GTID", "site", newPrimary.name, "error", err)
 		tm.stampRecoveryBackoff(oldPrimary.name)
