@@ -410,6 +410,16 @@ type TopologySnapshot struct {
 	// ActivePod is the pod of ActiveSite the operator last observed
 	// writable (its MySQL @@hostname), "" when unknown or ambiguous.
 	ActivePod string
+	// LastPrimarySite and LastPrimaryPod are the manager's record of the
+	// last primary, one site and pod pair ("" before the first): what the
+	// status merge writes to status.fenceGate.lastPrimary. It differs from
+	// ActiveSite and ActivePod while a promotion this process recorded has
+	// not been observed by a poll yet (noteLastPrimaryLocked). Snapshots
+	// that leave the site empty merge ActiveSite and ActivePod.
+	LastPrimarySite string
+	LastPrimaryPod  string
+	// LastPrimaryAt is when that site last became the primary.
+	LastPrimaryAt time.Time
 	// FenceGateKnown is true for snapshots built by a TopologyManager: the
 	// status merge then writes status.fenceGate.lastPrimary and
 	// status.fenceGate.unresolvedFenceFailures from it. Unit-test snapshots
@@ -542,6 +552,10 @@ type siteTracker struct {
 	// pods are neither renewed nor cleared by their safety nets. Protected
 	// by TopologyManager.mu.
 	writablePod string
+	// polledPod is the pod the latest identity probe of a poll named,
+	// writable or not; "" when it could not be told. Protected by
+	// TopologyManager.mu.
+	polledPod string
 	// replicationState is the replication state last published for the
 	// site (status.sites[].replication, /ws/status).
 	replicationState        v1beta1.SiteReplicationState
@@ -750,8 +764,9 @@ type TopologyManager struct {
 	// protected by mu.
 	lastPrimarySite string
 	lastPrimaryPod  string
-	// lastPrimaryAt is when lastPrimarySite became that site: observed by
-	// this manager, or status.fenceGate.lastPrimary.observedAt restored.
+	// lastPrimaryAt is when lastPrimarySite became that site: observed or
+	// promoted by this manager, or status.fenceGate.lastPrimary.observedAt
+	// restored.
 	// A planned run does not name its fenced source for the re-assert
 	// over a primary observed after the run started
 	// (plannedNamingSupersededLocked). Protected by mu.
@@ -1001,6 +1016,10 @@ type TopologyManager struct {
 	reassertConfirmed   string
 	reassertDeferred    string
 	reassertUndoRetries int
+	// repromotions is how many failovers in a row promoted the last
+	// failover's target again before the cooldown ended (repromotionAt).
+	// Protected by mu.
+	repromotions int
 	// lastReassert is when checkPrimaryReassert last restored (or attempted
 	// to restore) writability on a fenced promoted primary. Rate-limits the
 	// re-assert to once per failoverCooldown so a sidecar that keeps
@@ -2127,6 +2146,7 @@ func (tm *TopologyManager) recordPromotionAt(ctx context.Context, now, installAt
 		recorded.targetPod = t.writablePod
 	}
 	tm.lastRecordedPromotion = recorded
+	tm.notePromotedPrimaryLocked(recorded)
 	// A promotion observed by this process supersedes restored state even if
 	// the wall clock moved backward. Thereafter, only advance the anti-flap
 	// pair: the ordered-update and poll goroutines sample `now` before this
@@ -2144,6 +2164,7 @@ func (tm *TopologyManager) recordPromotionAt(ctx context.Context, now, installAt
 	// by that number, not by their stamps, so a process whose clock runs
 	// behind the one that wrote the restored record still moves it forward.
 	currentFailover, currentTarget := tm.lastFailover, tm.lastFailoverTarget
+	again := target == currentTarget && !currentFailover.IsZero() && now.Sub(currentFailover) < tm.failoverCooldown
 	accepted := !tm.lastFailoverLocal || !tm.lastFailover.After(now)
 	exhausted := false
 	if accepted {
@@ -2165,6 +2186,11 @@ func (tm *TopologyManager) recordPromotionAt(ctx context.Context, now, installAt
 		tm.desiredFailoverState = &cp
 		tm.failoverStateDirty = true
 		if !sameEvent {
+			if again {
+				tm.repromotions++
+			} else {
+				tm.repromotions = 0
+			}
 			tm.noteFailoverExecutedLocked(target)
 		}
 	}
@@ -2257,6 +2283,7 @@ func (tm *TopologyManager) adoptRecordedPromotion(p pendingPromotionRecord) {
 	}
 	// A manager that later inherits this one's gate takes it from here.
 	tm.lastRecordedPromotion = p
+	tm.notePromotedPrimaryLocked(p)
 	tm.logger.Info("took over a promotion a retired topology manager recorded",
 		"target", p.target, "fencedSource", p.fencedSource, "promotedAt", p.at)
 	tm.mu.Unlock()
@@ -2922,6 +2949,9 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 		if id := results[i].identity; id != nil && id.Writable() {
 			tm.sites[i].writablePod = identifiedPods[i]
 		}
+		if !results[i].deferred && results[i].err == nil {
+			tm.sites[i].polledPod = identifiedPods[i]
+		}
 		// This poll started after any promotion recorded so far (the epoch
 		// check above): an answer is current again.
 		if !results[i].deferred && results[i].err == nil {
@@ -3406,11 +3436,17 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 				snapshot = *tm.statusRetrySnapshot
 				haveSnapshot = true
 				if tm.topologyGeneration > snapshot.TopologyGeneration && tm.deploymentActiveSite != "" {
-					snapshot.ActiveSite = tm.deploymentActiveSite
+					snapshot.ActiveSite, snapshot.ActivePod = tm.deploymentActiveSite, ""
+					if s := tm.getSite(snapshot.ActiveSite); s != nil {
+						snapshot.ActivePod = s.writablePod
+					}
 					snapshot.LastFailover = tm.lastFailover
 					snapshot.LastFailoverTarget = tm.lastFailoverTarget
 					snapshot.LastFailoverSequence = tm.lastFailoverSequence
 					snapshot.PromotionGtidExecuted = tm.promotionGtidExecuted
+				}
+				if snapshot.FenceGateKnown {
+					snapshot.LastPrimarySite, snapshot.LastPrimaryPod, snapshot.LastPrimaryAt = tm.lastPrimarySite, tm.lastPrimaryPod, tm.lastPrimaryAt
 				}
 				snapshot.TopologyGeneration = tm.topologyGeneration
 				snapshot.DeploymentEpoch = tm.deploymentEpoch
@@ -4360,13 +4396,8 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 	if promote != "" {
 		tm.mu.RLock()
 		promotedSite := tm.promotedSite
-		lastFailover := tm.lastFailover
-		if tm.cooldownAnchor.After(lastFailover) {
-			lastFailover = tm.cooldownAnchor
-		}
 		tm.mu.RUnlock()
-		// An unresolved attempt counts as a failover at its attemptAt.
-		lastFailover = tm.attemptCooldownStart(lastFailover)
+		lastFailover := tm.failoverCooldownFrom()
 		if promotedSite != "" {
 			tm.clearKeyringRotationBlockedDirty()
 			tm.armCrossSiteRetryFor(CrossSiteRetryPromotionUnobserved)
@@ -4381,10 +4412,16 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			tm.armCrossSiteRetryForAfter(CrossSiteRetryFailoverFailed, tm.clock.Now().Add(failoverRetryBackoff))
 			return
 		}
-		if !lastFailover.IsZero() && tm.clock.Since(lastFailover) < tm.failoverCooldown {
+		// Inside the cooldown only the last failover's target may be promoted
+		// again (repromotionAt).
+		now, retryAt, repromotion := tm.clock.Now(), lastFailover.Add(tm.failoverCooldown), false
+		onlyPod := ""
+		if at, pod, ok := tm.repromotionAt(promote, lastFailover); ok && now.Before(retryAt) && at.Before(retryAt) {
+			retryAt, repromotion, onlyPod = at, true, pod
+		}
+		if !lastFailover.IsZero() && now.Before(retryAt) {
 			// The cooldown only delays the decision. A primary that stays
 			// down produces no further transition, so retry at expiry.
-			retryAt := lastFailover.Add(tm.failoverCooldown)
 			tm.logger.Info("failover blocked by anti-flap cooldown",
 				"lastFailover", lastFailover, "cooldown", tm.failoverCooldown, "retryAt", retryAt)
 			tm.armCrossSiteRetryForAfter(CrossSiteRetryCooldown, retryAt)
@@ -4538,6 +4575,10 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			tm.mu.RLock()
 			selfPod = candidate.writablePod
 			tm.mu.RUnlock()
+		} else if onlyPod != "" {
+			// The promotion refuses every other pod, and one it cannot
+			// identify.
+			selfPod = onlyPod
 		}
 		if tm.fenceGateEnabled() {
 			if wait, retryAt, _ := tm.candidatePodsWait(candidate.name, selfPod, splitBrainWinner); wait {
@@ -4572,6 +4613,10 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			return
 		}
 		defer tm.finishDeploymentTopologyChange()
+		if repromotion {
+			tm.logger.Info("failover: promoting the last failover's target again before the cooldown",
+				"site", candidate.name, "lastFailover", lastFailover, "cooldown", tm.failoverCooldown)
+		}
 		if tm.simYield != nil {
 			tm.simYield(YieldPromotionClaimedForSim + ":" + candidate.name)
 		}
@@ -4610,6 +4655,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				PublishDemotion:          publish,
 				OldPrimaryFenceGate:      tm.fenceGateFor(candidate.name, &grant, splitBrainWinner),
 				CandidatePod:             selfPod,
+				OnlyPod:                  onlyPod,
 				ObserveOldPrimary: func(site string, probe mysql.IdentityProbe, start, end time.Time) {
 					tm.observeSQL(site, probe, start, end)
 				},
@@ -5128,8 +5174,10 @@ func (tm *TopologyManager) writableObservations() []state.SiteObservation {
 // set. GTID freshness is the primary selector (minimise data loss on
 // promotion); ties or incomparable sets fall back to candidate order,
 // which the caller has already sorted by priority list + declared
-// order. Unreachable candidates are skipped; returns "" when no
-// candidate can be reached or parsed.
+// order, except that the last failover's target wins a tie of equal sets
+// while the cooldown lets only it through (repromotionPreferred).
+// Unreachable candidates are skipped; returns "" when no candidate can be
+// reached or parsed.
 func (tm *TopologyManager) pickFreshestCandidate(ctx context.Context, candidates []string) string {
 	type candidateInfo struct {
 		pos  int
@@ -5286,6 +5334,7 @@ func (tm *TopologyManager) pickFreshestCandidate(ctx context.Context, candidates
 			}
 		}
 	}
+	preferred := tm.repromotionPreferred()
 	freshest := func(wantDivergent bool) int {
 		best := -1
 		for i := range infos {
@@ -5300,6 +5349,14 @@ func (tm *TopologyManager) pickFreshestCandidate(ctx context.Context, candidates
 			// otherwise keep the earlier (higher-priority) candidate.
 			if infos[i].gtid.Contains(infos[best].gtid) && !infos[best].gtid.Contains(infos[i].gtid) {
 				best = i
+			}
+		}
+		// Equal sets only: with incomparable ones the target would win over
+		// a site that holds transactions it lacks.
+		for i := range infos {
+			if best >= 0 && i != best && infos[i].ok && infos[i].name == preferred && (divergent[i] != nil) == wantDivergent &&
+				infos[i].gtid.Contains(infos[best].gtid) && infos[best].gtid.Contains(infos[i].gtid) {
+				return i
 			}
 		}
 		return best

@@ -216,6 +216,10 @@ type PeerPing struct {
 	View *TopologySnapshot `json:"view,omitempty"`
 	// Fence is what this sidecar knows of its own MySQL's fence.
 	Fence FenceReport `json:"fence"`
+	// MySQLDown says that this sidecar's latest probe of its MySQL failed,
+	// or that it terminates: its site may be about to go away. Sidecars
+	// that predate it leave it out.
+	MySQLDown bool `json:"mysqlDown,omitempty"`
 }
 
 // Demotion is one member of a published demotion set (protocol 3): a site

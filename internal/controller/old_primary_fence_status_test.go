@@ -162,10 +162,10 @@ func TestUpdateCRStatus_AdministratorRemovedFenceFailureStaysRemoved(t *testing.
 	tm.restoreFenceGateStatus(&v1beta1.FenceGateStatus{UnresolvedFenceFailures: []v1beta1.PodFenceFailure{
 		{Site: "dc1", Pod: "mysql-dc1-a", ReportedAt: metav1.NewTime(reported)},
 	}})
-	tm.mu.RLock()
+	tm.mu.Lock()
 	snap := TopologySnapshot{ActiveSite: "", Sites: []SiteSnapshot{{Name: "dc1"}, {Name: "dc2"}}, ObservedAt: clk.Now()}
 	tm.fenceGateSnapshotLocked(&snap)
-	tm.mu.RUnlock()
+	tm.mu.Unlock()
 	if len(snap.FenceFailures) != 1 || !snap.FenceFailures[0].Persisted {
 		t.Fatalf("restored failure not in the snapshot as persisted: %+v", snap.FenceFailures)
 	}

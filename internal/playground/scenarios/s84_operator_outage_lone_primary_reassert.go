@@ -639,7 +639,7 @@ func s84BlankActiveSiteOps(status v1beta1.MysqlFailoverGroupStatus) ([]pgkube.JS
 // s84KillSettle is how long after a kill the killed process may still have
 // acted (its last statements, its log lines). The replacement cannot act
 // before it holds the leader lease, which the killed process did not
-// release (15s).
+// release (10s).
 const s84KillSettle = 5 * time.Second
 
 // s84Kill is what s84KillAtNoPrimary did.

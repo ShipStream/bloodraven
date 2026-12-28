@@ -20,8 +20,20 @@ const operatorWatchInterval = time.Second
 // sidecar terminates, that is too slow in both directions: the sidecar
 // learns a demotion up to a tick late, and its proof that it fenced reaches
 // the operator up to a tick late. The watch closes both gaps to about a
-// second. A healthy primary does not run it: the operator publishes a
-// demotion only after its own probe of that primary failed.
+// second. A healthy primary whose peers answer does not run it: the operator
+// publishes a demotion only after its own probe of that primary failed.
+//
+// It also runs while some peer could not attest an operator outage, because
+// its site is down (after a failover, the old primary's) or its sidecar
+// predates protocol 2. This site's MySQL then stays writable without the
+// operator for one lease only, counted from the operator's latest answer.
+// Asked at the tick's cadence that answer is up to a tick old when the
+// operator goes away, which leaves too little of the lease for another
+// replica to take over; the watch keeps it about a second old
+// (renewFromWatch). It starts while that peer still answers, once the peer
+// says that its MySQL is down or that it terminates: the operator fails over
+// from it next, and may be gone itself before the tick that finds the peer
+// gone.
 func (f *FencingMonitor) RunOperatorWatch(ctx context.Context) {
 	ticker := f.clock.NewTicker(operatorWatchInterval)
 	defer ticker.Stop()
@@ -38,7 +50,9 @@ func (f *FencingMonitor) RunOperatorWatch(ctx context.Context) {
 
 // operatorWatchWanted reports whether the operator watch should ask now:
 // the operator's latest answer spoke protocol 3, and the latest MySQL probe
-// failed, the operator demotes this site, or the sidecar is terminating. An
+// failed, the operator demotes this site, the sidecar is terminating, or a
+// peer could not attest an operator outage (peerState.cannotAttest) or may
+// soon not (peerState.failing). An
 // operator before protocol 3 never gets the watch's requests: it would
 // count them as this sidecar having been served its view, which starts its
 // shorter served deadline; with it the sidecar asks at the tick's cadence
@@ -49,7 +63,15 @@ func (f *FencingMonitor) operatorWatchWanted() bool {
 	if f.operatorProtocol < FenceProtocolPodEvidence {
 		return false
 	}
-	return f.probeFailed || f.demoteKnown || f.term.active
+	if f.probeFailed || f.demoteKnown || f.term.active {
+		return true
+	}
+	for _, p := range f.peers {
+		if p.cannotAttest || p.failing {
+			return true
+		}
+	}
+	return false
 }
 
 // noteOperatorProtocol records the protocol of the answer to request seq
@@ -94,6 +116,9 @@ func (f *FencingMonitor) noteOperatorProtocolLocked(seq uint64, p int) {
 //     renewal of the pod it names, and a former member's lease is otherwise
 //     stale until the next tick (members renew nothing), which would expire
 //     it the moment the lift is observed.
+//
+// Every other answer changes only the operator lease and its anchor
+// (renewFromWatch).
 func (f *FencingMonitor) OperatorWatchCheck(ctx context.Context) {
 	if !f.operatorLease() {
 		return
@@ -110,6 +135,7 @@ func (f *FencingMonitor) OperatorWatchCheck(ctx context.Context) {
 	if ok {
 		f.noteOperatorProtocol(sent.seq, answer.Protocol)
 		f.applyOperatorAnswer(sent.seq, answer, f.clock.Now(), true)
+		f.renewFromWatch(sent, answer)
 		f.noteTerminationAnswer(sent, answer)
 	}
 	f.terminationStep()
@@ -212,6 +238,41 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 		f.mu.Unlock()
 	}
 	return true
+}
+
+// renewFromWatch renews the operator lease, or moves its anchor, from an
+// answer to the operator watch, by the rules the tick's answers follow
+// (answerRenewsLease, answerAnchorsLease). The operator counts every answer
+// it serves as a renewal of the pod it names or records, whichever request
+// it answers, so this adds nothing the fence gate has not counted; the lease
+// is dated from the request's send, no later than the moment the operator
+// served it.
+//
+// The view stays the tick's to write (applyOperatorAnswer). An answer the
+// tick would drop as older than the cache renews nothing, and neither does
+// one that arrives while the cache demotes this site: a member's lease is
+// renewed only by the answer that withdraws the membership.
+func (f *FencingMonitor) renewFromWatch(sent sentReport, answer ActiveSiteAnswer) {
+	f.viewMu.Lock()
+	defer f.viewMu.Unlock()
+	cur := f.topology.Snapshot()
+	if _, member := cur.DemotionOf(f.mySite); member {
+		return
+	}
+	// seq == viewApplied is this answer, just applied for another site's
+	// demotion.
+	if sent.seq < f.viewApplied || f.dropsCachedMemberLocked(cur, answer.Demotes, sent.seq) {
+		return
+	}
+	renews, anchors := f.answerRenewsLease(answer), f.answerAnchorsLease(answer)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if renews && sent.at.After(f.lastBloodravenOK) {
+		f.lastBloodravenOK = sent.at
+	}
+	if anchors {
+		f.noteLeaseAnchorLocked(sent.at)
+	}
 }
 
 // adoptPeerView adopts a peer's relayed view when it is newer than the

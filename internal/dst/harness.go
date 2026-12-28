@@ -201,6 +201,12 @@ type trialRunner struct {
 	// FLUSH BINARY LOGS took part of the operator's rotation bound inside
 	// it, so the cooldown is judged on these, not on poll numbers.
 	promotionSpans []clockSpan
+	// promotionTargets is the site each promotion in promotionPolls
+	// promoted.
+	promotionTargets []string
+	// activeSeen are the operator's active sites as its status showed them
+	// after each poll, one entry per change (promotedAgain).
+	activeSeen []activeSeen
 	// pollStartAt is the fake clock at the start of the current poll.
 	pollStartAt time.Time
 	// promotionActors is the actor of each promotion in promotionPolls

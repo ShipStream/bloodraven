@@ -31,8 +31,8 @@ func leaseBoundAfter(added time.Time) time.Time {
 
 // gateProcess is one operator process over dc1 and dc2: a fence-gate
 // harness whose status is published into fg, restored from fg when it
-// starts.
-func gateProcess(t *testing.T, dc1, dc2 *mockMySQL, clk *clock.FakeClock, fg *v1beta1.MysqlFailoverGroup, mu *sync.Mutex, warm bool) *testHarness {
+// starts. Its anti-flap cooldown is 0 unless given.
+func gateProcess(t *testing.T, dc1, dc2 *mockMySQL, clk *clock.FakeClock, fg *v1beta1.MysqlFailoverGroup, mu *sync.Mutex, warm bool, cooldown ...time.Duration) *testHarness {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	cfg := controller.TopologyConfig{
@@ -42,6 +42,9 @@ func gateProcess(t *testing.T, dc1, dc2 *mockMySQL, clk *clock.FakeClock, fg *v1
 		FailureThreshold:  3,
 		RecoveryThreshold: 2,
 		SidecarFence:      gateTiming,
+	}
+	for _, d := range cooldown {
+		cfg.FailoverCooldown = int64(d)
 	}
 	h := &testHarness{dc1MySQL: dc1, dc2MySQL: dc2, tainter: newMockTainter(), hub: platform.NewHub(logger), dns: &mockDNS{}, logger: logger, clock: clk}
 	h.tm = controller.NewTopologyManagerWithClock(cfg, []mysql.Checker{dc1, dc2}, controller.NewFailoverControllerWithClock(logger, clk),

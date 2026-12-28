@@ -81,6 +81,9 @@ type FailoverOptions struct {
 	// split-brain winner's writable pod), for the gate's checks before the
 	// promotion identified the candidate itself; "" when not known.
 	CandidatePod string
+	// OnlyPod is the only pod the promotion may make writable (a promotion
+	// before the failover cooldown ended, repromotionAt); "" is any.
+	OnlyPod string
 	// ObserveOldPrimary receives each identity read of a member on its
 	// pinned session: the fence gate's SQL census.
 	ObserveOldPrimary func(site string, probe mysql.IdentityProbe, start, end time.Time)

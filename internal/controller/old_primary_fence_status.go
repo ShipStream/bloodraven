@@ -12,6 +12,7 @@ import (
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/mysql"
+	"github.com/shipstream/bloodraven/internal/state"
 )
 
 // status.fenceGate (plans/final.md §3). Each field has one writer:
@@ -33,7 +34,7 @@ const maxPersistedFenceFailures = 32
 
 // mergeFenceGateStatus writes the merge-owned fields of status.fenceGate
 // from a TopologyManager's snapshot: lastPrimary whenever the snapshot has
-// a unique writable primary, and the unresolved fence failures. A snapshot
+// a last primary, and the unresolved fence failures. A snapshot
 // not built by a TopologyManager leaves the subtree alone.
 func mergeFenceGateStatus(st *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
 	if !snap.FenceGateKnown {
@@ -49,24 +50,35 @@ func mergeFenceGateStatus(st *v1beta1.MysqlFailoverGroupStatus, snap TopologySna
 }
 
 // mergeLastPrimary returns lastPrimary after snap: a new record when the
-// snapshot's unique writable primary is another site, or the same site's
-// pod is now known and differs. The time changes only with the record, so
-// an unchanged primary does not rewrite status every poll. NoPrimary (no
-// active site) never clears it.
+// snapshot's last primary (its unique writable primary, for a snapshot that
+// names none) is another site, or the same site's pod is now known and
+// differs, or it was promoted again since. The time changes only with the
+// record, so an unchanged primary does not rewrite status every poll.
+// NoPrimary (no active site) never clears it.
 func mergeLastPrimary(cur *v1beta1.LastPrimaryPod, snap TopologySnapshot) *v1beta1.LastPrimaryPod {
-	if snap.ActiveSite == "" {
+	site, pod := snap.LastPrimarySite, snap.LastPrimaryPod
+	if site == "" {
+		site, pod = snap.ActiveSite, snap.ActivePod
+	}
+	if site == "" {
 		return cur
 	}
-	if cur != nil && cur.Site == snap.ActiveSite && (snap.ActivePod == "" || cur.Pod == snap.ActivePod) {
+	// The site became the primary again: the same record, a later time
+	// (repromotionAt). To the second, as status stores it.
+	again := cur != nil && snap.LastPrimaryAt.Truncate(time.Second).After(cur.ObservedAt.Time)
+	if cur != nil && cur.Site == site && (pod == "" || cur.Pod == pod) && !again {
 		return cur
+	}
+	if pod == "" && cur != nil && cur.Site == site {
+		pod = cur.Pod
 	}
 	at := snap.ObservedAt
 	if at.IsZero() {
 		at = time.Now()
 	}
 	return &v1beta1.LastPrimaryPod{
-		Site:       snap.ActiveSite,
-		Pod:        snap.ActivePod,
+		Site:       site,
+		Pod:        pod,
 		ObservedAt: metav1.NewTime(at.UTC().Truncate(time.Second)),
 	}
 }
@@ -318,9 +330,12 @@ func (tm *TopologyManager) persistedFenceFailuresMissing(st *v1beta1.FenceGateSt
 }
 
 // fenceGateSnapshotLocked fills the snapshot's status.fenceGate inputs.
-// Callers hold tm.mu (read or write); it takes tm.fence.mu.
+// Callers hold tm.mu for writing (noteLastPrimaryLocked); it takes
+// tm.fence.mu.
 func (tm *TopologyManager) fenceGateSnapshotLocked(snap *TopologySnapshot) {
 	snap.FenceGateKnown = true
+	tm.noteLastPrimaryLocked()
+	snap.LastPrimarySite, snap.LastPrimaryPod, snap.LastPrimaryAt = tm.lastPrimarySite, tm.lastPrimaryPod, tm.lastPrimaryAt
 	if snap.ActiveSite != "" {
 		if s := tm.getSite(snap.ActiveSite); s != nil {
 			snap.ActivePod = s.writablePod
@@ -332,10 +347,14 @@ func (tm *TopologyManager) fenceGateSnapshotLocked(snap *TopologySnapshot) {
 }
 
 // noteLastPrimaryLocked keeps lastPrimarySite and lastPrimaryPod at the
-// unique writable primary the operator observes now, as the status merge
-// keeps status.fenceGate.lastPrimary. Callers hold tm.mu.
+// unique writable primary the operator observes now; the status merge
+// writes them to status.fenceGate.lastPrimary. A site no poll has read
+// since a promotion this process recorded does not count: it is the source
+// as it was before its fence (currentActiveSiteLocked), and would take the
+// record back from the promotion (notePromotedPrimaryLocked). Callers hold
+// tm.mu.
 func (tm *TopologyManager) noteLastPrimaryLocked() {
-	active := tm.activeSiteLocked()
+	active := tm.currentActiveSiteLocked()
 	if active == "" {
 		return
 	}
@@ -350,7 +369,108 @@ func (tm *TopologyManager) noteLastPrimaryLocked() {
 	}
 	if pod != "" {
 		tm.lastPrimaryPod = pod
+		if tm.lastPrimaryAt.Before(tm.lastFailover) {
+			// It is the primary again since that failover.
+			tm.lastPrimaryAt = tm.clock.Now()
+		}
 	}
+}
+
+// notePromotedPrimaryLocked moves the last primary to the target of a
+// promotion this process recorded, before a poll observes it: an operator
+// that restarts in between must not take the fenced source for the last
+// primary, which would hold back the re-assert or the promotion of the
+// target until no pod of it could hold a lease (reassertPodCheckLocked,
+// candidatePodCheckLocked). Only when the promotion's own confirmation
+// named the pod: without one the record would pair the target with no pod,
+// or with a stale one, and the next observation moves it instead. Callers
+// hold tm.mu.
+func (tm *TopologyManager) notePromotedPrimaryLocked(p pendingPromotionRecord) {
+	if p.targetPod == "" {
+		return
+	}
+	tm.lastPrimarySite, tm.lastPrimaryPod, tm.lastPrimaryAt = p.target, p.targetPod, p.at
+}
+
+// repromotionAt is when an emergency failover may promote target before the
+// failover cooldown of lastFailover has ended, and whether it may: the
+// target is the site that failover promoted, it is the group's last
+// primary since, it answers on the very pod that was that primary, and no
+// site is writable. It returns that pod.
+// The cooldown keeps the primary from moving back and forth between sites;
+// this moves nothing. It gives back the writes of a primary that turned
+// read-only (its sidecar's lease ran out while the operator was away, or
+// its mysqld restarted) while the re-assert cannot, because a peer it must
+// compare with is down (checkPrimaryReassert). The failover it allows runs
+// every check any other does, the old primary fence gate included.
+//
+// The pod is what makes it safe: granting writes again to the pod that had
+// them adds no writer. A replacement pod may stand beside one that is cut
+// off and still writable, and so may any pod when the operator does not know
+// which one the promotion made writable: both wait the full cooldown out,
+// and candidatePodCheckLocked after it. The promotion checks the pod again
+// on its own connection (FailoverOptions.OnlyPod).
+//
+// At least failoverRetryBackoff after the last failover and at most
+// maxReassertUndoRetries times in a row, as for a re-assert that was
+// undone: a primary that keeps being fenced waits out the cooldown.
+func (tm *TopologyManager) repromotionAt(target string, lastFailover time.Time) (at time.Time, pod string, ok bool) {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	// lastFailover is another time when an unresolved attempt or a
+	// restored anchor moved the cooldown's start: that is no failover to
+	// target this process knows the outcome of.
+	if target == "" || target != tm.lastFailoverTarget || !lastFailover.Equal(tm.lastFailover) || tm.repromotions >= maxReassertUndoRetries {
+		return time.Time{}, "", false
+	}
+	if tm.lastActiveSite != "" && tm.lastActiveSite != target {
+		return time.Time{}, "", false
+	}
+	// Status stores both times to the second.
+	if tm.lastPrimarySite != target || tm.lastPrimaryPod == "" ||
+		tm.lastPrimaryAt.Truncate(time.Second).Before(lastFailover.Truncate(time.Second)) {
+		return time.Time{}, "", false
+	}
+	for i := range tm.sites {
+		if tm.sites[i].state == state.StateWritable {
+			return time.Time{}, "", false
+		}
+	}
+	if s := tm.getSite(target); s == nil || s.polledPod != tm.lastPrimaryPod {
+		return time.Time{}, "", false
+	}
+	return lastFailover.Add(failoverRetryBackoff), tm.lastPrimaryPod, true
+}
+
+// failoverCooldownFrom is the event the anti-flap cooldown of an emergency
+// failover runs from. An unresolved attempt counts as a failover at its
+// attemptAt.
+func (tm *TopologyManager) failoverCooldownFrom() time.Time {
+	tm.mu.RLock()
+	from := tm.lastFailover
+	if tm.cooldownAnchor.After(from) {
+		from = tm.cooldownAnchor
+	}
+	tm.mu.RUnlock()
+	return tm.attemptCooldownStart(from)
+}
+
+// repromotionPreferred is the last failover's target while it is the only
+// site the cooldown lets through (repromotionAt), "" otherwise. The picker
+// takes it over a site that holds the same data and would only wait the
+// cooldown out.
+func (tm *TopologyManager) repromotionPreferred() string {
+	from := tm.failoverCooldownFrom()
+	if from.IsZero() || !tm.clock.Now().Before(from.Add(tm.failoverCooldown)) {
+		return ""
+	}
+	tm.mu.RLock()
+	target := tm.lastFailoverTarget
+	tm.mu.RUnlock()
+	if _, _, ok := tm.repromotionAt(target, from); !ok {
+		return ""
+	}
+	return target
 }
 
 // syncFenceFailureRemovals lets an administrator's removal of an

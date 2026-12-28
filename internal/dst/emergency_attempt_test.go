@@ -749,7 +749,7 @@ func TestArmUnreadAttempts_DisarmOnlyWhatNothingFollowed(t *testing.T) {
 			}
 			if tc.laterPoll != 0 {
 				r.pollStartAt = at.Add(5 * time.Second)
-				r.notePromotionPoll(tc.laterPoll)
+				r.notePromotionPoll(tc.laterPoll, "")
 				r.armPromotion("alpha", r.pollStartAt)
 			}
 			r.cluster.BeginPoll(resPoll)
