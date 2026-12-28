@@ -502,6 +502,11 @@ func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient my
 		tm.finishCloneIdentity(ctx, site)
 		return
 	}
+	if polled != nil && tm.silentThisPoll(polled) {
+		// It would only cost the poll another timeout; the record waits
+		// for the next look.
+		return
+	}
 	var st *mysql.CloneStatus
 	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		var err error
@@ -608,11 +613,6 @@ func (tm *TopologyManager) settlePendingCloneIdentities(ctx context.Context) {
 				tm.finishCloneIdentity(ctx, name)
 			}
 			tm.cloneIdentity.settleMu.Unlock()
-			continue
-		}
-		if tm.silentThisPoll(site) {
-			// It would only cost the poll another timeout; the record
-			// waits for the next look.
 			continue
 		}
 		tm.lookAtCloneIdentity(ctx, site.mysql, name, site)

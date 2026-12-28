@@ -151,3 +151,50 @@ func TestReadFailed_PendingCloneIdentityReadOnce(t *testing.T) {
 		}
 	})
 }
+
+// A record whose outcome is known is only removed, which reads no server: it
+// is removed while the recipient is down.
+func TestReadFailed_DecidedCloneRecordRemovedWhileTheRecipientIsDown(t *testing.T) {
+	first, store := interruptedClone(t, cloneTestUUID0, cloneTestUUID0)
+	next := first.successor(store)
+	store.set(func(s *memCloneIdentityStore) { s.resolveErr = errors.New("api unavailable") })
+	next.tm.settlePendingCloneIdentities(context.Background())
+	if _, ok := store.get("dc2"); !ok || len(next.reported) != 1 {
+		t.Fatalf("setup: record kept = %v, reported = %v, want it kept with one report", ok, next.reported)
+	}
+	store.set(func(s *memCloneIdentityStore) { s.resolveErr = nil })
+	next.tm.mu.Lock()
+	next.tm.sites[1].probeFailed = true
+	next.tm.mu.Unlock()
+	next.tm.cloneIdentity.nextLook = time.Time{}
+	next.tm.settlePendingCloneIdentities(context.Background())
+	if _, ok := store.get("dc2"); ok {
+		t.Fatal("the record was not removed while the recipient was down")
+	}
+}
+
+// One lost read does not put a due review of an own-loss report off by its
+// interval: the report keeps the only standby out of a failover.
+func TestReadFailed_OwnLossReviewStaysDue(t *testing.T) {
+	f := newWitnessFixture(t, witnessPrimarySet, witnessPrimarySet, witnessHolderSet)
+	f.poll(t, 6)
+	if rec := ownLossOf(f.tm, "dc2"); rec == nil || !rec.witness {
+		t.Fatalf("setup: dc2 own-loss record = %+v, want a witness report", rec)
+	}
+	setGTID(f.dc3, witnessPrimarySet)
+	f.clk.Advance(gtidAuditInterval)
+	f.dc2.mockMySQL.mu.Lock()
+	f.dc2.mockMySQL.replicaStatusErr = mysqldriver.ErrInvalidConn
+	f.dc2.mockMySQL.mu.Unlock()
+	f.poll(t, 1)
+	if ownLossOf(f.tm, "dc2") == nil {
+		t.Fatal("setup: the report ended in the poll that lost the read")
+	}
+	f.dc2.mockMySQL.mu.Lock()
+	f.dc2.mockMySQL.replicaStatusErr = nil
+	f.dc2.mockMySQL.mu.Unlock()
+	f.poll(t, 2)
+	if rec := ownLossOf(f.tm, "dc2"); rec != nil {
+		t.Fatalf("dc2 own-loss record = %+v two polls after the lost read, want it reviewed and ended", rec)
+	}
+}

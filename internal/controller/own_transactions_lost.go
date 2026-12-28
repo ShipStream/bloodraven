@@ -1144,6 +1144,11 @@ func (tm *TopologyManager) reviewOwnLossReports(ctx context.Context) bool {
 	var due []string
 	for name, rec := range tm.ownLoss {
 		if (rec.witness || rec.detectedBy == "") && !now.Before(rec.reviewAfter) {
+			if site := tm.getSite(name); site != nil && site.readFailed {
+				// The review stays due: the site may be needed for a
+				// failover before the next interval ends.
+				continue
+			}
 			rec.reviewAfter = now.Add(gtidAuditInterval)
 			due = append(due, name)
 		}
@@ -1154,7 +1159,7 @@ func (tm *TopologyManager) reviewOwnLossReports(ctx context.Context) bool {
 	changed := false
 	for _, name := range due {
 		site := tm.getSite(name)
-		if site == nil || site.state != state.StateReadOnly || tm.silentThisPoll(site) {
+		if site == nil || site.state != state.StateReadOnly {
 			continue
 		}
 		// Only a read-only site is reviewed, by its live flag (the tracked
