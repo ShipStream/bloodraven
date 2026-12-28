@@ -888,7 +888,9 @@ const (
 	// had started, empty the target: delete and recreate the group, or
 	// delete the group's MySQL pods and PVCs together, wait until the
 	// operator has re-created every claim `Bound` and every pod `Running`,
-	// then delete the restore Job. `Ready=False` with reason
+	// then delete the restore Job. With encryption at rest, only delete and
+	// recreate the group. If the Job is already gone, the operator creates
+	// the next one by itself. `Ready=False` with reason
 	// `InitFromBackupFailed` says the same.
 	EventRestoreFailed = "RestoreFailed"
 	// The active site an `initFromBackup` restore would load into is
@@ -898,7 +900,9 @@ const (
 	// while the load ran without InnoDB's redo log, and refuses to start
 	// again (`MY-013598` in its log). The data directory is lost and held
 	// only this load: delete the group's MySQL pods and PVCs, wait until they
-	// are back, then delete the restore Job. The message has the command.
+	// are back, then delete the restore Job if there still is one. With
+	// encryption at rest, delete the group and create it again instead. The
+	// message says which applies and has the command.
 	EventRestoreTargetLost = "RestoreTargetLost"
 	// The operator could not confirm that a MySQL setting a restore changes
 	// for its own run is back at the configured value. After an

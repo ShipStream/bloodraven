@@ -318,6 +318,20 @@ func TestPITRNativeConfiguredSettings(t *testing.T) {
 		{"loose_innodb_flush_log_at_trx_commit": "0", "innodb_flush_log_at_trx_commit": "1"},
 		{"innodb_redo_log_capacity": "2G"},
 		{"loose_innodb_redo_log_capacity": "4G", "innodb_redo_log_capacity": "2G"},
+		{"sync_binlog": "100 # every hundred"},
+		{"sync_binlog": "100#every hundred"},
+		{"sync_binlog": `"1K"`},
+		{"sync_binlog": `'7' # "quoted"`},
+		{"innodb_flush_log_at_trx_commit": `"0"# fast`},
+		{"innodb_redo_log_capacity": `"2G" # two`},
+		{"local_infile": "ON # on"},
+		{"local_infile": `"ON"`},
+		{"local_infile": "'0'#off"},
+		{"local_infile": "# nothing"},
+		{"local_infile": `""`},
+		{"enable_local_infile": "# nothing"},
+		{"skip_local_infile": "# nothing"},
+		{"skip_innodb_dedicated_server": "'0' # on"},
 	}
 	for _, opt := range []string{"local_infile", "innodb_dedicated_server"} {
 		for _, prefix := range []string{"", "enable_", "disable_", "skip_"} {
@@ -379,12 +393,10 @@ func TestPITRNativeConfiguredSettings(t *testing.T) {
 			optSyncBinlog:          fmt.Sprint(*cfg.syncBinlog),
 			optFlushLogAtTrxCommit: fmt.Sprint(*cfg.flushLogAtTrxCommit),
 			optLocalInfile:         strings.ToUpper(fmt.Sprint(cfg.localInfile)),
-			optRedoLogCapacity:     fmt.Sprint(defaultRedoLogCapacity),
-			optDedicatedServer:     strings.ToUpper(fmt.Sprint(cfg.redoLogSized)),
 		}
-		if cfg.redoLogCapacity > 0 {
-			got[optRedoLogCapacity] = fmt.Sprint(cfg.redoLogCapacity)
-			got[optDedicatedServer] = "FALSE" // sized by its capacity
+		// The redo log is sized by its capacity or by a dedicated server.
+		if sized := effective[optDedicatedServer] == "TRUE" || effective[optRedoLogCapacity] != fmt.Sprint(defaultRedoLogCapacity); sized != cfg.redoLogSized {
+			t.Errorf("%v: redo log sized: %v, but mysqld has %q, dedicated %q", cases[i], cfg.redoLogSized, effective[optRedoLogCapacity], effective[optDedicatedServer])
 		}
 		for opt, value := range got {
 			if effective[opt] != value {

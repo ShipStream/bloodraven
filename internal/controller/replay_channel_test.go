@@ -71,7 +71,9 @@ func replayChannelState(m *mockMySQL) (present bool, removals int, settingsBesid
 // get its settings back.
 func TestInitRestoreRemovesReplayChannelBeforeItSucceeds(t *testing.T) {
 	for _, deleted := range []bool{false, true} {
-		r, c, seed, job := replayFixture(t, noPreparation)
+		r, c, seed, job := replayFixture(t, func(tm *TopologyManager, seed *mockMySQL) {
+			tm.getSite("iad").mysql = &uuidMockMySQL{mockMySQL: seed, uuid: func() (string, error) { return "server-a", nil }}
+		})
 		setReplayChannel(seed, func(context.Context) error { return errors.New("access denied") })
 		endRestoreJob(t, c, job, batchv1.JobComplete)
 		rs, wait := stepInitRestore(t, r, c)
@@ -108,13 +110,17 @@ func TestInitRestoreRetryRemovesReplayChannelFirst(t *testing.T) {
 		why     string
 	}{
 		{errors.New("access denied"), reasonReplayChannel},
-		{mysql.ErrReplayChannelBusy, errReplayChannelRemoving.Error()},
+		// It says nothing about the attempt that failed.
+		{mysql.ErrReplayChannelBusy, reasonReplayChannel},
 	} {
 		setReplayChannel(seed, func(context.Context) error { return tc.removal })
 		rs, wait := stepInitRestore(t, r, c)
 		if _, exists := restoreJobExists(t, c, job.Name); exists || rs.Phase != v1beta1.BackupPhaseFailed || wait == 0 || !strings.HasPrefix(rs.Message, "restore job failed; the retry waits until site iad is clean") ||
 			!strings.HasSuffix(rs.Message, tc.why) || strings.Count(rs.Message, "the retry waits") != 1 {
 			t.Fatalf("%v: restore = %+v, wait %v, Job exists: %v", tc.removal, rs, wait, exists)
+		}
+		if _, ready := initRestoreReadyCondition(fetchGroup(t, c, "lion")); !strings.Contains(ready, "creates a new restore Job by itself") || strings.Contains(ready, "delete the restore Job") {
+			t.Fatalf("no Job is left to delete: %s", ready)
 		}
 	}
 	setReplayChannel(seed, nil)
@@ -737,6 +743,30 @@ func TestEnsureReplayChannelRemoved(t *testing.T) {
 		}
 		if _, removals, _ := replayChannelState(mocks["iad"]); removals != 1 {
 			t.Fatalf("%d removals, want 1", removals)
+		}
+	})
+	t.Run("one that fails late", func(t *testing.T) {
+		tm, mocks := fenceTopologyManager(fg)
+		release := make(chan struct{})
+		setReplayChannel(mocks["iad"], func(context.Context) error { <-release; return errors.New("access denied") })
+		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); !errors.Is(err, errReplayChannelRemoving) {
+			t.Fatalf("err = %v", err)
+		}
+		close(release)
+		tm.joinWork()
+		setReplayChannel(mocks["iad"], func(context.Context) error { return mysql.ErrReplayChannelBusy })
+		for range 2 {
+			if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); err == nil || restoreWorkRunning(err) || replayChannelReason(err) != reasonReplayChannel {
+				t.Fatalf("err = %v, want the failure until a removal succeeds", err)
+			}
+		}
+		setReplayChannel(mocks["iad"], nil)
+		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); err != nil {
+			t.Fatal(err)
+		}
+		setReplayChannel(mocks["iad"], func(context.Context) error { return mysql.ErrReplayChannelBusy })
+		if err := tm.EnsureReplayChannelRemoved(ctx, "iad", "", grace); !errors.Is(err, errReplayChannelRemoving) {
+			t.Fatalf("err = %v, want the failure forgotten", err)
 		}
 	})
 	t.Run("a cancelled reconcile leaves it running", func(t *testing.T) {

@@ -1554,6 +1554,7 @@ _REDO_SETTING = "innodb_redo_log_capacity"
 _REDO_LEFT = "cannot put the redo log capacity back; the operator does"
 # The server rounds the redo log capacity down to whole MiB.
 _REDO_UNIT = 1024 * 1024
+_REDO_DEFAULT = 100 * _REDO_UNIT  # what DEFAULT sets
 # The server's start time is its clock less Uptime, read apart, so it can
 # differ by a second or two within one boot, if a sample took no longer than
 # _BOOT_SAMPLE_SECONDS.
@@ -1666,15 +1667,21 @@ class _ServerSettings:
         return session
 
     def raise_redo(self, session):
+        """Only from the server's default, which the put-back sets again.
+        The raised size itself is what a killed attempt left. Any other one
+        was set at runtime or with SET PERSIST, and nothing could put it
+        back."""
         want = self.doc["redoCapacityBytes"] if self.doc else 0
         if not want:
             return
         try:
             have = _read_global(session, _REDO_SETTING)
-            self.redo_pending = True
-            if have >= want:
+            left = have == want // _REDO_UNIT * _REDO_UNIT
+            if left or have != _REDO_DEFAULT:
+                self.redo_pending = left
                 print("BLOODRAVEN_RESTORE_REDO_CAPACITY_KEPT bytes={}".format(have), flush=True)
                 return
+            self.redo_pending = True
             session.run_sql("SET GLOBAL {}={}".format(_REDO_SETTING, want))
             print("BLOODRAVEN_RESTORE_REDO_CAPACITY_RAISED from={} to={}".format(have, want), flush=True)
         except Exception as e:  # noqa: BLE001

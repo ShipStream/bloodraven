@@ -2,9 +2,11 @@ package controller
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -58,8 +60,6 @@ const (
 	// maxRestoreRedoLogCapacity bounds the redo log of a restore; the size
 	// is otherwise a tenth of the site's data volume, which it shares.
 	maxRestoreRedoLogCapacity = 4096 * mebibyte
-	// maxRedoLogCapacity is the largest innodb_redo_log_capacity MySQL takes.
-	maxRedoLogCapacity = 1 << 39
 
 	optSyncBinlog          = "sync-binlog"
 	optFlushLogAtTrxCommit = "innodb-flush-log-at-trx-commit"
@@ -101,9 +101,6 @@ type configuredRestoreSettings struct {
 	syncBinlog          *uint32
 	flushLogAtTrxCommit *uint8
 	localInfile         bool
-	// redoLogCapacity is the configured capacity, 0 when the my.cnf sets
-	// none that MySQL takes.
-	redoLogCapacity uint64
 	// redoLogSized reports that the my.cnf sizes the redo log one way or
 	// another. A restore then leaves it alone.
 	redoLogSized bool
@@ -114,20 +111,24 @@ type configuredRestoreSettings struct {
 // back exactly is left nil and named in the error; the rest is still valid.
 func restoreSettingsForSite(fg *v1beta1.MysqlFailoverGroup, site string) (configuredRestoreSettings, error) {
 	var out configuredRestoreSettings
-	spec := siteSpecNamed(fg, site)
+	spec := fg.Spec.SiteByName(site)
 	if spec == nil {
 		return out, fmt.Errorf("site %q is not in the group's spec", site)
 	}
 	settings := map[string]string{}
 	dedicated := false
 	for _, line := range strings.Split(generateMyCnf(fg, false, *spec), "\n") {
-		key, value, _ := strings.Cut(line, "=")
-		settings[key] = strings.TrimSpace(value)
+		key, value, assigned := strings.Cut(line, "=")
+		value = myCnfValue(value)
+		settings[key] = value
+		if assigned && value == "" {
+			value = "OFF" // only an option without a "=" is on
+		}
 		// The lines are sorted and MySQL honours the last occurrence.
-		if on, ok := mysqlBoolOption(optLocalInfile, key, settings[key]); ok {
+		if on, ok := mysqlBoolOption(optLocalInfile, key, value); ok {
 			out.localInfile = on
 		}
-		if on, ok := mysqlBoolOption(optDedicatedServer, key, settings[key]); ok {
+		if on, ok := mysqlBoolOption(optDedicatedServer, key, value); ok {
 			dedicated = on
 		}
 	}
@@ -141,11 +142,6 @@ func restoreSettingsForSite(fg *v1beta1.MysqlFailoverGroup, site string) (config
 	}
 	if dedicated {
 		out.redoLogSized = true
-	}
-	if _, v, ok := effectiveMySQLOption(settings, optRedoLogCapacity); ok {
-		if n, err := parseMySQLSize(v); err == nil && n <= maxRedoLogCapacity {
-			out.redoLogCapacity = n
-		}
 	}
 
 	var errs []error
@@ -179,13 +175,27 @@ func restoreSettingsForSite(fg *v1beta1.MysqlFailoverGroup, site string) (config
 	return out, errors.Join(errs...)
 }
 
-func siteSpecNamed(fg *v1beta1.MysqlFailoverGroup, site string) *v1beta1.SiteSpec {
-	for i := range fg.Spec.Sites {
-		if fg.Spec.Sites[i].Name == site {
-			return &fg.Spec.Sites[i]
+// myCnfValue is what mysqld makes of the value of a my.cnf option: a comment
+// ends it, unless the # is quoted, and one pair of quotes around it goes.
+func myCnfValue(value string) string {
+	quote, escaped := byte(0), false
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case quote == 0 && c == '#':
+			value = value[:i]
+		case (c == '"' || c == '\'') && !escaped && quote == 0:
+			quote = c
+		case c == quote && !escaped:
+			quote = 0
 		}
+		escaped = quote != 0 && c == '\\' && !escaped
 	}
-	return nil
+	value = strings.TrimSpace(value)
+	if n := len(value); n > 1 && (value[0] == '"' || value[0] == '\'') && value[n-1] == value[0] {
+		value = value[1 : n-1]
+	}
+	return value
 }
 
 // mysqlBoolOption reports whether the my.cnf line key=value sets the boolean
@@ -251,7 +261,7 @@ func restoreRedoCapacity(fg *v1beta1.MysqlFailoverGroup, site string) int64 {
 // restoreTargetVolume is the size of site's data volume, the smaller of what
 // the spec asks for and what the claim is observed to hold, 0 when unknown.
 func restoreTargetVolume(fg *v1beta1.MysqlFailoverGroup, site string) int64 {
-	spec := siteSpecNamed(fg, site)
+	spec := fg.Spec.SiteByName(site)
 	if spec == nil {
 		return 0
 	}
@@ -322,11 +332,9 @@ func restoreSettingsEnv(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, sit
 		Configured: map[string]string{
 			"sync_binlog":                    strconv.FormatUint(uint64(*cfg.syncBinlog), 10),
 			"innodb_flush_log_at_trx_commit": strconv.FormatUint(uint64(*cfg.flushLogAtTrxCommit), 10),
-			"innodb_redo_log_capacity":       "DEFAULT",
+			// A restore raises it only where the my.cnf does not size it.
+			"innodb_redo_log_capacity": "DEFAULT",
 		},
-	}
-	if cfg.redoLogCapacity > 0 {
-		doc.Configured["innodb_redo_log_capacity"] = strconv.FormatUint(cfg.redoLogCapacity, 10)
 	}
 	if !cfg.redoLogSized {
 		doc.RedoCapacityBytes = restoreRedoCapacity(fg, site)
@@ -437,7 +445,8 @@ var errRedoLogUnread = errors.New("the state of InnoDB's redo log could not be r
 
 // EnsureRedoLogEnabled returns nil once site's InnoDB redo log reads enabled.
 // It starts turning a disabled one back on, one statement at a time, waits
-// for grace at most and returns errRedoLogEnabling while the statement runs.
+// for grace at most and returns errRedoLogEnabling while the statement runs,
+// or, once one has failed, that failure until another succeeds.
 func (tm *TopologyManager) EnsureRedoLogEnabled(ctx context.Context, site string, grace time.Duration) error {
 	s := tm.getSite(site)
 	if s == nil {
@@ -448,16 +457,18 @@ func (tm *TopologyManager) EnsureRedoLogEnabled(ctx context.Context, site string
 		return errRestoreSettingsUnsupported
 	}
 	on, err := withMySQLSafetyTimeoutValue(ctx, k.RedoLogEnabled)
+	work := &tm.redoLogEnable
 	if errors.Is(err, mysql.ErrRedoLogSwitching) {
-		return errRedoLogEnabling
+		return tm.restoreWorkPending(work, site, errRedoLogEnabling)
 	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", errRedoLogUnread, err)
 	}
 	if on {
+		tm.forgetRestoreWorkFailure(work)
 		return nil
 	}
-	done, err := tm.startRestoreWork(&tm.redoLogEnable, redoLogEnableTimeout, errRedoLogEnabling, func(ctx context.Context) error {
+	done, err := tm.startRestoreWork(work, site, redoLogEnableTimeout, errRedoLogEnabling, mysql.ErrRedoLogSwitching, func(ctx context.Context) error {
 		start := time.Now()
 		err := k.EnableRedoLog(ctx)
 		switch {
@@ -472,7 +483,7 @@ func (tm *TopologyManager) EnsureRedoLogEnabled(ctx context.Context, site string
 	if err != nil {
 		return err
 	}
-	return awaitRestoreWork(ctx, done, grace, errRedoLogEnabling, mysql.ErrRedoLogSwitching)
+	return tm.awaitRestoreWork(ctx, work, site, done, grace, errRedoLogEnabling, mysql.ErrRedoLogSwitching)
 }
 
 // EnsureRedoLogEnabled is the TopologyManager method on the group's running
@@ -660,9 +671,11 @@ func (r *MysqlFailoverGroupReconciler) redoLogOffLoadRunning(ctx context.Context
 // not succeeded, and its redo log, which an interrupted load leaves off, is
 // not back on. A mysqld that does not stop in time then loses the data
 // directory. It turns the log back on; the caller has established that no
-// load runs. A server that does not answer is not held: replacing its pod may
-// be the repair. Nor is one that the restore did not load, which is not the
-// operator's to change here.
+// load runs. A server that does not answer is held only while its container is
+// Ready, as its mysqld then runs and the read just timed out; otherwise
+// replacing its pod may be the repair, as it is where no connection can be
+// made (needsNewPod). Nor is one held that the restore did not load, which is
+// not the operator's to change here.
 func (r *MysqlFailoverGroupReconciler) redoLogHoldsSeed(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string) string {
 	if r.Runner == nil || !restoreInFlight(fg) || fg.Status.Restore == nil || fg.Status.Restore.TargetSite != site {
 		return ""
@@ -679,10 +692,58 @@ func (r *MysqlFailoverGroupReconciler) redoLogHoldsSeed(ctx context.Context, fg 
 			err = tm.EnsureRedoLogEnabled(ctx, site, redoLogEnableGrace)
 		}
 	}
-	if err == nil || errors.Is(err, errRedoLogUnread) && !mysqlAnswered(err) && !tm.restoreWorkInProgress(&tm.redoLogEnable) {
+	if err == nil {
 		return ""
 	}
+	if errors.Is(err, errRedoLogUnread) && !mysqlAnswered(err) && !tm.restoreWorkInProgress(&tm.redoLogEnable) {
+		if needsNewPod(err) {
+			return ""
+		}
+		ready, podErr := r.seedMySQLReady(ctx, fg, site)
+		if podErr != nil {
+			err = errors.Join(err, podErr)
+		} else if !ready {
+			return ""
+		}
+	}
 	return err.Error()
+}
+
+// seedMySQLReady reports whether a mysql container on site is Ready. The cache
+// may be behind, and the caller acts on a false: it asks the API server.
+func (r *MysqlFailoverGroupReconciler) seedMySQLReady(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string) (bool, error) {
+	var pods corev1.PodList
+	if err := r.restoreHoldReader().List(ctx, &pods, client.InNamespace(fg.Namespace), client.MatchingLabels{
+		labelAppName: "mysql", labelInstance: fg.Name, v1beta1.SiteLabel: site,
+	}); err != nil {
+		return false, fmt.Errorf("list the pods of site %s: %w", site, err)
+	}
+	for i := range pods.Items {
+		// The status of a pod on a lost node stays as it was; such a pod is
+		// being deleted before long.
+		if pods.Items[i].DeletionTimestamp != nil {
+			continue
+		}
+		for _, cs := range pods.Items[i].Status.ContainerStatuses {
+			if cs.Name == "mysql" && cs.Ready {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// needsNewPod reports whether err says that the operator and a server that
+// runs agree on no connection: a certificate that is not valid, or TLS that
+// only one side wants. Waiting does not change that, and a new pod may.
+func needsNewPod(err error) bool {
+	var refused *mysqldriver.MySQLError
+	var cert *tls.CertificateVerificationError
+	var record tls.RecordHeaderError
+	var alert *net.OpError
+	return errors.As(err, &refused) && refused.Number == secureTransportRequiredCode ||
+		errors.Is(err, mysqldriver.ErrNoTLS) || errors.As(err, &cert) || errors.As(err, &record) ||
+		errors.As(err, &alert) && (alert.Op == "remote error" || alert.Op == "local error")
 }
 
 // secureTransportRequiredCode is MySQL's answer to a login without TLS under
@@ -733,7 +794,7 @@ func (r *MysqlFailoverGroupReconciler) settleInitRestoreSettings(ctx context.Con
 	}
 	// Another server is not changed. The check after the settings read back
 	// covers one that replaced the target meanwhile.
-	loaded := job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation]
+	loaded := restoreJobServerUUID(fg.Status.Restore, job)
 	lost, err = r.restoreTargetReplaced(ctx, fg, loaded, site)
 	if err == nil && lost == "" {
 		err = r.ensureInitRestoreSettings(ctx, fg, site, loaded, job)
@@ -815,6 +876,10 @@ const redoLogLostCode = "MY-013598"
 // mysqld dies, before the next start has refused.
 const lostRestoreSeedWatch = 10 * time.Minute
 
+// lostRestoreSeedLogTimeout bounds one read of a log: the kubelet of a node
+// that is gone never answers, and a reconcile waits for it.
+const lostRestoreSeedLogTimeout = 5 * time.Second
+
 // lostRestoreSeed says why the seed will not come back: its mysqld was killed
 // during a load without the redo log, and the log of its failed start says
 // so. lost is "" without that evidence, and down then reports a mysqld that
@@ -842,9 +907,11 @@ func (r *MysqlFailoverGroupReconciler) lostRestoreSeed(ctx context.Context, fg *
 			}
 			// The log of the container that ended last: the previous one
 			// once another runs.
+			logCtx, cancel := context.WithTimeout(ctx, lostRestoreSeedLogTimeout)
 			tail, err := r.Clientset.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
 				Container: "mysql", Previous: cs.State.Running != nil, TailLines: ptr64(200), LimitBytes: ptr64(256 << 10),
-			}).DoRaw(ctx)
+			}).DoRaw(logCtx)
+			cancel()
 			if err != nil {
 				log.FromContext(ctx).Info("cannot read why the restore's target does not start", "site", site, "pod", pod.Name, "reason", err.Error())
 				continue
@@ -895,7 +962,7 @@ func (r *MysqlFailoverGroupReconciler) noteInitRestoreWaiting(ctx context.Contex
 	}
 	next.Phase, next.JobName, next.JobUID = v1beta1.BackupPhaseRunning, job.Name, string(job.UID)
 	next.TargetSite, next.Message = site, msg
-	next.TargetServerUUID = job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation]
+	next.TargetServerUUID = restoreJobServerUUID(fg.Status.Restore, job)
 	if next.StartTime == nil {
 		now := metav1.Now()
 		next.StartTime = &now
@@ -1060,7 +1127,7 @@ func (r *MysqlFailoverGroupReconciler) settleSchemaRestoreSettings(ctx context.C
 		return "", 0
 	}
 	overdue := r.schemaSettleOverdue(fg)
-	stopped, err := schemaRestorePodsStopped(ctx, r.restoreHoldReader(), fg, site)
+	stopped, confirmed, err := schemaRestorePodsStopped(ctx, r.restoreHoldReader(), fg, site)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "cannot tell whether the pods of the in-place restore stopped", "site", site)
 	}
@@ -1073,7 +1140,7 @@ func (r *MysqlFailoverGroupReconciler) settleSchemaRestoreSettings(ctx context.C
 		return "", restorePodStopRetry
 	case err != nil:
 		warning = restoreSettingsWarning(site, reasonNoManager, localInfileRemedy(fg, site))
-	case warning == "" && !stopped:
+	case warning == "" && !confirmed:
 		warning = restoreSettingsWarning(site, reasonPodsNotStopped, localInfileRemedy(fg, site))
 	}
 	return warning, 0
@@ -1082,31 +1149,36 @@ func (r *MysqlFailoverGroupReconciler) settleSchemaRestoreSettings(ctx context.C
 // schemaRestorePodsStopped reports whether no restore of fg can change site's
 // settings any more. Unlike restoreExecutionStopped it takes the run's own Job
 // as over, which the caller has established, and a pod whose deletion grace
-// period passed as stopped: when its node is gone nothing ever confirms that.
-func schemaRestorePodsStopped(ctx context.Context, reader client.Reader, fg *v1beta1.MysqlFailoverGroup, site string) (bool, error) {
+// period passed as stopped: when its node is gone nothing ever confirms that,
+// and confirmed is false.
+func schemaRestorePodsStopped(ctx context.Context, reader client.Reader, fg *v1beta1.MysqlFailoverGroup, site string) (stopped, confirmed bool, err error) {
 	selector := client.MatchingLabels{labelAppName: restoreJobAppName, v1beta1.FailoverGroupLabel: fg.Name}
 	var jobs batchv1.JobList
 	if err := reader.List(ctx, &jobs, client.InNamespace(fg.Namespace), selector); err != nil {
-		return false, fmt.Errorf("list restore jobs of group %s: %w", fg.Name, err)
+		return false, false, fmt.Errorf("list restore jobs of group %s: %w", fg.Name, err)
 	}
 	own := inPlaceRestoreJobName(fg.Name, site)
 	for i := range jobs.Items {
 		if jobs.Items[i].Name != own && !jobFinished(&jobs.Items[i]) {
-			return false, nil
+			return false, false, nil
 		}
 	}
 	var pods corev1.PodList
 	if err := reader.List(ctx, &pods, client.InNamespace(fg.Namespace), selector); err != nil {
-		return false, fmt.Errorf("list restore pods of group %s: %w", fg.Name, err)
+		return false, false, fmt.Errorf("list restore pods of group %s: %w", fg.Name, err)
 	}
+	confirmed = true
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed &&
-			(pod.DeletionTimestamp == nil || time.Now().Before(pod.DeletionTimestamp.Time)) {
-			return false, nil
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
 		}
+		if pod.DeletionTimestamp == nil || time.Now().Before(pod.DeletionTimestamp.Time) {
+			return false, false, nil
+		}
+		confirmed = false
 	}
-	return true, nil
+	return true, confirmed, nil
 }
 
 func (r *MysqlFailoverGroupReconciler) warnRestoreSettings(fg *v1beta1.MysqlFailoverGroup, warning string) {

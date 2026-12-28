@@ -63,15 +63,16 @@ func (tm *TopologyManager) EnsureReplayChannelRemoved(ctx context.Context, site,
 	}
 	// A removal that runs may still send its statements, whatever the server
 	// answers now.
-	if tm.restoreWorkInProgress(&tm.replayChannelRemoval) {
-		return errReplayChannelRemoving
+	work := &tm.replayChannelRemoval
+	if tm.restoreWorkInProgress(work) {
+		return tm.restoreWorkPending(work, site, errReplayChannelRemoving)
 	}
 	present, err := withMySQLSafetyTimeoutValue(ctx, func(ctx context.Context) (bool, error) {
 		return k.ReplayChannelPresent(ctx, serverUUID)
 	})
 	switch {
 	case errors.Is(err, mysql.ErrReplayChannelBusy):
-		return errReplayChannelRemoving
+		return tm.restoreWorkPending(work, site, errReplayChannelRemoving)
 	case errors.Is(err, mysql.ErrReplayChannelOtherServer):
 		// Not clean: the recorded server was not asked. A server that was
 		// replaced is found by restoreTargetReplaced.
@@ -80,9 +81,10 @@ func (tm *TopologyManager) EnsureReplayChannelRemoved(ctx context.Context, site,
 		return fmt.Errorf("%w: %w", mysql.ErrRestoreSettingsUnread, err)
 	}
 	if !present {
+		tm.forgetRestoreWorkFailure(work)
 		return nil
 	}
-	done, err := tm.startRestoreWork(&tm.replayChannelRemoval, replayChannelRemoveTimeout, errReplayChannelRemoving, func(ctx context.Context) error {
+	done, err := tm.startRestoreWork(work, site, replayChannelRemoveTimeout, errReplayChannelRemoving, mysql.ErrReplayChannelBusy, func(ctx context.Context) error {
 		start := time.Now()
 		err := k.RemoveReplayChannel(ctx, serverUUID)
 		switch {
@@ -96,7 +98,7 @@ func (tm *TopologyManager) EnsureReplayChannelRemoved(ctx context.Context, site,
 	if err != nil {
 		return err
 	}
-	return awaitRestoreWork(ctx, done, grace, errReplayChannelRemoving, mysql.ErrReplayChannelBusy)
+	return tm.awaitRestoreWork(ctx, work, site, done, grace, errReplayChannelRemoving, mysql.ErrReplayChannelBusy)
 }
 
 // EnsureReplayChannelRemoved is the TopologyManager method on the group's
@@ -109,22 +111,35 @@ func (r *TopologyManagerRunner) EnsureReplayChannelRemoved(ctx context.Context, 
 	return tm.EnsureReplayChannelRemoved(ctx, site, serverUUID, grace)
 }
 
-// startRestoreWork runs work in the background and returns the channel its
-// outcome arrives on. slot holds the work's cancel function while it runs;
-// then no second one starts, and the error is running. The work outlives the
-// reconcile that asked for it, so it is part of what joinWork waits for, and
-// a manager that is retired or stopped gives up its wait (abortRestoreWork).
-func (tm *TopologyManager) startRestoreWork(slot *context.CancelFunc, timeout time.Duration, running error, work func(context.Context) error) (<-chan error, error) {
+// restoreWork is one kind of statement the operator sends after a restore and
+// does not wait out.
+type restoreWork struct {
+	// cancel ends the wait for the one that runs now, nil when none does.
+	cancel context.CancelFunc
+	// failed is why the last attempt on site failed, nil once one succeeded.
+	// A failure after the grace period is known only here.
+	site   string
+	failed error
+}
+
+// startRestoreWork runs work on site in the background and returns the channel
+// its outcome arrives on. While slot has one that runs no second one starts,
+// and the error is running, or why the last attempt failed. The work outlives
+// the reconcile that asked for it, so it is part of what joinWork waits for,
+// and a manager that is retired or stopped gives up its wait
+// (abortRestoreWork). busy is the error of work that found another session at
+// it, which is no failure.
+func (tm *TopologyManager) startRestoreWork(slot *restoreWork, site string, timeout time.Duration, running, busy error, work func(context.Context) error) (<-chan error, error) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	if tm.retired || tm.Stopped() {
 		return nil, errors.New("the topology manager is stopping")
 	}
-	if *slot != nil {
-		return nil, running
+	if slot.cancel != nil {
+		return nil, slot.pending(site, running)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	*slot = cancel
+	slot.cancel = cancel
 	done := make(chan error, 1)
 	tm.detachedWork.Add(1)
 	go func() {
@@ -132,36 +147,62 @@ func (tm *TopologyManager) startRestoreWork(slot *context.CancelFunc, timeout ti
 		defer cancel()
 		err := work(ctx)
 		tm.mu.Lock()
-		*slot = nil
+		slot.cancel = nil
+		if !errors.Is(err, busy) && !errors.Is(err, context.Canceled) {
+			slot.site, slot.failed = site, err
+		}
 		tm.mu.Unlock()
 		done <- err
 	}()
 	return done, nil
 }
 
-// awaitRestoreWork waits for grace at most, and returns running when the work
-// is not done by then or found another session at it (busy).
-func awaitRestoreWork(ctx context.Context, done <-chan error, grace time.Duration, running, busy error) error {
+// pending is what to report while work on site has no outcome: running, or
+// why the last attempt failed. A failure is so reported until one succeeds,
+// and not taken back by every retry.
+func (w *restoreWork) pending(site string, running error) error {
+	if w.failed != nil && w.site == site {
+		return fmt.Errorf("trying again; the last attempt failed: %w", w.failed)
+	}
+	return running
+}
+
+func (tm *TopologyManager) restoreWorkPending(slot *restoreWork, site string, running error) error {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return slot.pending(site, running)
+}
+
+// forgetRestoreWorkFailure is called once the server reads as wanted.
+func (tm *TopologyManager) forgetRestoreWorkFailure(slot *restoreWork) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	slot.failed = nil
+}
+
+// awaitRestoreWork waits for grace at most, and returns restoreWorkPending
+// when the work is not done by then or found another session at it (busy).
+func (tm *TopologyManager) awaitRestoreWork(ctx context.Context, slot *restoreWork, site string, done <-chan error, grace time.Duration, running, busy error) error {
 	wait := time.NewTimer(grace)
 	defer wait.Stop()
 	select {
 	case err := <-done:
 		if errors.Is(err, busy) {
-			return running
+			return tm.restoreWorkPending(slot, site, running)
 		}
 		return err
 	case <-wait.C:
-		return running
+		return tm.restoreWorkPending(slot, site, running)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
 // restoreWorkInProgress reports whether the work of slot has no outcome yet.
-func (tm *TopologyManager) restoreWorkInProgress(slot *context.CancelFunc) bool {
+func (tm *TopologyManager) restoreWorkInProgress(slot *restoreWork) bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
-	return *slot != nil
+	return slot.cancel != nil
 }
 
 // abortRestoreWork ends the waits for what startRestoreWork started, on the
@@ -169,7 +210,7 @@ func (tm *TopologyManager) restoreWorkInProgress(slot *context.CancelFunc) bool 
 func (tm *TopologyManager) abortRestoreWork() {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	for _, cancel := range []context.CancelFunc{tm.redoLogEnable, tm.replayChannelRemoval} {
+	for _, cancel := range []context.CancelFunc{tm.redoLogEnable.cancel, tm.replayChannelRemoval.cancel} {
 		if cancel != nil {
 			cancel()
 		}
@@ -198,7 +239,7 @@ type initRestoreCleanup struct {
 func (r *MysqlFailoverGroupReconciler) cleanUpFailedInitRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) time.Duration {
 	rs := fg.Status.Restore
 	if r.Runner == nil || fg.Spec.InitFromBackup == nil || rs == nil || rs.Phase != v1beta1.BackupPhaseFailed || rs.JobName == "" ||
-		siteSpecNamed(fg, rs.TargetSite) == nil {
+		fg.Spec.SiteByName(rs.TargetSite) == nil {
 		return 0
 	}
 	c := r.initRestoreCleanupOf(fg)
@@ -252,7 +293,7 @@ func (r *MysqlFailoverGroupReconciler) noteInitRestoreCleanup(fg *v1beta1.MysqlF
 // an attempt without an outcome is recorded as Pending, with its identity.
 func (r *MysqlFailoverGroupReconciler) settlePreviousInitRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (time.Duration, error) {
 	rs := fg.Status.Restore
-	if r.Runner == nil || rs == nil || rs.JobName == "" || siteSpecNamed(fg, rs.TargetSite) == nil {
+	if r.Runner == nil || rs == nil || rs.JobName == "" || fg.Spec.SiteByName(rs.TargetSite) == nil {
 		return 0, nil
 	}
 	failed := rs.Phase == v1beta1.BackupPhaseFailed

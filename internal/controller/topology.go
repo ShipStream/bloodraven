@@ -1234,12 +1234,11 @@ type TopologyManager struct {
 	// history. joinWork waits for it. So does the work a restore starts
 	// (startRestoreWork), which a retired manager refuses.
 	detachedWork sync.WaitGroup
-	// redoLogEnable cancels the wait for the ALTER INSTANCE ENABLE INNODB
-	// REDO_LOG that runs now, nil when none does. Protected by mu.
-	redoLogEnable context.CancelFunc
-	// replayChannelRemoval is the same for the removal of a restore's
-	// replay channel. Protected by mu.
-	replayChannelRemoval context.CancelFunc
+	// redoLogEnable is the ALTER INSTANCE ENABLE INNODB REDO_LOG after a
+	// restore, replayChannelRemoval the removal of its replay channel.
+	// Protected by mu.
+	redoLogEnable        restoreWork
+	replayChannelRemoval restoreWork
 	// cloneRecipient serializes a bootstrap's work on its recipient with
 	// the resolution of an emergency promotion attempt naming that site
 	// (clone_recipient_guard.go). Its own mutex; never taken under mu.

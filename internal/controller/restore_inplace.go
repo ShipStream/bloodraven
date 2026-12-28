@@ -568,9 +568,13 @@ func (r *MysqlFailoverGroupReconciler) refuseInPlaceBeforeInitRestore(ctx contex
 // into the same server. So does the repair or acceptance of a dataset that
 // one damaged. A bootstrap Job that runs already goes first.
 func inPlaceBeforeInitRestore(fg *v1beta1.MysqlFailoverGroup) bool {
-	if !restoreInFlight(fg) || fg.Status.Restore != nil && fg.Status.Restore.Phase == v1beta1.BackupPhaseRunning {
-		return false
-	}
+	return restoreInFlight(fg) && (fg.Status.Restore == nil || fg.Status.Restore.Phase != v1beta1.BackupPhaseRunning) &&
+		inPlaceBlocksInitRestore(fg)
+}
+
+// inPlaceBlocksInitRestore reports whether no new bootstrap Job may be created
+// for the reasons above, whatever became of the last one.
+func inPlaceBlocksInitRestore(fg *v1beta1.MysqlFailoverGroup) bool {
 	rip, q := fg.Status.RestoreInPlace, fg.Status.RestoreReclones
 	return fg.Status.RestoreDamage != nil ||
 		rip != nil && rip.Phase != "" && !inPlaceRestoreTerminal(rip) ||

@@ -137,9 +137,15 @@ func initRestoreSeedSite(fg *v1beta1.MysqlFailoverGroup) string {
 // condition so both say the same thing. A partly loaded target is emptied
 // by deleting the MySQL pods with their data claims: a claim a running pod
 // mounts stays Terminating, and the operator re-creates both.
+//
+// Without a Job there is none to delete, and the next one comes by itself.
 func initRestoreRecovery(fg *v1beta1.MysqlFailoverGroup) string {
-	return "The group stays out of service (no DNS record, no Service endpoints) and no site is cloned. " +
-		"To retry: if the load had started (BLOODRAVEN_LOAD_START in the Job log), the target holds part of it. " +
+	const outOfService = "The group stays out of service (no DNS record, no Service endpoints) and no site is cloned. "
+	if rs := fg.Status.Restore; rs != nil && (strings.HasSuffix(rs.Message, restoreJobGone) || strings.Contains(rs.Message, retryWaitsForSite)) {
+		return outOfService + "The operator creates a new restore Job by itself once the target is ready. If the target holds part of a load: " +
+			initRestoreEmptyTargetWithoutJob(fg) + " " + initFromBackupFixedAtCreation
+	}
+	return outOfService + "To retry: if the load had started (BLOODRAVEN_LOAD_START in the Job log), the target holds part of it. " +
 		initRestoreEmptyTarget(fg) +
 		" If the load had not started, delete the restore Job. The operator rebuilds it. " +
 		initFromBackupFixedAtCreation
@@ -147,10 +153,40 @@ func initRestoreRecovery(fg *v1beta1.MysqlFailoverGroup) string {
 
 // initRestoreEmptyTarget is how to retry after a load that had started.
 func initRestoreEmptyTarget(fg *v1beta1.MysqlFailoverGroup) string {
-	return "Either delete the group and create it again, or " +
-		fmt.Sprintf("delete the group's MySQL pods and PVCs (kubectl delete pvc,pod -l %s=%s,%s=mysql -n %s), ", labelInstance, fg.Name, labelAppName, fg.Namespace) +
-		"wait until the operator has re-created every claim Bound and every pod Running, then delete the restore Job."
+	if fg.Spec.EncryptionEnabled() {
+		return recreateEncryptedInitRestoreGroup
+	}
+	return deleteInitRestoreTarget(fg) +
+		", wait until the operator has re-created every claim Bound and every pod Running, then delete the restore Job."
 }
+
+// initRestoreEmptyTargetWithoutJob is initRestoreEmptyTarget where no restore
+// Job exists.
+func initRestoreEmptyTargetWithoutJob(fg *v1beta1.MysqlFailoverGroup) string {
+	if fg.Spec.EncryptionEnabled() {
+		return recreateEncryptedInitRestoreGroup
+	}
+	return deleteInitRestoreTarget(fg) +
+		". The operator re-creates the claims and the pods, and then creates the restore Job by itself."
+}
+
+// recreateEncryptedInitRestoreGroup is the only way to empty the target with
+// encryption at rest. Under a sealed keyring mysqld does not initialize an
+// empty data directory (sealedFirstBootGuardScript), and only a clone, which
+// the unfinished restore refuses, unseals the site for that. The phase of a
+// site can move to Sealed while the administrator reads this, so it is not
+// asked.
+const recreateEncryptedInitRestoreGroup = "Delete the group and create it again. Do not empty its volumes instead: " +
+	"with encryption at rest, a MySQL pod whose keyring is sealed does not start on an empty one."
+
+func deleteInitRestoreTarget(fg *v1beta1.MysqlFailoverGroup) string {
+	return "Either delete the group and create it again, or " +
+		fmt.Sprintf("delete the group's MySQL pods and PVCs (kubectl delete pvc,pod -l %s=%s,%s=mysql -n %s)", labelInstance, fg.Name, labelAppName, fg.Namespace)
+}
+
+// restoreJobGone ends the message of a restore that failed after its Job was
+// deleted.
+const restoreJobGone = "; the restore Job is already deleted"
 
 // initFromBackupFixedAtCreation is the remedy for a cause inside
 // spec.initFromBackup, which admission refuses to change.
@@ -605,6 +641,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 		targetSite = prev.TargetSite
 		jobKey.Name = prev.JobName
 	}
+	deleted := false
 	if err := r.Get(ctx, jobKey, &job); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return 0, fmt.Errorf("get restore job: %w", err)
@@ -625,10 +662,14 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 				*fg = *live
 				return wait, err
 			}
+			if inPlaceBlocksInitRestore(live) {
+				*fg = *live
+				return r.deferToInPlaceRestore(ctx, fg), nil
+			}
 			return r.createRestoreJob(ctx, fg, target, ready, wait, refuse)
 		}
 		*fg = *live
-		job, targetSite = *loaded, fg.Status.Restore.TargetSite
+		job, targetSite, deleted = *loaded, fg.Status.Restore.TargetSite, true
 	}
 
 	// Observe the Job.
@@ -707,11 +748,22 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 		if !loaded && !r.recordInitRestoreLoaded(ctx, fg, &job, targetSite, meta, now) {
 			return restoreSettingsRetry, nil
 		}
-		wait, lost, err := r.settleInitRestoreSettings(ctx, fg, &job, targetSite)
+		var wait time.Duration
+		var lost string
+		var err error
+		if deleted && fg.Status.Restore.TargetServerUUID == "" {
+			// Its target may be another, empty server by now.
+			lost = "the restore Job succeeded, but it was deleted before the operator had checked its target, and nothing recorded which MySQL server it loaded"
+		} else {
+			wait, lost, err = r.settleInitRestoreSettings(ctx, fg, &job, targetSite)
+		}
 		if wait > 0 || err != nil {
 			return wait, err
 		}
 		if lost != "" {
+			if deleted {
+				lost += restoreJobGone
+			}
 			phase, message = v1beta1.BackupPhaseFailed, lost
 			meta = r.restoreSourceMetadata(ctx, fg, fg.Spec.InitFromBackup.Source)
 		}
@@ -722,7 +774,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 		JobName:          job.Name,
 		JobUID:           string(job.UID),
 		TargetSite:       targetSite,
-		TargetServerUUID: job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
+		TargetServerUUID: restoreJobServerUUID(fg.Status.Restore, &job),
 		StartTime:        job.Status.StartTime,
 		CompletionTime:   &now,
 		Message:          message,
@@ -771,6 +823,35 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreJob(ctx context.Context, 
 	return r.noteLostSeedAfterFailure(ctx, fg, &job, targetSite), nil
 }
 
+// restoreJobServerUUID is the server_uuid of the server job was created to
+// load, "" when nothing recorded it. rs, the stored status, is asked first:
+// anybody can take the annotation off the Job.
+func restoreJobServerUUID(rs *v1beta1.RestoreStatus, job *batchv1.Job) string {
+	if rs != nil && rs.TargetServerUUID != "" && rs.JobName == job.Name && (rs.JobUID == "" || rs.JobUID == string(job.UID)) {
+		return rs.TargetServerUUID
+	}
+	return job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation]
+}
+
+// deferToInPlaceRestore records that the next restore Job waits for an
+// in-place restore (inPlaceBlocksInitRestore), as Pending, with the identity of
+// the attempt whose Job is gone: the site it loaded is cleaned again before
+// the Job is created. The next pass then lets the in-place restore go on.
+func (r *MysqlFailoverGroupReconciler) deferToInPlaceRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) time.Duration {
+	if rs := fg.Status.Restore; rs != nil && rs.Phase == v1beta1.BackupPhaseRunning {
+		r.setRestoreStatus(ctx, fg, &v1beta1.RestoreStatus{
+			Phase:            v1beta1.BackupPhasePending,
+			JobName:          rs.JobName,
+			JobUID:           rs.JobUID,
+			TargetSite:       rs.TargetSite,
+			TargetServerUUID: rs.TargetServerUUID,
+			Message: fmt.Sprintf("restore Job %s is gone; the next one waits until an earlier in-place restore, or the dataset it damaged, is settled", rs.JobName) +
+				r.pinnedBackupDeletionNote(ctx, fg),
+		})
+	}
+	return restorePodStopRetry
+}
+
 // recordInitRestoreLoaded records that job succeeded and what it certified,
 // before anything waits: the Job's pod holds the only copy of the verdict,
 // and can be gone by the time the settings are back. The phase stays Running,
@@ -781,7 +862,7 @@ func (r *MysqlFailoverGroupReconciler) recordInitRestoreLoaded(ctx context.Conte
 		JobName:          job.Name,
 		JobUID:           string(job.UID),
 		TargetSite:       site,
-		TargetServerUUID: job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
+		TargetServerUUID: restoreJobServerUUID(fg.Status.Restore, job),
 		StartTime:        job.Status.StartTime,
 		CompletionTime:   &at,
 		Message:          "the restore Job succeeded; checking its target",
@@ -814,7 +895,10 @@ func (r *MysqlFailoverGroupReconciler) readLiveGroup(ctx context.Context, fg *v1
 // was recorded (recordInitRestoreLoaded) and before its target was settled,
 // nil when fg records none. The load is done and certified, so it is settled
 // from the record, never run again. What the Job tuned is not recorded: it
-// counts as tuned, with the redo log capacity it would raise now.
+// counts as tuned, with the redo log capacity it would raise now, except where
+// a my.cnf value could not be put back, as no Job is tuned then. If that value
+// came after the load, the changed my.cnf rolls mysqld, which ends every
+// setting of the restore.
 func loadedInitRestoreJob(fg *v1beta1.MysqlFailoverGroup) *batchv1.Job {
 	rs := fg.Status.Restore
 	if rs == nil || rs.Phase != v1beta1.BackupPhaseRunning || rs.CompletionTime == nil || rs.JobName == "" {
@@ -823,9 +907,11 @@ func loadedInitRestoreJob(fg *v1beta1.MysqlFailoverGroup) *batchv1.Job {
 	job := &batchv1.Job{}
 	job.Namespace, job.Name, job.UID = fg.Namespace, rs.JobName, types.UID(rs.JobUID)
 	job.Annotations = map[string]string{v1beta1.RestoreTargetServerUUIDAnnotation: rs.TargetServerUUID}
-	job.Spec.Template.Spec.Containers = []corev1.Container{{Env: []corev1.EnvVar{{
-		Name: restoreSettingsEnvName, Value: fmt.Sprintf(`{"redoCapacityBytes":%d}`, raisedRedoLogCapacity(fg, rs.TargetSite, nil)),
-	}}}}
+	if _, err := restoreSettingsForSite(fg, rs.TargetSite); err == nil {
+		job.Spec.Template.Spec.Containers = []corev1.Container{{Env: []corev1.EnvVar{{
+			Name: restoreSettingsEnvName, Value: fmt.Sprintf(`{"redoCapacityBytes":%d}`, raisedRedoLogCapacity(fg, rs.TargetSite, nil)),
+		}}}}
+	}
 	job.Status.StartTime = rs.StartTime
 	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
 	return job
@@ -991,7 +1077,7 @@ func (r *MysqlFailoverGroupReconciler) recordRestoreJobRunning(ctx context.Conte
 		JobName:          job.Name,
 		JobUID:           string(job.UID),
 		TargetSite:       site,
-		TargetServerUUID: job.Annotations[v1beta1.RestoreTargetServerUUIDAnnotation],
+		TargetServerUUID: restoreJobServerUUID(fg.Status.Restore, job),
 		StartTime:        &started,
 		Message:          "restore Job created",
 	}
@@ -1051,7 +1137,7 @@ func (r *MysqlFailoverGroupReconciler) setRestoreTargetLost(ctx context.Context,
 	if lost == "" {
 		return false
 	}
-	msg := lost + ". " + initRestoreEmptyTarget(fg)
+	msg := lost + ". " + initRestoreEmptyTargetWithoutJob(fg)
 	if r.setRestorePending(ctx, fg, targetSite, msg) {
 		r.Recorder.Event(fg, corev1.EventTypeWarning, v1beta1.EventRestoreTargetLost, msg)
 	}

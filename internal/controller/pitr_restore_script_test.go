@@ -1214,3 +1214,47 @@ func TestPITRVerifyScriptVerdictBudget(t *testing.T) {
 		}
 	}
 }
+
+// A redo log size set at runtime or with SET PERSIST is nobody's the restore
+// could put back: only the server's default is raised, and only the raised
+// size, which a killed attempt leaves, is reset.
+func TestRestoreScriptKeepsRedoLogSizeSetElsewhere(t *testing.T) {
+	raise := "innodb_redo_log_capacity=4294967296"
+	reset := "innodb_redo_log_capacity=DEFAULT"
+	for _, tc := range []struct {
+		name, mib string
+		fails     bool
+		log       string
+		left      string
+	}{
+		{name: "the default", mib: "100", log: settingsLog(raise, "load@4096", reset), left: "100"},
+		{name: "a killed attempt's", mib: "4096", log: settingsLog("load@4096", reset), left: "100"},
+		{name: "smaller than the default", mib: "64", log: settingsLog("load@64"), left: "64"},
+		{name: "smaller than the restore's", mib: "2048", log: settingsLog("load@2048"), left: "2048"},
+		{name: "larger than the restore's", mib: "8192", log: settingsLog("load@8192"), left: "8192"},
+		{name: "a failed load", mib: "2048", fails: true, log: settingsLog("load@2048"), left: "2048"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{"PITR": "0", "HOOKS": "S.vars['innodb_redo_log_capacity']=" + tc.mib + "*MIB",
+				"BLOODRAVEN_RESTORE_SETTINGS": strings.Replace(settingsAll, `"relaxReplaySync":true`, `"relaxReplaySync":false`, 1)}
+			if tc.fails {
+				env["LOAD_FAILS"] = "1"
+			}
+			out, _, err := runPITRScript(t, pythonSettingsRun, env)
+			if (err != nil) != tc.fails {
+				t.Fatalf("%v %s", err, out)
+			}
+			if !strings.Contains(out, tc.log) || !strings.Contains(out, "VARS=1/1/"+tc.left+"\n") {
+				t.Errorf("want %sand %s MiB left:\n%s", tc.log, tc.left, out)
+			}
+			kept := strings.Contains(out, "BLOODRAVEN_RESTORE_REDO_CAPACITY_KEPT bytes=")
+			if want := tc.mib != "100"; kept != want {
+				t.Errorf("logged as kept=%t, want %t:\n%s", kept, want, out)
+			}
+			// Nothing was changed, so nothing is claimed to be put back.
+			if putBack := strings.Contains(out, "BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK\n"); putBack != (tc.left == "100") {
+				t.Errorf("claimed a put-back=%t:\n%s", putBack, out)
+			}
+		})
+	}
+}
