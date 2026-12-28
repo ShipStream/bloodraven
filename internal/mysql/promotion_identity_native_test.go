@@ -377,6 +377,7 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 		// The operator's own check (VerifyPromotionTag) reads it
 		// discoverable, on this server that keeps the attributes.
 		promoNativeCheckDiscoverability(t, dsn, true, "")
+		promoNativeWaitOnlyPromotionSession(t, admin, pid.ConnectionID)
 		// An idle promotion session is ended too, and only it: the
 		// checker's own sessions (program_name bloodraven-operator) stay.
 		ended, err := mysql.EndPromotionSessions(ctx, admin)
@@ -667,6 +668,28 @@ func promoNativeNoAttributes(t *testing.T, docker, image string, args []string, 
 	time.Sleep(time.Second)
 	if !promoNativeSuperReadOnly(t, admin) {
 		t.Fatal("the ended clear installed super_read_only=OFF")
+	}
+}
+
+// promoNativeWaitOnlyPromotionSession waits until id is the only promotion
+// session the server lists. It drops a session some time after the client
+// closed it, so one that promoNativeCheckDiscoverability used may remain.
+func promoNativeWaitOnlyPromotionSession(t *testing.T, admin *sql.DB, id uint64) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var others int
+		if err := admin.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM performance_schema.session_connect_attrs "+
+			"WHERE ATTR_NAME = 'program_name' AND ATTR_VALUE = ? AND PROCESSLIST_ID <> ?", mysql.ProgramNamePromotion, id).Scan(&others); err != nil {
+			t.Fatalf("list the promotion sessions: %v", err)
+		}
+		if others == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d closed promotion sessions are still listed after 30s", others)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

@@ -82,6 +82,12 @@ func main() {
 			// mysqlsh container replays them. See pitr_download.go.
 			runPITRDownload(os.Args[2:])
 			return
+		case "pitr-replay":
+			// Invoked by restore.py in the mysqlsh container of an
+			// initFromBackup Job, from the copy pitr-download made:
+			// replays the staged binlogs through a replication channel of
+			// the target. See pitr_replay.go.
+			os.Exit(runPITRReplay(os.Args[2:]))
 		case "trigger-verification":
 			// Invoked by scheduled verification CronJob pods to POST a
 			// MysqlBackupVerification CR. See trigger_verification.go.

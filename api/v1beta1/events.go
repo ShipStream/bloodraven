@@ -888,7 +888,9 @@ const (
 	// had started, empty the target: delete and recreate the group, or
 	// delete the group's MySQL pods and PVCs together, wait until the
 	// operator has re-created every claim `Bound` and every pod `Running`,
-	// then delete the restore Job. `Ready=False` with reason
+	// then delete the restore Job. With encryption at rest, only delete and
+	// recreate the group. If the Job is already gone, the operator creates
+	// the next one by itself. `Ready=False` with reason
 	// `InitFromBackupFailed` says the same.
 	EventRestoreFailed = "RestoreFailed"
 	// The active site an `initFromBackup` restore would load into is
@@ -898,7 +900,9 @@ const (
 	// while the load ran without InnoDB's redo log, and refuses to start
 	// again (`MY-013598` in its log). The data directory is lost and held
 	// only this load: delete the group's MySQL pods and PVCs, wait until they
-	// are back, then delete the restore Job. The message has the command.
+	// are back, then delete the restore Job if there still is one. With
+	// encryption at rest, delete the group and create it again instead. The
+	// message says which applies and has the command.
 	EventRestoreTargetLost = "RestoreTargetLost"
 	// The operator could not confirm that a MySQL setting a restore changes
 	// for its own run is back at the configured value. After an
@@ -910,6 +914,13 @@ const (
 	// to run, and a restart of `mysqld` puts them back too. The operator log
 	// has the error.
 	EventRestoreSettingsNotRestored = "RestoreSettingsNotRestored"
+	// A site has the replication channel `bloodraven_pitr`, through which an
+	// `initFromBackup` restore replays archived binary logs, but no such
+	// restore is in progress. The operator does not start replication on the
+	// site or change its source while the channel is there, so a repair of
+	// replication waits. A promotion of the site is not held up, and removes
+	// the channel. The message has the statements that remove it.
+	EventRestoreReplayChannelOrphaned = "RestoreReplayChannelOrphaned"
 	// Failed to build restore Job spec, or the `backupRef` backup could
 	// not be held for the restore (it is being deleted, or was replaced by
 	// another backup of the same name after the restore pinned it; the

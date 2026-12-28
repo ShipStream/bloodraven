@@ -106,7 +106,7 @@ func outcomeRestore(t *testing.T, pit v1beta1.PointInTimeSpec) (*MysqlFailoverGr
 		pit.ArchiveProfileName = addSourceArchiveProfile(fg)
 	}
 	fg.Spec.InitFromBackup.PointInTime = &pit
-	r, c := newReconciler(fg, seed, primaryReadyDeployment("lion", fg.Spec.Sites[0].Name), operatorCredsSecret())
+	r, c := newReconciler(fg, seed, primaryReadyDeployment("lion", fg.Spec.Sites[0].Name), seedDataClaim("lion"), operatorCredsSecret())
 	if _, err := r.reconcileRestoreJob(context.Background(), fg); err != nil {
 		t.Fatal(err)
 	}

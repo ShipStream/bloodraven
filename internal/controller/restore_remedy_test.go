@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -174,6 +175,32 @@ func TestInitRestoreRecoveryEmptiesPodsAndClaims(t *testing.T) {
 	labels := commonLabels(fg.Name, "dc1")
 	if labels[labelInstance] != fg.Name || labels[labelAppName] != "mysql" {
 		t.Fatalf("data PVC and pod labels %v no longer carry the selector the remedy names", labels)
+	}
+}
+
+// targetRemedy matches advice on how to get a fresh target. The Job does not
+// know the group, so only the operator gives it (initRestoreRecovery).
+var targetRemedy = regexp.MustCompile(`(?i)empty (it|the target)|and retry|restore again|\bPVC|datadir`)
+
+// An encrypted group is never told to empty its volumes: a sealed site does
+// not start on an empty one, and the phase the status shows may be behind.
+func TestInitRestoreRecoveryOfAnEncryptedGroupRecreatesIt(t *testing.T) {
+	for _, phase := range []v1beta1.SiteKeyringPhase{"", v1beta1.KeyringPhaseUnsealed, v1beta1.KeyringPhaseEscrowed, v1beta1.KeyringPhaseSealed} {
+		fg := fgInitFromMysqlBackup()
+		fg.Spec.EncryptionAtRest = &v1beta1.EncryptionAtRestSpec{Enabled: true}
+		if phase != "" {
+			fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{{Name: "iad", Phase: phase}}}
+		}
+		texts := map[string]string{"lost, with its Job": initRestoreEmptyTarget(fg), "lost, without a Job": initRestoreEmptyTargetWithoutJob(fg)}
+		for name, message := range map[string]string{"failed, with its Job": "load failed", "failed, without a Job": "load failed" + restoreJobGone} {
+			fg.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseFailed, JobName: "job", TargetSite: "iad", Message: message}
+			_, texts[name] = initRestoreReadyCondition(fg)
+		}
+		for name, text := range texts {
+			if !strings.Contains(text, "Delete the group and create it again. Do not empty its volumes") || strings.Contains(text, "kubectl delete") || strings.Contains(text, "pods and PVCs") {
+				t.Errorf("phase %q, %s: %s", phase, name, text)
+			}
+		}
 	}
 }
 

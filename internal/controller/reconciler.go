@@ -296,6 +296,11 @@ type MysqlFailoverGroupReconciler struct {
 	// first found over (schemaSettleOverdue). Guarded by restorePeerStopMu.
 	restoreSettleStart map[types.NamespacedName]restoreSettleWait
 
+	// initRestoreCleanups is how far the cleanup after each group's failed
+	// initFromBackup restore is (cleanUpFailedInitRestore).
+	initRestoreCleanupMu sync.Mutex
+	initRestoreCleanups  map[types.NamespacedName]initRestoreCleanup
+
 	// pitrRenderLog is what logPITRRender last logged per group, so the
 	// render log lines are written on change only.
 	pitrRenderLogMu sync.Mutex
@@ -804,6 +809,10 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 			return ctrl.Result{}, fmt.Errorf("reconcile restore job: %w", err)
 		}
 	}
+	// What a failed restore left on its target is cleaned up beside
+	// everything else: it never holds up the pass.
+	cleanupRequeue := r.cleanUpFailedInitRestore(ctx, &fg)
+	deferredRequeue = minPositiveDuration(deferredRequeue, cleanupRequeue)
 	// The restore phase feeds the Ready condition, which the topology
 	// manager writes only on topology changes: have it rewrite status now
 	// if the phase moved (the runner's sync also catches it).
@@ -818,7 +827,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 		if err := r.syncPodLabels(ctx, &fg); err != nil {
 			return ctrl.Result{}, fmt.Errorf("sync pod labels during initFromBackup restore: %w", err)
 		}
-		return ctrl.Result{RequeueAfter: restoreRequeue}, nil
+		return ctrl.Result{RequeueAfter: minPositiveDuration(restoreRequeue, cleanupRequeue)}, nil
 	}
 
 	// Drive the re-triggerable in-place restore state machine when
@@ -852,7 +861,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 		if err := r.syncPodLabels(ctx, r.plannedPostPassView(ctx, &fg, pfRan)); err != nil {
 			return ctrl.Result{}, fmt.Errorf("sync pod labels during in-place restore: %w", err)
 		}
-		return ctrl.Result{RequeueAfter: inPlaceRequeue}, nil
+		return ctrl.Result{RequeueAfter: minPositiveDuration(inPlaceRequeue, cleanupRequeue)}, nil
 	}
 	// A standing privilege rejection is re-checked on a timer: nothing
 	// else wakes a quiet group once the grant is in place.

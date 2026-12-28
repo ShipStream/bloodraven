@@ -9,12 +9,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	gomysql "github.com/go-sql-driver/mysql"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 	pgkube "github.com/shipstream/bloodraven/internal/playground/kube"
 )
 
@@ -230,45 +232,28 @@ type ReplicaStatus struct {
 // ShowReplicaStatus issues SHOW REPLICA STATUS and returns the small
 // subset the chaos runner asserts against.
 func (c *SiteClient) ShowReplicaStatus(ctx context.Context) (ReplicaStatus, error) {
-	var rows *sql.Rows
+	var channel map[string]sql.NullString
 	err := readRetry(func() error {
 		var qerr error
-		rows, qerr = c.DB.QueryContext(ctx, "SHOW REPLICA STATUS")
+		channel, qerr = internalmysql.ReplicaChannelStatus(ctx, c.DB)
 		return qerr
 	})
 	if err != nil {
-		return ReplicaStatus{}, fmt.Errorf("show replica status: %w", err)
+		return ReplicaStatus{}, err
 	}
-	defer rows.Close()
-	if !rows.Next() {
+	if channel == nil {
 		return ReplicaStatus{Configured: false}, nil
 	}
-	cols, err := rows.Columns()
-	if err != nil {
-		return ReplicaStatus{}, fmt.Errorf("replica status columns: %w", err)
-	}
-	vals := make([]any, len(cols))
-	ptrs := make([]any, len(cols))
-	for i := range vals {
-		ptrs[i] = &vals[i]
-	}
-	if err := rows.Scan(ptrs...); err != nil {
-		return ReplicaStatus{}, fmt.Errorf("scan replica status: %w", err)
-	}
-	colMap := make(map[string]any, len(cols))
-	for i, name := range cols {
-		colMap[name] = vals[i]
-	}
 	rs := ReplicaStatus{Configured: true}
-	rs.IORunning = asString(colMap["Replica_IO_Running"]) == "Yes"
-	rs.SQLRunning = asString(colMap["Replica_SQL_Running"]) == "Yes"
-	rs.SourceHost = asString(colMap["Source_Host"])
-	rs.LastIOError = asString(colMap["Last_IO_Error"])
-	rs.LastSQLError = asString(colMap["Last_SQL_Error"])
-	rs.ExecutedGtidSet = strings.TrimSpace(asString(colMap["Executed_Gtid_Set"]))
-	rs.RetrievedGtidSet = strings.TrimSpace(asString(colMap["Retrieved_Gtid_Set"]))
-	if v, ok := colMap["Seconds_Behind_Source"]; ok && v != nil {
-		if sbs, err := asInt64(v); err == nil {
+	rs.IORunning = channel["Replica_IO_Running"].String == "Yes"
+	rs.SQLRunning = channel["Replica_SQL_Running"].String == "Yes"
+	rs.SourceHost = channel["Source_Host"].String
+	rs.LastIOError = channel["Last_IO_Error"].String
+	rs.LastSQLError = channel["Last_SQL_Error"].String
+	rs.ExecutedGtidSet = strings.TrimSpace(channel["Executed_Gtid_Set"].String)
+	rs.RetrievedGtidSet = strings.TrimSpace(channel["Retrieved_Gtid_Set"].String)
+	if v := channel["Seconds_Behind_Source"]; v.Valid {
+		if sbs, err := strconv.ParseInt(v.String, 10, 64); err == nil {
 			rs.SecondsBehindSrc = &sbs
 		}
 	}
@@ -298,40 +283,4 @@ func (c *SiteClient) ScalarString(ctx context.Context, query string, args ...any
 	var v string
 	err := readRetry(func() error { return c.DB.QueryRowContext(ctx, query, args...).Scan(&v) })
 	return v, err
-}
-
-func asString(v any) string {
-	if v == nil {
-		return ""
-	}
-	switch t := v.(type) {
-	case []byte:
-		return string(t)
-	case string:
-		return t
-	default:
-		return fmt.Sprintf("%v", t)
-	}
-}
-
-func asInt64(v any) (int64, error) {
-	if v == nil {
-		return 0, fmt.Errorf("nil value")
-	}
-	switch t := v.(type) {
-	case []byte:
-		var i int64
-		_, err := fmt.Sscan(string(t), &i)
-		return i, err
-	case string:
-		var i int64
-		_, err := fmt.Sscan(t, &i)
-		return i, err
-	case int64:
-		return t, nil
-	case uint64:
-		return int64(t), nil
-	default:
-		return 0, fmt.Errorf("unsupported type %T", v)
-	}
 }

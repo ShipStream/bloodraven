@@ -203,7 +203,7 @@ func TestWaitForRelayLogDrain(t *testing.T) {
 			}
 			restarts := 0
 			for _, s := range fake.Statements() {
-				if s == "START REPLICA SQL_THREAD" {
+				if s == "START REPLICA SQL_THREAD FOR CHANNEL ''" {
 					restarts++
 				}
 			}

@@ -38,7 +38,7 @@ var plannedWaitReasonText = map[v1beta1.PlannedFailoverWaitReason]string{
 	v1beta1.PlannedFailoverWaitUpdateInFlight:           "an ordered update holds the sites",
 	v1beta1.PlannedFailoverWaitRecoveryInFlight:         "a recovery, connection-drain or source-convergence step is running",
 	v1beta1.PlannedFailoverWaitBootstrapInFlight:        "a bootstrap holds the sites",
-	v1beta1.PlannedFailoverWaitRestoreInFlight:          "an in-place restore holds the sites",
+	v1beta1.PlannedFailoverWaitRestoreInFlight:          "an in-place restore, or an initFromBackup restore that has not succeeded, holds the sites",
 	v1beta1.PlannedFailoverWaitKeyringRotation:          "a keyring rotation of the target is being admitted",
 	v1beta1.PlannedFailoverWaitDragonflyUpgradeInFlight: "a Dragonfly snapshot upgrade is in flight",
 	v1beta1.PlannedFailoverWaitClaimHeld:                "another run holds the planned-failover claim, or the deployment admission reservation is refused; the message says which",

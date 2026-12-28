@@ -88,8 +88,10 @@ type BackupSpec struct {
 	// +optional
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 
-	// ActiveDeadlineSeconds caps the wall-clock duration of a single
-	// backup Job. Default: 7200 (2h).
+	// ActiveDeadlineSeconds caps the wall-clock duration of each backup,
+	// restore and verification Job. For a restore Job it covers everything
+	// together: the download, the load and the binlog replay. Raise it
+	// before a large restore. Default: 7200 (2h).
 	// +kubebuilder:default=7200
 	// +kubebuilder:validation:Minimum=60
 	// +optional

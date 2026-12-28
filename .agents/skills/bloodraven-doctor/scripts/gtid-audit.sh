@@ -143,15 +143,44 @@ run_sql() {
         sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-}" exec mysql -uroot -N -B -e "$1"' sh "$sql" 2>/dev/null
 }
 
-# replica_status_field <pod> <field>: one field of SHOW REPLICA STATUS, read
-# in the vertical format so it is found by name. Empty when the pod has no
-# channel or cannot be read.
-replica_status_field() {
-    local pod="$1" field="$2" container
+# The channel through which an initFromBackup restore replays archived binary
+# logs. It is not the site's replication.
+REPLAY_CHANNEL="bloodraven_pitr"
+
+# replica_status <pod>: SHOW REPLICA STATUS in the vertical format, one record
+# for each replication channel.
+replica_status() {
+    local pod="$1" container
     container=$(find_mysql_container "$pod")
     kubectl exec -n "$NAMESPACE" "$pod" -c "$container" -- \
-        sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-}" exec mysql -uroot -E -e "SHOW REPLICA STATUS"' sh 2>/dev/null \
-        | awk -v k="$field:" '$1 == k { print $2; exit }'
+        sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-}" exec mysql -uroot -E -e "SHOW REPLICA STATUS"' sh 2>/dev/null
+}
+
+# replica_status_field <pod> <field>: one field of the site's replication,
+# found by name. Empty when the pod has no channel but the replay channel, or
+# cannot be read.
+replica_status_field() {
+    local pod="$1" field="$2"
+    replica_status "$pod" | awk -v k="$field:" -v replay="$REPLAY_CHANNEL" '
+        function record() { if (found && channel != replay && !done) { print value; done = 1 } found = 0; channel = ""; value = "" }
+        /^\*+ [0-9]+\. row \*+$/ { record() }
+        $1 == k { value = $2; found = 1 }
+        $1 == "Channel_Name:" { channel = tolower($2) }
+        END { record() }'
+}
+
+# report_replay_channel <site> <pod>: whether the replay channel is there.
+report_replay_channel() {
+    local site="$1" pod="$2" phase
+    replica_status "$pod" | awk -v replay="$REPLAY_CHANNEL" '$1 == "Channel_Name:" && tolower($2) == replay { found = 1 } END { exit !found }' || return 0
+    phase=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.restore.phase}' 2>/dev/null || true)
+    if [[ -n "$phase" && "$phase" != "Succeeded" ]]; then
+        echo "   REPLAY CHANNEL: $site has the replication channel $REPLAY_CHANNEL of its initFromBackup restore (status.restore.phase=$phase)."
+        echo "      The restore Job or the operator removes it. Do not touch it, and do not run a STOP, START or RESET REPLICA without a channel name here."
+    else
+        echo "   🟠 ORPHANED REPLAY CHANNEL: $site has the replication channel $REPLAY_CHANNEL, but no initFromBackup restore is in progress."
+        echo "      The operator does not configure or start replication on this site until it is gone; a promotion removes it (Event RestoreReplayChannelOrphaned, playbook 67)."
+    fi
 }
 
 # binlog_at_or_past <file> <pos> <want-file> <want-pos>: true when the
@@ -190,6 +219,8 @@ CLEAN=0
 DIVERGENT=0
 UNKNOWN=0
 
+[[ -n "$PRIMARY_POD" ]] && report_replay_channel "$ACTIVE_SITE" "$PRIMARY_POD"
+
 for site in $SITES; do
     [[ "$site" == "$ACTIVE_SITE" ]] && continue
     echo ""
@@ -212,6 +243,8 @@ for site in $SITES; do
         UNKNOWN=$((UNKNOWN + 1))
         continue
     fi
+
+    report_replay_channel "$site" "$FOLLOWER_POD"
 
     # Primary identity before the follower read.
     PRIMARY_UUID_BEFORE=$(run_sql "$PRIMARY_POD" "SELECT @@server_uuid" || true)

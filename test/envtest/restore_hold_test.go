@@ -5,6 +5,7 @@ package envtest
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -400,6 +402,73 @@ func newRestoreHoldFixture(t *testing.T, name string) *restoreHoldFixture {
 	return f
 }
 
+// The API server gives the Job of a retry another UID. While the retry waits,
+// the failure recorded for the first Job says so and stays a failure.
+func TestRestoreRetryWaitIsAddedToTheRecordedFailure(t *testing.T) {
+	f := newRestoreHoldFixture(t, "retry-wait")
+	f.mustReconcileGroup(k8sClient)
+	running := f.fg.Status.Restore
+	if running == nil || running.Phase != v1beta1.BackupPhaseRunning || running.JobUID == "" {
+		t.Fatalf("status.restore = %+v, want a running Job", running)
+	}
+	var job batchv1.Job
+	jobKey := client.ObjectKey{Namespace: f.ns, Name: running.JobName}
+	if err := k8sClient.Get(ctx, jobKey, &job); err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	job.Status.StartTime, job.Status.Failed = &now, 1
+	job.Status.Conditions = []batchv1.JobCondition{
+		{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue, LastTransitionTime: now, Reason: "BackoffLimitExceeded"},
+		{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, LastTransitionTime: now, Reason: "BackoffLimitExceeded"},
+	}
+	if err := k8sClient.Status().Update(ctx, &job); err != nil {
+		t.Fatal(err)
+	}
+	f.mustReconcileGroup(k8sClient)
+	failure := f.fg.Status.Restore.DeepCopy()
+	if failure.Phase != v1beta1.BackupPhaseFailed || failure.JobUID != string(job.UID) {
+		t.Fatalf("status.restore = %+v, want the Job's failure", failure)
+	}
+	if err := k8sClient.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+		t.Fatal(err)
+	}
+
+	// No manager runs for the group yet, so its target cannot be cleaned.
+	runner := controller.NewTopologyManagerRunner(k8sClient, nil, nil, record.NewFakeRecorder(16), slog.New(slog.DiscardHandler))
+	var stored *v1beta1.RestoreStatus
+	for i := range 3 {
+		r := &controller.MysqlFailoverGroupReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: scheme, Recorder: record.NewFakeRecorder(100), Runner: runner}
+		if res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: f.fgKey}); err != nil || res.RequeueAfter <= 0 {
+			t.Fatalf("pass %d: %+v, %v", i, res, err)
+		}
+		if err := k8sClient.Get(ctx, f.fgKey, f.fg); err != nil {
+			t.Fatal(err)
+		}
+		rs := f.fg.Status.Restore
+		if !strings.HasPrefix(rs.Message, failure.Message+"; the retry waits until site "+running.TargetSite+" is clean") {
+			t.Fatalf("pass %d: status.restore = %+v, want the failure and the wait", i, rs)
+		}
+		same := rs.DeepCopy()
+		same.Message = failure.Message
+		if !equality.Semantic.DeepEqual(same, failure) {
+			t.Fatalf("pass %d: status.restore = %+v, more changed than the message of %+v", i, rs, failure)
+		}
+		if stored != nil && !equality.Semantic.DeepEqual(stored, rs) {
+			t.Fatalf("pass %d wrote the wait again: %+v, was %+v", i, rs, stored)
+		}
+		stored = rs
+	}
+	if err := k8sClient.Get(ctx, jobKey, &job); !apierrors.IsNotFound(err) {
+		t.Fatalf("a Job was created before the target is clean: %v", err)
+	}
+
+	f.mustReconcileGroup(k8sClient)
+	if rs := f.fg.Status.Restore; rs.Phase != v1beta1.BackupPhaseRunning || rs.JobUID == "" || rs.JobUID == stored.JobUID {
+		t.Fatalf("status.restore = %+v, want the retry's Job", rs)
+	}
+}
+
 // reconcileGroup runs one pass of a new group reconciler (an operator
 // restart) through c and reads the group back. A reconcile error is
 // returned, not fatal: some tests inject one.
@@ -447,10 +516,11 @@ func (f *restoreHoldFixture) restoreJobs() []batchv1.Job {
 	return jobs.Items
 }
 
-// runToJob reconciles until the restore Job exists and returns it.
+// runToJob reconciles until the restore Job exists and returns it. Its name is
+// recorded before it is created, its UID after.
 func (f *restoreHoldFixture) runToJob() *batchv1.Job {
 	f.t.Helper()
-	for i := 0; i < 5 && (f.fg.Status.Restore == nil || f.fg.Status.Restore.JobName == ""); i++ {
+	for i := 0; i < 5 && (f.fg.Status.Restore == nil || f.fg.Status.Restore.JobUID == ""); i++ {
 		f.mustReconcileGroup(k8sClient)
 	}
 	jobs := f.restoreJobs()

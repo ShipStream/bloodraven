@@ -2400,7 +2400,7 @@ func (r *TopologyManagerRunner) retireManagerLocked(nn types.NamespacedName, mt 
 		// the server keeps rotating) and owes the fence, so it never holds
 		// the replacement's emergency promotion through RetiringBusy.
 		mt.tm.abortFollowerKeyRotation(errRotationManagerRetired)
-		mt.tm.abortRedoLogEnable()
+		mt.tm.abortRestoreWork()
 	}
 	if r.managers[nn] == mt {
 		delete(r.managers, nn)

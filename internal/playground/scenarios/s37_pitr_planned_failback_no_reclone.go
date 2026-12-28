@@ -380,6 +380,12 @@ func s37RestoreInsideBEra() runner.Step {
 			if err != nil {
 				return err
 			}
+			// A serial replay restores the same data, so only the log shows that
+			// the parallel one works in a cluster. The log also has the reason.
+			if parallel, err := s62JobLogContains(ctx, env, rs.JobName, "BLOODRAVEN_PITR_PARALLEL_DONE"); err != nil || !parallel {
+				captureJobPodLogs(ctx, env, rs.JobName, "s37-restore")
+				return fmt.Errorf("restore Job %s did not replay in parallel (log read error: %v)", rs.JobName, err)
+			}
 			if err := assertPITRResult(env, "restore "+s37Restored, restorePointInTime(rs), pitrExpectation{
 				Backup: "b1", Mode: v1beta1.PointInTimeModeTimestamp, Fence: f2, Outcome: v1beta1.PointInTimeTargetCovered, TargetLocal: true,
 			}); err != nil {

@@ -86,6 +86,11 @@ func seedPublished(fg *v1beta1.MysqlFailoverGroup) {
 	fg.Status.Sites = []v1beta1.SiteStatus{{Name: seed, State: v1beta1.SiteStateWritable}}
 }
 
+// seedDataClaim is the data claim of the seed iad, created when the site was.
+func seedDataClaim(fgName string) *corev1.PersistentVolumeClaim {
+	return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: resourceName(fgName, "iad") + "-data", Namespace: "ns"}}
+}
+
 // primaryReadyDeployment returns a Deployment matching the first site with
 // ReadyReplicas=1 so reconcileRestoreJob will proceed.
 func primaryReadyDeployment(fgName, site string) *appsv1.Deployment {
@@ -320,7 +325,7 @@ func TestReconcileRestoreJob_JobSucceeded_UpdatesStatus(t *testing.T) {
 	seed := succeededSeedBackup()
 	deploy := primaryReadyDeployment("lion", fg.Spec.Sites[0].Name)
 
-	r, c := newReconciler(fg, seed, deploy, operatorCredsSecret())
+	r, c := newReconciler(fg, seed, deploy, seedDataClaim("lion"), operatorCredsSecret())
 
 	if _, err := r.reconcileRestoreJob(context.Background(), fg); err != nil {
 		t.Fatalf("first pass: %v", err)
@@ -419,7 +424,7 @@ func TestReconcileRestoreJob_ObservesRunningJobWhenTargetFenced(t *testing.T) {
 	ctx := context.Background()
 	fg := fgInitFromMysqlBackup()
 	seedPublished(fg)
-	r, c := newReconciler(fg, succeededSeedBackup(), primaryReadyDeployment("lion", "iad"), operatorCredsSecret())
+	r, c := newReconciler(fg, succeededSeedBackup(), primaryReadyDeployment("lion", "iad"), seedDataClaim("lion"), operatorCredsSecret())
 	if _, err := r.reconcileRestoreJob(ctx, fg); err != nil {
 		t.Fatal(err)
 	}

@@ -2363,6 +2363,7 @@ func (tm *TopologyManager) plannedTargetLacksOwnTransactions(ref PlannedRunRef, 
 type promotionLive struct {
 	readOnly, superReadOnly bool
 	repl                    *mysql.ReplicaStatus
+	replay                  bool // the replay channel is there, running or not
 	uuid                    string
 	gtid                    mysql.GTIDSet
 	gtidRaw                 string
@@ -2398,7 +2399,7 @@ func readPromotionLive(ctx context.Context, r promotionReader) (promotionLive, e
 		if live.superReadOnly, err = id.CheckSuperReadOnly(c); err != nil {
 			return err
 		}
-		if live.repl, err = r.ShowReplicaStatus(c); err != nil {
+		if live.repl, live.replay, err = readReplicationChannels(c, r); err != nil {
 			return err
 		}
 		snap, err := id.ReadGTIDSnapshot(c)
@@ -2432,6 +2433,10 @@ func ownExtras(extra mysql.GTIDSet, u string) bool {
 // the Aborted and Inconsistent rows, the final outcome the promotion
 // returns without sending anything.
 //
+// A read-only target with the replay channel is at NotStarted whatever its
+// own channel does: RESET REPLICA ALL fails while a STOP that did not finish
+// leaves the replay running.
+//
 // The writable-with-a-channel row. The run clears the target's read-only
 // flags in one place only (promoteVerifiedFrom), on the pinned session on
 // which the pre-write gate has just read the target without a channel, and
@@ -2439,7 +2444,8 @@ func ownExtras(extra mysql.GTIDSet, u string) bool {
 // was either there before the run's RESET REPLICA ALL, and then no process
 // of the run cleared the flags, or someone outside the operator configured
 // it after the run's clears (MySQL accepts CHANGE REPLICATION SOURCE on a
-// writable server). Only a process with a memo can tell the two apart:
+// writable server). The replay channel counts as one. Only a process with a
+// memo can tell the two apart:
 //   - the memo proves no clear was sent: someone else made the target
 //     writable. Aborted{ForeignWritable}, SourceLeftFenced;
 //   - the memo says this process sent a clear: the run made the target
@@ -2468,7 +2474,7 @@ func classifyPromotionStage(live promotionLive, F mysql.GTIDSet, U string, memoN
 			return abort(v1beta1.PlannedFailoverReasonTargetChanged, "")
 		}
 		return inconsistent(v1beta1.PlannedFailoverReasonExecuteFailed)
-	case !live.readOnly && live.repl != nil:
+	case !live.readOnly && (live.repl != nil || live.replay):
 		if memoNoWrite || !haveMemo {
 			stage, out := abort(v1beta1.PlannedFailoverReasonForeignWritable, v1beta1.PlannedFailoverOutcomeSourceLeftFenced)
 			// Without a memo this process cannot rule out the second
@@ -2488,7 +2494,7 @@ func classifyPromotionStage(live promotionLive, F mysql.GTIDSet, U string, memoN
 		return inconsistent(v1beta1.PlannedFailoverReasonExecuteFailed)
 	case !live.readOnly:
 		return inconsistent(v1beta1.PlannedFailoverReasonForeignWritable)
-	case live.repl != nil && (live.repl.IORunning || live.repl.IOConnecting || live.repl.SQLRunning):
+	case live.replay || live.repl != nil && (live.repl.IORunning || live.repl.IOConnecting || live.repl.SQLRunning):
 		return PromotionStageNotStarted, nil
 	case live.repl != nil:
 		return PromotionStageReplicaStopped, nil
@@ -2844,7 +2850,7 @@ func (tm *TopologyManager) plannedPreWriteGate(ctx context.Context, p *runnerPla
 	if wasWritable {
 		gtidOK = live.gtid.Contains(F) && ownExtras(extra, U)
 	}
-	if !live.readOnly || live.repl != nil || !strings.EqualFold(live.uuid, U) || !gtidOK {
+	if !live.readOnly || live.repl != nil || live.replay || !strings.EqualFold(live.uuid, U) || !gtidOK {
 		if wasWritable {
 			return nil, "", refuse(PromoteInconsistent, v1beta1.PlannedFailoverReasonExecuteFailed, "", []string{ref.Target})
 		}
@@ -2960,7 +2966,7 @@ func (tm *TopologyManager) confirmPlannedPromotion(ctx context.Context, p *runne
 		// Re-fenced or restarted after the clear: re-classify next pass.
 		out.Kind, out.Reason = PromoteUnconfirmed, v1beta1.PlannedFailoverReasonPromotionUnconfirmed
 		return out
-	case live.repl != nil || !live.gtid.Contains(F) || !ownExtras(extra, U):
+	case live.repl != nil || live.replay || !live.gtid.Contains(F) || !ownExtras(extra, U):
 		out.Kind, out.Reason = PromoteInconsistent, v1beta1.PlannedFailoverReasonForeignWritable
 		return out
 	case !strings.EqualFold(live.uuid, U):

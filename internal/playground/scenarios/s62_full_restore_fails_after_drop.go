@@ -367,7 +367,7 @@ func s62CheckPeer(ctx context.Context, env *runner.Env, peer string) error {
 	defer c.Close()
 	// performance_schema reports the receiver as ON, CONNECTING or OFF; a
 	// connecting receiver would stream the DROPs as soon as it connects.
-	svc, err := c.ScalarString(ctx, "SELECT SERVICE_STATE FROM performance_schema.replication_connection_status LIMIT 1")
+	svc, err := c.ScalarString(ctx, "SELECT SERVICE_STATE FROM performance_schema.replication_connection_status WHERE CHANNEL_NAME = ''")
 	if err != nil {
 		return fmt.Errorf("peer %s receiver state: %w", peer, err)
 	}

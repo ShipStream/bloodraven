@@ -82,6 +82,23 @@
 #                                     defaults to 3072, the share of the
 #                                     largest PITR pod (dump-meta,
 #                                     pitr-download, decrypt-download, main).
+#
+# Optional parallel replay env (initFromBackup with pointInTime; see "Parallel
+# replay" below):
+#   BLOODRAVEN_PITR_REPLAY_MODE       parallel or serial. Unset is serial too,
+#                                     for restores the operator never replays
+#                                     in parallel.
+#   BLOODRAVEN_PITR_REPLAY_TOOL       the bloodraven binary, whose pitr-replay
+#                                     command does the replay.
+#   POD_IP                            where the target reaches this pod.
+#   BLOODRAVEN_PITR_REPLAY_PORT       the port pitr-replay listens on.
+#   BLOODRAVEN_PITR_RELAY_BUDGET      bytes of relay log it may keep on the
+#                                     target.
+#   BLOODRAVEN_PITR_AVOID_SERVER_IDS  the server ids of the group's sites.
+#   BLOODRAVEN_PITR_REPLAY_SOURCE_CA  the CA file on the TARGET, by which it
+#                                     verifies pitr-replay, and
+#   BLOODRAVEN_PITR_REPLAY_TLS_CERT / _KEY  the certificate and key pitr-replay
+#                                     serves: all three with spec.tls only.
 import array
 import bisect
 import hashlib
@@ -93,6 +110,7 @@ import signal
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -773,6 +791,30 @@ def _verify_pitr_plan(session, cov):
         _fail("PITRCoverageInvalid: cannot check the plan with the server's GTID functions: {}".format(e))
 
 
+def _other_target_server(session):
+    """Why the session is not known to be on the server the operator created
+    this Job for, "" when it is. Another one, a new data directory say, is one
+    nobody cleans up after this Job. An operator that does not name it renders
+    no variable."""
+    want = os.environ.get("BLOODRAVEN_RESTORE_TARGET_SERVER_UUID", "").strip().lower()
+    if not want:
+        return ""
+    try:
+        row = session.run_sql("SELECT @@server_uuid").fetch_one()
+        uuid = "" if row is None or row[0] is None else str(row[0]).strip().lower()
+    except Exception as e:  # noqa: BLE001
+        return "cannot confirm that the target is the server {} this Job was created for ({})".format(want, e)
+    if uuid != want:
+        return "the target is the server {}, not {}, which this Job was created for".format(uuid or "unknown", want)
+    return ""
+
+
+def _verify_target_server(session, outcome):
+    other = _other_target_server(session)
+    if other:
+        _fail("BLOODRAVEN_RESTORE_TARGET_REPLACED: {}; {}".format(other, outcome))
+
+
 def _target_local_gtids(session, cov):
     """The target's own history before the load (F004). A fresh restore
     target may already hold transactions it executed itself: the image's
@@ -792,21 +834,21 @@ def _target_local_gtids(session, cov):
         return ""
     foreign = sorted(_gtid_uuids(executed) - {uuid})
     if not uuid or foreign:
-        _fail("PITRCoverageInvalid: the restore target already holds transactions of other servers ({}); a point-in-time restore needs a fresh target: "
-              "empty it (or recreate its PVC) and retry".format(",".join(foreign) or executed))
+        _fail("PITRCoverageInvalid: the restore target is not fresh: it already holds transactions of other servers ({})".format(
+            ",".join(foreign) or executed))
     named = set()
     for key in ("baseline", "lineage", "excluded", "postStop", "divergent", "lost", "onHistoryExclusions"):
         named |= _gtid_uuids(cov[key])
     if uuid in named:
-        _fail("PITRCoverageInvalid: the restore target's server_uuid {} is a server of the restored history; its own transactions ({}) would collide with "
-              "the replay; give the target a new server_uuid (an empty datadir) and retry".format(uuid, executed))
+        _fail("PITRCoverageInvalid: the restore target is not fresh: its server_uuid {} is a server of the restored history, and its own "
+              "transactions ({}) would collide with the replay".format(uuid, executed))
     print("BLOODRAVEN_PITR_TARGET_LOCAL gtids={}".format(_bounded_log(executed)), flush=True)
     return executed
 
 
 def _verify_pitr_baseline(session, cov, local=""):
     """R2: the loaded server's gtid_executed is the plan's baseline (E0) and
-    the target's own transactions from before the load."""
+    the target's own transactions from before the load. Returns it."""
     try:
         executed = _gtid_executed(session)
         want = _gtid_union(cov["baseline"], local)
@@ -817,6 +859,7 @@ def _verify_pitr_baseline(session, cov, local=""):
         raise
     except Exception as e:  # noqa: BLE001
         _fail("PITRCoverageInvalid: cannot read the loaded dump's gtid_executed: {}".format(e))
+    return executed
 
 
 def _open_check_session(conn, what):
@@ -1041,6 +1084,190 @@ def _run_pitr_segments(host, port, user, password, cov, mysqlbinlog):
     if rc != 0:
         _fail("BLOODRAVEN_PITR_FAILED: mysql exit={} segment={} ({})".format(rc, len(segments) - 1, _DETECTED_AT))
     print("BLOODRAVEN_PITR_COMPLETE segments={}".format(len(segments)), flush=True)
+
+
+# --------------------------------------------------------------------
+# Parallel replay
+# --------------------------------------------------------------------
+#
+# The operator offers it for initFromBackup only. `bloodraven pitr-replay`
+# serves the planned transactions of the staged files to the target as a
+# replication source, and the target's replication channel bloodraven_pitr
+# applies them with several workers. It replaces _run_pitr_segments and nothing
+# else: R1 to R6, the durability of the replay and the verdict stay the same.
+#
+# It is an optimisation. Whatever it does not support is replayed serially, but
+# only while nothing was started: pitr-replay says so with exit code 3, and
+# this script then proves for itself that the channel is absent and
+# gtid_executed is still what R2 proved. After any other exit there is no
+# second way: the restore fails.
+#
+# A channel that is left behind goes on changing the target. Until it is
+# confirmed gone nothing here puts the server's settings back; the operator
+# removes the channel first and then does that.
+
+_REPLAY_CHANNEL = "bloodraven_pitr"
+_REPLAY_SERIAL, _REPLAY_FAILED_CLEAN = 3, 4  # pitr-replay's exit codes
+
+
+def _replay_channel_present(session):
+    """Whether the target has the channel, running or not. SHOW REPLICA STATUS
+    lists it whatever performance_schema is set to."""
+    result = session.run_sql("SHOW REPLICA STATUS")
+    names = [str(name).lower() for name in result.get_column_names()]
+    rows = result.fetch_all()
+    if not rows:
+        return False
+    channel = names.index("channel_name")
+    return any(str(row[channel]).lower() == _REPLAY_CHANNEL for row in rows)
+
+
+def _refuse_replay_channel(session):
+    """Before the load. The operator removes such a channel before it creates
+    the Job; one that is there now can change the target at any time."""
+    try:
+        present = _replay_channel_present(session)
+    except Exception as e:  # noqa: BLE001
+        _fail("BLOODRAVEN_PITR_FAILED: cannot read the target's replication channels, which needs REPLICATION CLIENT; nothing was loaded: {}".format(e))
+    if present:
+        _fail("BLOODRAVEN_PITR_FAILED: the target has the replication channel {} of an earlier restore; nothing was loaded".format(_REPLAY_CHANNEL))
+
+
+def _cannot_remove_channel(session):
+    """Why this account could not remove the channel once it is there, or
+    None. An account that may create it but lacks RELOAD would fail a restore
+    that succeeds serially, and the operator, which uses the same account,
+    could not repair it. The server checks the privilege before it looks for
+    the channel, which is known to be absent."""
+    try:
+        session.run_sql("RESET REPLICA ALL FOR CHANNEL '{}'".format(_REPLAY_CHANNEL))
+        return "the server removed a replication channel that was not there"
+    except Exception as e:  # noqa: BLE001
+        if "(3074)" in str(e):  # ER_REPLICA_CHANNEL_DOES_NOT_EXIST
+            return None
+        return "this account cannot remove a replication channel: {}".format(e)
+
+
+def _parallel_command(host, port, cov_dir, server_uuid, base_gtids):
+    """pitr-replay's command line. Raises ValueError when something it needs
+    was not rendered."""
+    env = {}
+    for name in ("REPLAY_TOOL", "REPLAY_PORT", "RELAY_BUDGET", "AVOID_SERVER_IDS"):
+        env[name] = os.environ.get("BLOODRAVEN_PITR_" + name, "").strip()
+        _require(env[name], "BLOODRAVEN_PITR_{} is not set".format(name))
+    pod_ip = os.environ.get("POD_IP", "").strip()
+    _require(pod_ip, "POD_IP is not set")
+    cmd = [env["REPLAY_TOOL"], "pitr-replay",
+           "--coverage", os.path.join(cov_dir, "coverage.json"), "--dir", cov_dir,
+           "--target-host", host, "--target-port", str(port),
+           "--advertise-host", pod_ip, "--listen-port", env["REPLAY_PORT"],
+           "--server-uuid", server_uuid, "--base-gtids", base_gtids,
+           "--relay-budget", env["RELAY_BUDGET"], "--avoid-server-ids", env["AVOID_SERVER_IDS"]]
+    ssl_mode, ssl_ca = _tls_options()
+    if ssl_mode != "PREFERRED":
+        cmd += ["--target-ca", ssl_ca]
+        for name, flag in (("SOURCE_CA", "--source-ca"), ("TLS_CERT", "--tls-cert"), ("TLS_KEY", "--tls-key")):
+            value = os.environ.get("BLOODRAVEN_PITR_REPLAY_" + name, "").strip()
+            _require(value, "BLOODRAVEN_PITR_REPLAY_{} is not set".format(name))
+            cmd += [flag, value]
+    return cmd
+
+
+def _run_replay_tool(cmd, env):
+    """(exit code, last line of its stderr, whether SIGTERM arrived); the exit
+    code is None if it could not be started. The kubelet signals this process
+    only, so SIGTERM is passed on, and the tool gets to remove its channel."""
+    proc = None
+    signals = []
+
+    def forward(signum, _frame):
+        signals.append(signum)
+        if proc is not None:
+            proc.send_signal(signum)
+
+    previous = signal.signal(signal.SIGTERM, forward)
+    try:
+        try:
+            proc = subprocess.Popen(cmd, stderr=subprocess.PIPE, env=env)
+        except OSError as e:
+            return None, "cannot start pitr-replay: {}".format(e), bool(signals)
+        last = ""
+        try:
+            if signals:  # it arrived before proc was set
+                proc.send_signal(signals[0])
+            for line in iter(lambda: proc.stderr.readline(65536), b""):
+                line = line.decode("utf-8", "replace").rstrip()
+                print(line, file=sys.stderr, flush=True)
+                last = line or last
+            return proc.wait(), last, bool(signals)
+        except Exception as e:  # noqa: BLE001
+            _kill(proc)
+            return -signal.SIGKILL, "cannot follow it: {}".format(e), bool(signals)
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
+def _replay_serially(reason):
+    print("BLOODRAVEN_PITR_SERIAL reason={}".format(json.dumps(reason)), file=sys.stderr, flush=True)
+    return False
+
+
+def _run_parallel_replay(host, port, user, password, conn, cov_dir, base, settings):
+    """Replay the plan through the channel. Returns whether it was replayed:
+    False leaves the target as R2 proved it, for the serial replay. base is
+    the gtid_executed R2 proved."""
+    if settings.boot is None:
+        return _replay_serially("cannot prove that the server does not restart during the replay")
+    tmp = None
+    try:
+        tmp = tempfile.mkdtemp(prefix="pitr-replay-")
+        base_file = os.path.join(tmp, "base-gtids")
+        with open(base_file, "w") as f:
+            f.write(base)
+        cmd = _parallel_command(host, port, cov_dir, settings.boot[0], base_file)
+        # From here on the channel may exist.
+        settings.channel_unknown = True
+        rc, last, stopped = _run_replay_tool(cmd, dict(os.environ, MYSQL_USER=user, MYSQL_PWD=password))
+    except (OSError, ValueError, RuntimeError) as e:
+        settings.channel_unknown = False
+        return _replay_serially(str(e))
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if rc is None:
+        _replay_serially(last)
+        rc = _REPLAY_SERIAL
+
+    def fail(what):
+        _fail("BLOODRAVEN_PITR_FAILED: pitr-replay exit={}{}{}{}".format(
+            rc, " after SIGTERM" if stopped else "", what, ": " + last if last else ""))
+
+    if rc not in (0, _REPLAY_SERIAL, _REPLAY_FAILED_CLEAN):
+        # A statement of the tool may still take effect on the server, so a
+        # read here would prove nothing.
+        fail("; the operator removes its replication channel {}".format(_REPLAY_CHANNEL))
+    try:
+        session = mysqlsh.globals.shell.open_session(conn)
+        # Another server's answer says nothing about the one that was replayed.
+        _verify_target_server(session, "what pitr-replay (exit={}) left on that server is not known".format(rc))
+        present = _replay_channel_present(session)
+    except Exception as e:  # noqa: BLE001
+        fail(", but cannot confirm that its replication channel {} is gone ({})".format(_REPLAY_CHANNEL, e))
+    if present:
+        fail(", but its replication channel {} is still there; the operator removes it".format(_REPLAY_CHANNEL))
+    settings.channel_unknown = False
+    if rc == 0:
+        return True
+    if rc == _REPLAY_FAILED_CLEAN or stopped:
+        fail("")
+    try:
+        executed = _gtid_executed(session)
+        unchanged = _gtid_equal(session, executed, base)
+    except Exception as e:  # noqa: BLE001
+        fail(", but cannot confirm that it changed nothing ({})".format(e))
+    if not unchanged:
+        fail(", but gtid_executed is {} and was {} before it".format(_bounded_log(executed, 512), _bounded_log(base, 512)))
+    return False
 
 
 def _verify_pitr_result(session, cov, local=""):
@@ -1313,7 +1540,8 @@ def _restore_local_infile(session, prev):
 # While syncing is relaxed a crash can lose transactions the server had
 # acknowledged. The replay therefore counts only if the server started once
 # from before the change until after R6, and only after everything it wrote was
-# flushed to disk (_flush_logs).
+# flushed to disk (_flush_logs). A parallel replay needs the same proof of one
+# start, relaxed or not.
 
 _SETTINGS_KEYS = {"v", "relaxReplaySync", "redoCapacityBytes", "disableRedoLog", "configured"}
 _SETTINGS_CONFIGURED = {
@@ -1326,6 +1554,7 @@ _REDO_SETTING = "innodb_redo_log_capacity"
 _REDO_LEFT = "cannot put the redo log capacity back; the operator does"
 # The server rounds the redo log capacity down to whole MiB.
 _REDO_UNIT = 1024 * 1024
+_REDO_DEFAULT = 100 * _REDO_UNIT  # what DEFAULT sets
 # The server's start time is its clock less Uptime, read apart, so it can
 # differ by a second or two within one boot, if a sample took no longer than
 # _BOOT_SAMPLE_SECONDS.
@@ -1421,21 +1650,38 @@ class _ServerSettings:
         self.doc = doc
         self.conn = conn
         self.redo_pending = False  # the redo log may be left raised
-        self.boot = None  # set while a relaxed replay needs its proof
+        self.boot = None  # set while the replay needs its proof
         self.boot_read = 0.0  # when boot was read, on this process's clock
         self.sync_pending = False  # a sync setting may be left to put back
         self.redo_off = False  # the redo log may be left disabled
+        self.relaxed = False  # commit syncing may have been relaxed
+        self.channel_unknown = False  # the replay channel may be there
+
+    def _new_session(self):
+        """A session of its own, for a change. The first one may have ended
+        since, and the address may lead to another server."""
+        session = mysqlsh.globals.shell.open_session(self.conn)
+        other = _other_target_server(session)
+        if other:
+            raise RuntimeError(other)
+        return session
 
     def raise_redo(self, session):
+        """Only from the server's default, which the put-back sets again.
+        The raised size itself is what a killed attempt left. Any other one
+        was set at runtime or with SET PERSIST, and nothing could put it
+        back."""
         want = self.doc["redoCapacityBytes"] if self.doc else 0
         if not want:
             return
         try:
             have = _read_global(session, _REDO_SETTING)
-            self.redo_pending = True
-            if have >= want:
+            left = have == want // _REDO_UNIT * _REDO_UNIT
+            if left or have != _REDO_DEFAULT:
+                self.redo_pending = left
                 print("BLOODRAVEN_RESTORE_REDO_CAPACITY_KEPT bytes={}".format(have), flush=True)
                 return
+            self.redo_pending = True
             session.run_sql("SET GLOBAL {}={}".format(_REDO_SETTING, want))
             print("BLOODRAVEN_RESTORE_REDO_CAPACITY_RAISED from={} to={}".format(have, want), flush=True)
         except Exception as e:  # noqa: BLE001
@@ -1483,24 +1729,39 @@ class _ServerSettings:
 
     def _require_redo_log(self, session=None):
         try:
-            self._enable_redo_log(session or mysqlsh.globals.shell.open_session(self.conn))
+            self._enable_redo_log(session or self._new_session())
         except Exception as e:  # noqa: BLE001
             _fail("BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK_FAILED: cannot turn the InnoDB redo log back on: {}".format(e))
+
+    @staticmethod
+    def _sample_boot(session):
+        for left in reversed(range(_BOOT_TRIES)):
+            try:
+                boot, _, since = _server_boot(session)
+                break
+            except _SlowSample:
+                if not left:
+                    raise
+        # verify_same_boot could miss a restart this soon after a start.
+        _require(boot[2] > _BOOT_TOLERANCE, "the server started only {}s ago".format(boot[2]))
+        return boot, since
+
+    def watch_boot(self, session):
+        """For a parallel replay, which must run within one start of the
+        server also when nothing is relaxed. Leaves boot None if that cannot
+        be proven later."""
+        if self.boot is None:
+            try:
+                self.boot, self.boot_read = self._sample_boot(session)
+            except Exception as e:  # noqa: BLE001
+                _settings_warning("cannot prove a parallel replay", e)
 
     def relax_sync(self, session):
         if not self.doc or not self.doc["relaxReplaySync"]:
             return
         self.sync_pending = True
         try:
-            for left in reversed(range(_BOOT_TRIES)):
-                try:
-                    boot, _, since = _server_boot(session)
-                    break
-                except _SlowSample:
-                    if not left:
-                        raise
-            # verify_same_boot could miss a restart this soon after a start.
-            _require(boot[2] > _BOOT_TOLERANCE, "the server started only {}s ago".format(boot[2]))
+            boot, since = self._sample_boot(session)
             # Also proves, before anything depends on it, that this account
             # may flush.
             _flush_logs(session)
@@ -1510,6 +1771,7 @@ class _ServerSettings:
         # From here on the replay needs the proof, even if a SET fails: it
         # may have taken effect.
         self.boot, self.boot_read = boot, since
+        self.relaxed = True
         try:
             session.run_sql("SET GLOBAL sync_binlog=0")
             if _read_global(session, "innodb_flush_log_at_trx_commit") == 1:
@@ -1584,13 +1846,13 @@ class _ServerSettings:
             return
         try:
             if session is None:
-                session = mysqlsh.globals.shell.open_session(self.conn)
+                session = self._new_session()
             self.put_back(session)
         except Exception as e:  # noqa: BLE001
             if self.sync_pending:
                 _fail("BLOODRAVEN_RESTORE_SETTINGS_PUT_BACK_FAILED: {}".format(e))
             _settings_warning(_REDO_LEFT, e)
-        if self.boot is not None:
+        if self.relaxed:
             try:
                 _flush_logs(session)
             except Exception as e:  # noqa: BLE001
@@ -1621,7 +1883,7 @@ class _ServerSettings:
         if uuid != self.boot[0] or abs(started - self.boot[1]) > _BOOT_TOLERANCE or not grown:
             _fail("BLOODRAVEN_PITR_FAILED: the server restarted during the replay, or its clock was set back (server_uuid {} started at {} with uptime {}s, "
                   "before the replay {} at {} with uptime {}s, {:.0f}s earlier); "
-                  "a crash while commit syncing was relaxed can lose replayed rows: empty the target and retry".format(
+                  "a crash can lose replayed rows".format(
                       uuid, started, uptime, *self.boot, elapsed))
 
     def abandon(self):
@@ -1629,15 +1891,19 @@ class _ServerSettings:
         restore ends, failed or not. The operator puts back the rest."""
         if not self._pending():
             return
+        if self.channel_unknown:
+            _settings_warning("the configured settings are left for the operator to put back",
+                              "the replication channel {} is not confirmed gone".format(_REPLAY_CHANNEL))
+            return
         try:
-            session = mysqlsh.globals.shell.open_session(self.conn)
+            session = self._new_session()
             self.put_back(session)
             session.close()
         except Exception as e:  # noqa: BLE001
             _settings_warning("cannot put the configured settings back; the operator does", e)
             if self.redo_off:
                 print("BLOODRAVEN_RESTORE_REDO_LOG_LEFT_DISABLED: if mysqld died during the load, it does not start again with this data directory "
-                      "(MY-013598): discard it and restore again", file=sys.stderr, flush=True)
+                      "(MY-013598)", file=sys.stderr, flush=True)
 
 
 def _target_coordinates(session):
@@ -1776,6 +2042,16 @@ def main():
     mysqlsh.globals.shell.connect(conn)
 
     session = mysqlsh.globals.session
+    _verify_target_server(session, "nothing was loaded")
+    # Set only for initFromBackup, the one restore that ever creates the
+    # channel. It comes first: with the channel there, what the target holds
+    # is not final, and emptying it would not help.
+    replay_mode = os.environ.get("BLOODRAVEN_PITR_REPLAY_MODE", "").strip()
+    serial_reason = None
+    if replay_mode:
+        _refuse_replay_channel(session)
+        if replay_mode != "parallel":
+            serial_reason = "the replay mode is {}".format(replay_mode)
     local = ""
     if coverage is not None:
         # The plan's set algebra, before anything destructive runs, and
@@ -1796,13 +2072,25 @@ def main():
             settings.finish()
         else:
             check = _open_check_session(conn, "prove the loaded baseline (R2)")
-            _verify_pitr_baseline(check, coverage, local)
+            _verify_target_server(check, "nothing was replayed")
+            base = _verify_pitr_baseline(check, coverage, local)
             _print_pitr_findings(coverage)
             if coverage["segments"]:
                 settings.relax_sync(check)
+            if coverage["segments"] and replay_mode and not serial_reason:
+                serial_reason = _cannot_remove_channel(check)
+            parallel = bool(coverage["segments"] and replay_mode) and not serial_reason
+            if parallel:
+                settings.watch_boot(check)
             check.close()
-            _run_pitr_segments(host_only, port, user, password, coverage, mysqlbinlog)
+            if parallel:
+                parallel = _run_parallel_replay(host_only, port, user, password, conn, pitr["localDir"], base, settings)
+            elif coverage["segments"] and serial_reason:
+                _replay_serially(serial_reason)
+            if not parallel:
+                _run_pitr_segments(host_only, port, user, password, coverage, mysqlbinlog)
             session = _open_check_session(conn, "prove the replay (R6)")
+            _verify_target_server(session, "what was replayed is not proven")
             settings.finish(session)
             executed = _verify_pitr_result(session, coverage, local)
             settings.verify_same_boot(session)

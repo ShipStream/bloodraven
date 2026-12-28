@@ -1149,7 +1149,7 @@ func s75RequirePeersHeld(ctx context.Context, env *runner.Env, mfg *v1beta1.Mysq
 		if err != nil {
 			return fmt.Errorf("open peer %s: %w", peer, err)
 		}
-		svc, err := c.ScalarString(ctx, "SELECT SERVICE_STATE FROM performance_schema.replication_connection_status LIMIT 1")
+		svc, err := c.ScalarString(ctx, "SELECT SERVICE_STATE FROM performance_schema.replication_connection_status WHERE CHANNEL_NAME = ''")
 		_ = c.Close()
 		if err != nil {
 			return fmt.Errorf("peer %s receiver state: %w", peer, err)
