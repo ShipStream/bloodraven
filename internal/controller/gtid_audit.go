@@ -157,7 +157,7 @@ func (tm *TopologyManager) auditFollowerDivergence(ctx context.Context, siteRepl
 
 	passCtx, cancel := context.WithTimeout(ctx, gtidAuditBudget)
 	defer cancel()
-	active, err := tm.confirmedActivePrimary(passCtx)
+	active, err := tm.answeringActivePrimary(passCtx)
 	if err != nil || active.name != activeName {
 		// Unverified authority: nothing is published, and the due
 		// followers wait out the interval rather than spend the budget

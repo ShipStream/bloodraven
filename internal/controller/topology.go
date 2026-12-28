@@ -6873,7 +6873,7 @@ type userSchemaChecker interface {
 // the operator clones one per poll cycle. Returns ("", "") when no eligible
 // pair exists.
 func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty string) {
-	active, err := tm.confirmedActivePrimary(ctx)
+	active, err := tm.answeringActivePrimary(ctx)
 	if err != nil {
 		// A freshly recreated empty candidate can be writable (a pod that
 		// predates the read_only=ON boot flag). Identify and fence that empty
@@ -7917,7 +7917,7 @@ func (tm *TopologyManager) checkRecoveryWithConvergence(ctx context.Context, sit
 	// Recovery is destructive to replication metadata, so it uses the same
 	// unique, directly confirmed, promotable authority gate as convergence and
 	// clone/reclone paths.
-	active, err := tm.confirmedActivePrimary(ctx)
+	active, err := tm.answeringActivePrimary(ctx)
 	if err != nil {
 		return false
 	}
@@ -8614,7 +8614,7 @@ func (tm *TopologyManager) clearHealthyRecoverySites(ctx context.Context, siteRe
 				// A remembered target is not authority by itself. Preserve the
 				// divergence report through split-brain and only clear it when
 				// this site is the unique, directly confirmed writable target.
-				active, err := tm.confirmedActivePrimary(ctx)
+				active, err := tm.answeringActivePrimary(ctx)
 				if !isRecordedTarget || err != nil || active.name != name {
 					tm.mu.Lock()
 					rec.drainStartedAt = time.Time{}

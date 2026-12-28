@@ -47,21 +47,30 @@ func TestReadFailed_OwnLossPositionRead(t *testing.T) {
 	}
 }
 
-// A reclone's donor that already left a read of this poll unanswered is not
-// read again.
-func TestReadFailed_RecloneExitDonorReadOnce(t *testing.T) {
+// A reclone's donor checks take a read of their own, also of a site that
+// left an optional read of this poll unanswered: refusing the primary for the
+// mark would send an attempt's exit to another donor, drop a finished
+// archive-tail step, or use up an administrator's request in the detached
+// clone. The poll's optional steps do skip the site.
+func TestReadFailed_RecloneDonorIsReadAnyway(t *testing.T) {
 	tm, primary, _ := heldTopologyManager(t)
+	ctx := context.Background()
 	primary.err = mysqldriver.ErrInvalidConn
-	if _, err := tm.recloneExitAnswering(context.Background(), "dc1", "donor"); !errors.Is(err, errNoRecloneExitDonor) {
-		t.Fatalf("err = %v, want errNoRecloneExitDonor", err)
+	if _, err := tm.answeringActivePrimary(ctx); err == nil {
+		t.Fatal("setup: the primary's lost read confirmed it")
 	}
-	if !tm.silentThisPoll(&tm.sites[0]) {
-		t.Fatal("the donor's lost read was not marked")
-	}
-	// It would answer now; the poll has given up on it.
 	primary.err = nil
-	if _, err := tm.recloneExitAnswering(context.Background(), "dc1", "donor"); !errors.Is(err, errNoRecloneExitDonor) {
-		t.Fatalf("err = %v, want errNoRecloneExitDonor", err)
+	if _, err := tm.answeringActivePrimary(ctx); err == nil {
+		t.Fatal("an optional step read the primary again in the poll that lost a read")
+	}
+	for _, exit := range []bool{false, true} {
+		donor, err := tm.recloneDonor(ctx, "dc2", exit)
+		if err != nil || donor.name != "dc1" {
+			t.Fatalf("exit=%v: donor = %v, err = %v; want dc1", exit, donor, err)
+		}
+	}
+	if _, err := tm.recloneExitAnswering(ctx, "dc1", "donor"); err != nil {
+		t.Fatalf("recloneExitAnswering: %v", err)
 	}
 }
 

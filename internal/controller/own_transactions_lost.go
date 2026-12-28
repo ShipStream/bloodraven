@@ -1882,12 +1882,7 @@ func (tm *TopologyManager) verifyOwnLossReclone(ctx context.Context, donor, reci
 	if !lost.IsEmpty() {
 		// Best effort: it only tells a receiver that still names the
 		// primary's predecessor from one that names this server.
-		var err error
-		donorUUID, err = readServerUUID(ctx, donor.mysql)
-		tm.noteReadFailed(donor, err)
-	}
-	if tm.silentThisPoll(donor) {
-		return refuse("the primary stopped answering while the site was compared with it")
+		donorUUID, _ = readServerUUID(ctx, donor.mysql)
 	}
 	lost, proven := tm.proveOwnLossHole(ctx, donor, recipient, donorUUID, snap.ServerUUID, uuids, lost)
 	if !proven {

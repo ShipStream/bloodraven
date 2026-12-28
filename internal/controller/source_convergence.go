@@ -37,18 +37,32 @@ func (tm *TopologyManager) confirmedActivePrimary(ctx context.Context) (*siteTra
 		return nil, fmt.Errorf("active site %q is not a valid donor", name)
 	}
 	tm.mu.RLock()
-	probeFailed, readFailed := site.probeFailed, site.readFailed
+	probeFailed := site.probeFailed
 	tm.mu.RUnlock()
 	if probeFailed {
 		return nil, fmt.Errorf("active site %q failed its liveness probe this poll", name)
-	}
-	if readFailed {
-		return nil, fmt.Errorf("active site %q stopped answering during this poll", name)
 	}
 	if err := tm.confirmWritable(ctx, site); err != nil {
 		return nil, err
 	}
 	return site, nil
+}
+
+// answeringActivePrimary is confirmedActivePrimary for the poll's optional
+// steps: a primary that already left a read of this poll unanswered is not
+// read again (poll_silence.go). A reclone and its detached worker use
+// confirmedActivePrimary: they choose a donor and may use up a request, so
+// they take a read of their own.
+func (tm *TopologyManager) answeringActivePrimary(ctx context.Context) (*siteTracker, error) {
+	tm.mu.RLock()
+	name := tm.activeSiteLocked()
+	site := tm.getSite(name)
+	silent := site != nil && site.readFailed
+	tm.mu.RUnlock()
+	if silent {
+		return nil, fmt.Errorf("active site %q stopped answering during this poll", name)
+	}
+	return tm.confirmedActivePrimary(ctx)
 }
 
 // sourceConvergenceSuppressed reports whether convergence must leave
@@ -70,7 +84,7 @@ func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl 
 	tm.mu.Lock()
 	changed := tm.clearActiveSourceConvergenceLocked()
 	tm.mu.Unlock()
-	active, err := tm.confirmedActivePrimary(ctx)
+	active, err := tm.answeringActivePrimary(ctx)
 	if err != nil {
 		return handled, changed
 	}
