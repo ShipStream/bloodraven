@@ -213,6 +213,33 @@ func TestReadFailed_OwnLossReviewRunsAfterOneLostRead(t *testing.T) {
 	}
 }
 
+// recheckedMySQL notes how long a read_only read may take.
+type recheckedMySQL struct {
+	mockMySQL
+	allowed time.Duration
+}
+
+func (m *recheckedMySQL) CheckReadOnly(ctx context.Context) (bool, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		m.allowed = time.Until(deadline)
+	}
+	return m.mockMySQL.CheckReadOnly(ctx)
+}
+
+// The recheck waits as long as the reads of the steps it speaks for: a
+// server that needs 2.5s for an answer is slow, and its audit or review
+// would have run without the mark.
+func TestReadFailed_RecheckWaitsAsLongAsTheStep(t *testing.T) {
+	m := &recheckedMySQL{}
+	tm := &TopologyManager{sites: []siteTracker{{name: "dc1", mysql: m, readFailed: true}}}
+	if tm.silentThisPoll(context.Background(), &tm.sites[0]) || tm.sites[0].readFailed {
+		t.Fatal("a server that answered the recheck is still taken for silent")
+	}
+	if m.allowed < mysqlSafetyProbeTimeout-time.Second {
+		t.Fatalf("the recheck may take %s, want %s", m.allowed, mysqlSafetyProbeTimeout)
+	}
+}
+
 // lostReads is a primary that leaves reads unanswered when told to: from the
 // nth call of a method since the last arm, that many reads of any kind.
 type lostReads struct {

@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 )
@@ -17,18 +16,14 @@ import (
 //
 // The first read that gets no answer therefore marks the site
 // (siteTracker.readFailed). The next optional step of the poll that needs
-// the site asks it once more, for at most silenceRecheckTimeout: a server
-// that only lost a connection answers, the mark goes and the step runs as if
-// nothing had happened. One that does not answer that either is skipped by
-// the optional steps left, which run at the next poll that finds it
-// answering. The mark is a scheduling hint and no evidence: detection still
+// the site asks it once more, for as long as the step's own read would wait:
+// a server that only lost a connection, or is slow, answers, the mark goes
+// and the step runs as if nothing had happened. One that does not answer
+// that either is skipped by the optional steps left, which run at the next
+// poll that finds it answering. A hung server thus costs the poll it hangs
+// in two read timeouts, however many steps are left. The mark is a scheduling hint and no evidence: detection still
 // takes FailureThreshold failed liveness probes, and no step takes a marked
 // site for unreachable, empty or fenced.
-
-// silenceRecheckTimeout bounds the one read that tells a lost connection
-// from a server that hangs. A hung server costs each poll it hangs in at
-// most this much on top of the read that found it.
-const silenceRecheckTimeout = 2 * time.Second
 
 // noteReadFailed marks site when err says that it did not answer a read of
 // this poll. A SQL error is an answer. A read cut short by a budget it
@@ -48,7 +43,7 @@ func (tm *TopologyManager) noteReadFailed(site *siteTracker, err error) {
 // silentThisPoll reports whether an optional step should skip site: it
 // failed this poll's liveness probe, or it left a later read of this poll and
 // the recheck after it unanswered. It may read the site, so the caller holds
-// no lock.
+// neither tm.mu nor a lock another goroutine takes under it.
 func (tm *TopologyManager) silentThisPoll(ctx context.Context, site *siteTracker) bool {
 	tm.mu.RLock()
 	probeFailed, readFailed, confirmed := site.probeFailed, site.readFailed, site.silenceConfirmed
@@ -56,9 +51,10 @@ func (tm *TopologyManager) silentThisPoll(ctx context.Context, site *siteTracker
 	if probeFailed || !readFailed || confirmed {
 		return probeFailed || readFailed
 	}
-	readCtx, cancel := context.WithTimeout(ctx, silenceRecheckTimeout)
-	defer cancel()
-	_, err := site.mysql.CheckReadOnly(readCtx)
+	err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
+		_, err := site.mysql.CheckReadOnly(c)
+		return err
+	})
 	var answered *mysqldriver.MySQLError
 	silent := err != nil && !errors.As(err, &answered)
 	tm.mu.Lock()

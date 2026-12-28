@@ -29,11 +29,11 @@ import (
 // runs over its 35s budget).
 
 // hungReadCost is what one read of a hung server costs the poll loop
-// (internal/mysql statusNetTimeout), and recheckCost what the one recheck
-// after it does (silenceRecheckTimeout in internal/controller).
+// (internal/mysql statusNetTimeout). The one recheck after it is such a read
+// too.
 const (
 	hungReadCost = 4 * time.Second
-	recheckCost  = 2 * time.Second
+	recheckCost  = hungReadCost
 )
 
 // hangingMySQL is a mockMySQL whose reads hang once freeze has been
@@ -248,9 +248,9 @@ func (h *hangHarness) siteState(site string) v1beta1.SiteState {
 }
 
 // A primary that hangs right after it answered a poll's probe costs that
-// poll one read timeout and the recheck, whichever step reads it first, and is declared
-// unreachable after three failed probes, as before.
-func TestHungPrimary_AfterProbeCostsOneReadTimeout(t *testing.T) {
+// poll one lost read and one recheck, whichever step reads it first, and is
+// declared unreachable after three failed probes, as before.
+func TestHungPrimary_AfterProbeCostsOneReadAndOneRecheck(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// arrange prepares the followers before the freeze.
@@ -308,7 +308,7 @@ func TestHungPrimary_AfterProbeCostsOneReadTimeout(t *testing.T) {
 					// The lost read, its recheck, two failed probes and three
 					// poll intervals; the third probe is the last thing left.
 					if d := h.clock.Since(frozen); d > 3*hungReadCost+recheckCost+3*2*time.Second {
-						t.Errorf("the third failed probe started %s after the freeze, want at most 20s", d)
+						t.Errorf("the third failed probe started %s after the freeze, want at most 22s", d)
 					}
 				}
 				h.step()
