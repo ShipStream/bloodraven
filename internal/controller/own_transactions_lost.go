@@ -1140,28 +1140,13 @@ func (tm *TopologyManager) readOwnLossSubject(ctx context.Context, site *siteTra
 // It runs with or without a primary, and only reads.
 func (tm *TopologyManager) reviewOwnLossReports(ctx context.Context) bool {
 	now := tm.clock.Now()
-	isDue := func(rec *ownLossRecord) bool {
-		return (rec.witness || rec.detectedBy == "") && !now.Before(rec.reviewAfter)
-	}
-	tm.mu.RLock()
-	var marked []*siteTracker
-	for name, rec := range tm.ownLoss {
-		if site := tm.getSite(name); site != nil && site.readFailed && isDue(rec) {
-			marked = append(marked, site)
-		}
-	}
-	tm.mu.RUnlock()
-	silent := make(map[string]bool, len(marked))
-	for _, site := range marked {
-		silent[site.name] = tm.silentThisPoll(ctx, site)
-	}
 	tm.mu.Lock()
 	var due []string
 	for name, rec := range tm.ownLoss {
-		if isDue(rec) {
-			if silent[name] {
-				// The review stays due: the site may be needed for a
-				// failover before the next interval ends.
+		if (rec.witness || rec.detectedBy == "") && !now.Before(rec.reviewAfter) {
+			if site := tm.getSite(name); site != nil && site.silentLocked() {
+				// It hangs in this poll (poll_silence.go): the review
+				// stays due.
 				continue
 			}
 			rec.reviewAfter = now.Add(gtidAuditInterval)
@@ -1386,13 +1371,12 @@ func (tm *TopologyManager) proveOwnLossHole(ctx context.Context, primary, site *
 		tm.mu.RUnlock()
 		if proof == nil || proof.primary != primary.name || proof.primaryUUID != primaryUUID {
 			var pos mysql.BinlogPosition
-			if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+			if err := tm.pollRead(ctx, primary, func(probeCtx context.Context) error {
 				var err error
 				pos, err = positions.ReadBinlogPosition(probeCtx)
 				return err
 			}); err != nil {
 				if !errors.Is(err, mysql.ErrBinlogPositionUnavailable) {
-					tm.noteReadFailed(primary, err)
 					// A timeout or a lost connection says nothing about
 					// the primary's log: nothing is concluded, and the
 					// next look asks again. Taken for "no position" it
@@ -1436,15 +1420,11 @@ func (tm *TopologyManager) proveOwnLossHole(ctx context.Context, primary, site *
 			// primary's log as it is now (the log was reset) can never be
 			// passed: it is dropped, and the next look takes another.
 			var now mysql.BinlogPosition
-			err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+			if err := tm.pollRead(ctx, primary, func(probeCtx context.Context) error {
 				var err error
 				now, err = positions.ReadBinlogPosition(probeCtx)
 				return err
-			})
-			if !errors.Is(err, mysql.ErrBinlogPositionUnavailable) {
-				tm.noteReadFailed(primary, err)
-			}
-			if err == nil && !(&mysql.ReplicaStatus{ExecSourceLogFile: now.File, ExecSourceLogPos: now.Pos}).ExecutedPast(proof.pos) {
+			}); err == nil && !(&mysql.ReplicaStatus{ExecSourceLogFile: now.File, ExecSourceLogPos: now.Pos}).ExecutedPast(proof.pos) {
 				tm.mu.Lock()
 				delete(tm.ownLossProof, site.name)
 				tm.mu.Unlock()
@@ -1460,8 +1440,9 @@ func (tm *TopologyManager) proveOwnLossHole(ctx context.Context, primary, site *
 		delete(tm.ownLossProof, site.name)
 		tm.mu.Unlock()
 		if round == 0 {
+			start := tm.clock.Now()
 			_, primarySet, err := readGTIDSetRaw(ctx, primary.mysql)
-			tm.noteReadFailed(primary, err)
+			tm.notePollRead(primary, start, err)
 			if err != nil || ownLostTransactions(primarySet, siteSet, uuids).IsEmpty() {
 				return mysql.GTIDSet{}, err == nil
 			}
@@ -1864,7 +1845,6 @@ func (tm *TopologyManager) verifyOwnLossReclone(ctx context.Context, donor, reci
 		donorRaw, err = donor.mysql.GetGtidExecuted(probeCtx)
 		return err
 	}); err != nil {
-		tm.noteReadFailed(donor, err)
 		return refuse("the primary's GTID set could not be read before the clone", "error", err)
 	}
 	siteSet, err := mysql.ParseGTIDSet(snap.GtidExecuted)

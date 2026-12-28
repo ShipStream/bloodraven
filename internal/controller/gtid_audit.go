@@ -148,7 +148,7 @@ func (tm *TopologyManager) auditFollowerDivergence(ctx context.Context, siteRepl
 		return false
 	}
 
-	if tm.silentThisPoll(ctx, tm.getSite(activeName)) {
+	if tm.silentThisPoll(tm.getSite(activeName)) {
 		// The primary stopped answering during this poll. Nothing
 		// was tried here, so the followers stay due: a hole found before
 		// the primary is lost keeps a follower from being promoted.
@@ -179,7 +179,7 @@ func (tm *TopologyManager) auditFollowerDivergence(ctx context.Context, siteRepl
 		followerChanged, primaryFailed := tm.auditFollower(passCtx, epoch, active, follower)
 		changed = changed || followerChanged
 		exhausted := primaryFailed || passCtx.Err() != nil
-		if !exhausted && tm.silentThisPoll(ctx, active) {
+		if !exhausted && tm.silentThisPoll(active) {
 			// The primary stopped answering during the proof. The rest of
 			// the pass was not tried and stays due.
 			break
@@ -221,7 +221,7 @@ func (tm *TopologyManager) auditFollower(ctx context.Context, epoch uint64, acti
 	read := func(site *siteTracker) (mysql.GTIDSnapshot, error) {
 		c := site.mysql
 		var snap mysql.GTIDSnapshot
-		err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		err := tm.pollRead(ctx, site, func(probeCtx context.Context) error {
 			if r, ok := c.(gtidSnapshotReader); ok {
 				var err error
 				snap, err = r.ReadGTIDSnapshot(probeCtx)
@@ -231,7 +231,6 @@ func (tm *TopologyManager) auditFollower(ctx context.Context, epoch uint64, acti
 			snap = mysql.GTIDSnapshot{GtidExecuted: raw}
 			return err
 		})
-		tm.noteReadFailed(site, err)
 		return snap, err
 	}
 	unverified := func(err error) bool {

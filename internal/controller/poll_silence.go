@@ -6,6 +6,8 @@ import (
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
+
+	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
 // A server that hangs answers nothing, and each read of it costs the poll
@@ -15,72 +17,68 @@ import (
 // the poll, one timeout each, so the first failed probe that counts toward
 // Unreachable came about 16s late.
 //
-// The first read that gets no answer therefore marks the site
-// (siteTracker.readFailed). The next optional step of the poll that needs
-// the site asks it once more, for as long as the step's own read would wait:
-// a server that only lost a connection, or is slow, answers, the mark goes
-// and the step runs as if nothing had happened. So it does when the recheck
-// fails at once (another lost connection, or a refused one): such reads cost
-// the poll nothing. A server that lets the recheck run out as well is
-// skipped by the optional steps left, which run at the next poll that finds
-// it answering, and no ordered update starts in that poll, so none hands the
-// role to a standby one of them would have reported. A hung server thus
-// costs the poll it hangs in two read timeouts, however many steps are left.
-// The mark is a scheduling hint and no evidence: detection still
-// takes FailureThreshold failed liveness probes, and no step takes a marked
-// site for unreachable, empty or fenced.
+// The poll's optional steps therefore read a site through pollRead, which
+// counts the reads that ran into their timeout. After hungReads of them, one
+// after the other, the optional steps left in that poll skip the site and run
+// at the next poll that finds it answering. One such read changes nothing,
+// and neither does a lost connection or a slow answer: those steps include
+// the comparisons that decide whether a standby may be promoted. For the
+// same reason no ordered update starts for recoveryRetryDelay after steps
+// were skipped: the comparisons that were put off come first.
+//
+// The count is a scheduling hint and no evidence: detection still takes
+// FailureThreshold failed liveness probes, and no step takes a skipped site
+// for unreachable, empty or fenced.
+const (
+	hungReads = 2
+	// hungReadMin tells a read that ran into the driver's timeout (4s,
+	// statusNetTimeout in internal/mysql) from any other failure.
+	hungReadMin = 3500 * time.Millisecond
+)
 
-// silentReadMin is how long a failed recheck must have taken to be silence
-// rather than an error. A hung server takes the driver's whole read timeout
-// (4s).
-const silentReadMin = time.Second
+// pollRead is withMySQLSafetyTimeout for a read of site by an optional step
+// of the poll.
+func (tm *TopologyManager) pollRead(ctx context.Context, site *siteTracker, read func(context.Context) error) error {
+	start := tm.clock.Now()
+	err := withMySQLSafetyTimeout(ctx, read)
+	tm.notePollRead(site, start, err)
+	return err
+}
 
-// noteReadFailed marks site when err says that it did not answer a read of
-// this poll. A SQL error is an answer. A read cut short by a budget it
-// shared with others marks the site too, which only moves the optional
-// steps left to the next poll.
-func (tm *TopologyManager) noteReadFailed(site *siteTracker, err error) {
+// notePollRead counts a read of site that began at start and ended now with
+// err, when it ran into its timeout. A SQL error is an answer. Reads that overlap (a detached worker
+// reads the site too), or that began before the poll's probe was answered,
+// count once at most: together they are one timeout of silence.
+func (tm *TopologyManager) notePollRead(site *siteTracker, start time.Time, err error) {
 	var answered *mysqldriver.MySQLError
 	if err == nil || errors.Is(err, context.Canceled) || errors.As(err, &answered) ||
-		errors.Is(err, errServerUUIDUnsupported) || errors.Is(err, errServerUUIDEmpty) {
+		errors.Is(err, errStillReadOnly) || errors.Is(err, mysql.ErrBinlogPositionUnavailable) {
+		return
+	}
+	now := tm.clock.Now()
+	if now.Sub(start) < hungReadMin {
 		return
 	}
 	tm.mu.Lock()
-	site.readFailed = true
-	tm.mu.Unlock()
+	defer tm.mu.Unlock()
+	if start.Before(site.readsCountFrom) {
+		return
+	}
+	site.readsTimedOut++
+	site.readsCountFrom = now
+	if site.readsTimedOut >= hungReads {
+		tm.stepsSkippedAt = now
+	}
 }
+
+// silentLocked reports whether the optional steps left in this poll skip
+// site although it answered the poll's probe. Callers hold tm.mu.
+func (s *siteTracker) silentLocked() bool { return s.readsTimedOut >= hungReads }
 
 // silentThisPoll reports whether an optional step should skip site: it
-// failed this poll's liveness probe, or a later read of this poll got no
-// answer and the recheck after it ran into its timeout. It may read the site, so the caller holds
-// neither tm.mu nor a lock another goroutine takes under it.
-func (tm *TopologyManager) silentThisPoll(ctx context.Context, site *siteTracker) bool {
+// failed this poll's liveness probe, or it hangs since (silentLocked).
+func (tm *TopologyManager) silentThisPoll(site *siteTracker) bool {
 	tm.mu.RLock()
-	probeFailed, readFailed, confirmed := site.probeFailed, site.readFailed, site.silenceConfirmed
-	tm.mu.RUnlock()
-	if probeFailed || !readFailed || confirmed {
-		return probeFailed || readFailed
-	}
-	start := tm.clock.Now()
-	err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
-		_, err := site.mysql.CheckReadOnly(c)
-		return err
-	})
-	var answered *mysqldriver.MySQLError
-	silent := err != nil && !errors.As(err, &answered) && tm.clock.Since(start) >= silentReadMin
-	tm.mu.Lock()
-	site.readFailed, site.silenceConfirmed = silent, silent
-	tm.mu.Unlock()
-	return silent
-}
-
-// silenceFoundLocked reports whether steps of this poll were skipped because
-// a site hangs. Callers hold tm.mu.
-func (tm *TopologyManager) silenceFoundLocked() bool {
-	for i := range tm.sites {
-		if tm.sites[i].silenceConfirmed {
-			return true
-		}
-	}
-	return false
+	defer tm.mu.RUnlock()
+	return site.probeFailed || site.silentLocked()
 }

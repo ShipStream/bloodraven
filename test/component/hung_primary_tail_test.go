@@ -29,12 +29,8 @@ import (
 // runs over its 35s budget).
 
 // hungReadCost is what one read of a hung server costs the poll loop
-// (internal/mysql statusNetTimeout). The one recheck after it is such a read
-// too.
-const (
-	hungReadCost = 4 * time.Second
-	recheckCost  = hungReadCost
-)
+// (internal/mysql statusNetTimeout).
+const hungReadCost = 4 * time.Second
 
 // hangingMySQL is a mockMySQL whose reads hang once freeze has been
 // reached. A hung read advances the fake clock by hungReadCost and fails
@@ -248,9 +244,8 @@ func (h *hangHarness) siteState(site string) v1beta1.SiteState {
 }
 
 // A primary that hangs right after it answered a poll's probe costs that
-// poll one lost read and one recheck, whichever step reads it first, and is
-// declared unreachable after three failed probes, as before.
-func TestHungPrimary_AfterProbeCostsOneReadAndOneRecheck(t *testing.T) {
+// poll two read timeouts, whichever step reads it first, and is declared unreachable after three failed probes, as before.
+func TestHungPrimary_AfterProbeCostsTwoReads(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// arrange prepares the followers before the freeze.
@@ -296,8 +291,8 @@ func TestHungPrimary_AfterProbeCostsOneReadAndOneRecheck(t *testing.T) {
 			if len(reads) == 0 || steps[0] != tc.step {
 				t.Fatalf("setup: the primary hung in %v (%v), want first in %s", steps, reads, tc.step)
 			}
-			if len(reads) > 2 || took > hungReadCost+recheckCost {
-				t.Errorf("the poll read the hung primary %d times (%v) and took %s; want one read, one recheck and at most %s", len(reads), reads, took, hungReadCost+recheckCost)
+			if len(reads) > 2 || took > 2*hungReadCost {
+				t.Errorf("the poll read the hung primary %d times (%v) and took %s; want at most two reads and %s", len(reads), reads, took, 2*hungReadCost)
 			}
 			if got := h.siteState("dc1"); got != v1beta1.SiteStateWritable {
 				t.Fatalf("dc1 = %s after a poll whose probe it answered, want Writable: a failed later read is no failed probe", got)
@@ -305,9 +300,9 @@ func TestHungPrimary_AfterProbeCostsOneReadAndOneRecheck(t *testing.T) {
 
 			for probe := 1; probe <= 3; probe++ {
 				if probe == 3 {
-					// The lost read, its recheck, two failed probes and three
-					// poll intervals; the third probe is the last thing left.
-					if d := h.clock.Since(frozen); d > 3*hungReadCost+recheckCost+3*2*time.Second {
+					// The two reads, two failed probes and three poll
+					// intervals; the third probe is the last thing left.
+					if d := h.clock.Since(frozen); d > 4*hungReadCost+3*2*time.Second {
 						t.Errorf("the third failed probe started %s after the freeze, want at most 22s", d)
 					}
 				}
@@ -348,15 +343,13 @@ func TestHungPrimary_SlowButLiveIsNotFailedOver(t *testing.T) {
 	}
 }
 
-// One lost read costs a recheck and defers nothing. A SQL error is an answer
-// and costs nothing.
-func TestHungPrimary_OneLostReadDefersNothing(t *testing.T) {
+// One failed read defers nothing and costs the poll no read more.
+func TestHungPrimary_OneFailedReadDefersNothing(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		err      error
-		rechecks int
+		name string
+		err  error
 	}{
-		{name: "no answer", err: mysqldriver.ErrInvalidConn, rechecks: 1},
+		{name: "connection lost", err: mysqldriver.ErrInvalidConn},
 		{name: "SQL error", err: &mysqldriver.MySQLError{Number: 1227, Message: "access denied"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -367,7 +360,7 @@ func TestHungPrimary_OneLostReadDefersNothing(t *testing.T) {
 			before := h.primary.callCount("CheckReadOnly")
 			h.step()
 			// The probe, convergence, recovery and the empty-site check.
-			want := 4 + tc.rechecks
+			const want = 4
 			if got := h.primary.callCount("CheckReadOnly") - before; got != want {
 				t.Errorf("the poll confirmed the primary %d times, want %d", got, want)
 			}

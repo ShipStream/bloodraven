@@ -632,7 +632,7 @@ func (tm *TopologyManager) ensureFollowerMasterKeys(ctx context.Context, action 
 	// Key work also waits for a primary that still answers in this poll
 	// (poll_silence.go). The fence audit does not: it repairs a follower's
 	// fence without reading the primary.
-	if !open || active == nil || tm.silentThisPoll(ctx, active) {
+	if !open || active == nil || tm.silentThisPoll(active) {
 		return
 	}
 	tm.mu.RLock()

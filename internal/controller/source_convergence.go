@@ -58,10 +58,16 @@ func (tm *TopologyManager) answeringActivePrimary(ctx context.Context) (*siteTra
 	name := tm.activeSiteLocked()
 	site := tm.getSite(name)
 	tm.mu.RUnlock()
-	if site != nil && tm.silentThisPoll(ctx, site) {
+	if site == nil {
+		return tm.confirmedActivePrimary(ctx)
+	}
+	if tm.silentThisPoll(site) {
 		return nil, fmt.Errorf("active site %q stopped answering during this poll", name)
 	}
-	return tm.confirmedActivePrimary(ctx)
+	start := tm.clock.Now()
+	active, err := tm.confirmedActivePrimary(ctx)
+	tm.notePollRead(site, start, err)
+	return active, err
 }
 
 // sourceConvergenceSuppressed reports whether convergence must leave
@@ -126,7 +132,7 @@ func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl 
 			changed = tm.setSourceConvergence(site, repl, sourceConvergencePending, sourceReasonSourceMismatch, active.host) || changed
 			continue
 		}
-		if tm.silentThisPoll(ctx, active) {
+		if tm.silentThisPoll(active) {
 			// It stopped answering while an earlier follower was converged.
 			changed = tm.setSourceConvergence(site, repl, sourceConvergencePending, sourceReasonActiveProbeFailed, active.host) || changed
 			continue
@@ -244,15 +250,17 @@ func (tm *TopologyManager) repointReplica(ctx context.Context, active, follower 
 }
 
 func (tm *TopologyManager) ensureGTIDContained(ctx context.Context, active, follower *siteTracker, stage string) error {
+	start := tm.clock.Now()
 	activeRaw, err := active.mysql.GetGtidExecuted(ctx)
+	tm.notePollRead(active, start, err)
 	if err != nil {
-		tm.noteReadFailed(active, err)
 		tm.logSourceFailure(follower, active, stage, err)
 		return fmt.Errorf("%s: %w", sourceReasonActiveProbeFailed, err)
 	}
+	start = tm.clock.Now()
 	followerSnap, identityKnown, err := readSiteGTIDSnapshot(ctx, follower.mysql)
+	tm.notePollRead(follower, start, err)
 	if err != nil {
-		tm.noteReadFailed(follower, err)
 		tm.logSourceFailure(follower, active, stage, err)
 		return fmt.Errorf("%s: %w", sourceReasonProbeFailed, err)
 	}

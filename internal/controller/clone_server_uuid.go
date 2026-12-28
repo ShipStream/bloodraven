@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -17,20 +16,13 @@ import (
 // connection.
 const cloneServerUUIDProbeAttempts = 3
 
-// readServerUUID's errors when the server was not asked, or answered without
-// a server_uuid. Any other error is a read that failed.
-var (
-	errServerUUIDUnsupported = errors.New("the checker does not read @@server_uuid")
-	errServerUUIDEmpty       = errors.New("the server reported an empty @@server_uuid")
-)
-
 // readServerUUID reads @@server_uuid of a clone recipient. It returns ""
 // when the checker cannot read a server's identity (gtidSnapshotReader) or
 // the read fails; the error says which.
 func readServerUUID(ctx context.Context, c mysql.Checker) (string, error) {
 	r, ok := c.(gtidSnapshotReader)
 	if !ok {
-		return "", errServerUUIDUnsupported
+		return "", fmt.Errorf("the checker does not read @@server_uuid")
 	}
 	var snap mysql.GTIDSnapshot
 	err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
@@ -42,7 +34,7 @@ func readServerUUID(ctx context.Context, c mysql.Checker) (string, error) {
 		return "", err
 	}
 	if snap.ServerUUID == "" {
-		return "", errServerUUIDEmpty
+		return "", fmt.Errorf("the server reported an empty @@server_uuid")
 	}
 	return snap.ServerUUID, nil
 }
@@ -101,21 +93,19 @@ const (
 // was not read.
 //
 // polled is the recipient's tracker when the poll loop asks, nil otherwise.
-// The poll loop reads once, marks a read that got no answer
-// (noteReadFailed), and looks again after cloneIdentityRetryInterval.
+// The poll loop stops asking a recipient that hangs (poll_silence.go) and
+// looks again at the next poll that finds it answering.
 func (tm *TopologyManager) verifyCloneServerUUIDRotated(ctx context.Context, recipient mysql.Checker, site, before string, polled *siteTracker) (verdict cloneIdentityVerdict, after string) {
 	var err error
-	attempts := cloneServerUUIDProbeAttempts
-	if polled != nil {
-		attempts = 1
-	}
-	for attempt := 0; attempt < attempts; attempt++ {
-		if after, err = readServerUUID(ctx, recipient); err == nil || ctx.Err() != nil {
+	for attempt := 0; attempt < cloneServerUUIDProbeAttempts; attempt++ {
+		start := tm.clock.Now()
+		after, err = readServerUUID(ctx, recipient)
+		if polled != nil {
+			tm.notePollRead(polled, start, err)
+		}
+		if err == nil || ctx.Err() != nil || (polled != nil && tm.silentThisPoll(polled)) {
 			break
 		}
-	}
-	if polled != nil {
-		tm.noteReadFailed(polled, err)
 	}
 	if err != nil {
 		after = ""
@@ -502,7 +492,7 @@ func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient my
 		tm.finishCloneIdentity(ctx, site)
 		return
 	}
-	if polled != nil && tm.silentThisPoll(ctx, polled) {
+	if polled != nil && tm.silentThisPoll(polled) {
 		// It would only cost the poll another timeout. A site that
 		// answered its probe is looked at again at the next poll.
 		tm.mu.RLock()
@@ -516,13 +506,14 @@ func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient my
 		return
 	}
 	var st *mysql.CloneStatus
+	start := tm.clock.Now()
 	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		var err error
 		st, err = recipient.CloneStatus(probeCtx)
 		return err
 	}); err != nil {
 		if polled != nil {
-			tm.noteReadFailed(polled, err)
+			tm.notePollRead(polled, start, err)
 		}
 		return
 	}
@@ -555,11 +546,12 @@ func (tm *TopologyManager) lookAtCloneIdentity(ctx context.Context, recipient my
 	case prev == nil:
 		// A Completed row that may be an earlier clone's. A changed
 		// server_uuid still proves a clone was installed since.
+		start := tm.clock.Now()
 		after, err := readServerUUID(ctx, recipient)
 		switch {
 		case err != nil:
 			if polled != nil {
-				tm.noteReadFailed(polled, err)
+				tm.notePollRead(polled, start, err)
 			}
 		case after != p.rec.ServerUUID:
 			tm.logger.Info("clone recipient server_uuid rotated", "site", site, "previousServerUuid", p.rec.ServerUUID, "serverUuid", after)
