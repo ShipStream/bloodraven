@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,10 +14,9 @@ import (
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
-// The own-loss lag proof reads the primary's binary log position on its own:
-// a read that runs into its timeout marks the primary, so the empty-site
-// check of the same poll does not wait for it again. "No position" is an
-// answer.
+// A primary that hangs in the own-loss lag proof's binary log position read
+// is silent for the empty-site check of the same poll, and no failed probe.
+// One that drops connections, or has no position to report, is not silent.
 func TestPollSilence_OwnLossPositionRead(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -40,7 +40,7 @@ func TestPollSilence_OwnLossPositionRead(t *testing.T) {
 			f.tm.mu.Unlock()
 			if tc.err == nil {
 				primary := &lostReads{posServer: f.primary, clk: f.clk, takes: tc.took}
-				primary.arm("ReadBinlogPosition", 1, 1)
+				primary.arm("ReadBinlogPosition", 1, 99)
 				f.tm.sites[0].mysql = primary
 			}
 			f.tm.Poll(context.Background())
@@ -132,8 +132,8 @@ func TestPollSilence_EveryFollowerIsCompared(t *testing.T) {
 	}
 	siteRepl := []*mysql.ReplicaStatus{nil, stopped(f.dc2.mockMySQL), stopped(f.dc3.mockMySQL)}
 	f.tm.checkSourceConvergence(context.Background(), siteRepl)
-	if !f.tm.sites[0].readTimedOut || primary.calls["GetGtidExecuted"] < 2 {
-		t.Fatalf("the primary's set was read %d times (timed out: %v), want again after the timeout", primary.calls["GetGtidExecuted"], f.tm.sites[0].readTimedOut)
+	if reads, lost := primary.seen("GetGtidExecuted"); lost != 1 || reads < 2 {
+		t.Fatalf("the primary's set was read %d times (%d timed out), want again after the one timeout", reads, lost)
 	}
 }
 
@@ -144,18 +144,34 @@ type lostReads struct {
 	*posServer
 	clk   *clock.FakeClock
 	takes time.Duration
+
+	rmu   sync.Mutex
 	calls map[string]int
 	from  string
 	nth   int
 	lose  int
 	left  int
+	// losses counts the reads left unanswered since the last arm.
+	losses int
 }
 
 func (s *lostReads) arm(method string, nth, lose int) {
-	s.calls, s.from, s.nth, s.lose, s.left = map[string]int{}, method, nth, lose, 0
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	s.calls, s.from, s.nth, s.lose, s.left, s.losses = map[string]int{}, method, nth, lose, 0, 0
+}
+
+// seen returns how often method was called, and how many reads of any kind
+// were lost, since the last arm.
+func (s *lostReads) seen(method string) (calls, losses int) {
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	return s.calls[method], s.losses
 }
 
 func (s *lostReads) lost(method string) bool {
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
 	if s.calls == nil {
 		return false
 	}
@@ -167,6 +183,7 @@ func (s *lostReads) lost(method string) bool {
 		return false
 	}
 	s.left--
+	s.losses++
 	s.clk.Advance(s.takes)
 	return true
 }
@@ -208,7 +225,7 @@ func TestPollSilence_AuditRunsInTheSamePoll(t *testing.T) {
 				primary.arm("CheckReadOnly", 2, 1)
 			}
 			f.poll(time.Second)
-			if i == lossPoll && !f.tm.sites[0].readTimedOut {
+			if _, lost := primary.seen(""); i == lossPoll && lost == 0 {
 				t.Fatal("setup: no read of the poll ran into its timeout")
 			}
 			if ownLossOf(f.tm, "dc2") != nil {
@@ -250,7 +267,7 @@ func TestPollSilence_RecoveryComparesInTheSamePoll(t *testing.T) {
 	f.clk.Advance(2 * recoveryRetryDelay)
 	primary.arm("CheckReadOnly", 2, 1)
 	poll()
-	if !f.tm.sites[0].readTimedOut {
+	if _, lost := primary.seen(""); lost == 0 {
 		t.Fatal("setup: no read of the poll ran into its timeout")
 	}
 	if rec := recoveryOf(f.tm, "dc2"); rec.state == v1beta1.RecoveryStateBlocked {
@@ -283,5 +300,57 @@ func TestPollSilence_OnlyATimeoutMarks(t *testing.T) {
 				t.Errorf("silent = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// freshDC3 gives the fixture's dc3 a new data volume: no channel, no user
+// schemas, setup transactions of its own.
+func freshDC3(f *witnessFixture) {
+	none := false
+	f.dc3.mu.Lock()
+	defer f.dc3.mu.Unlock()
+	f.dc3.replicaStatusVal, f.dc3.gtidExecuted, f.dc3.hasUserSchemas = nil, lossUUIDThird+":1-3", &none
+}
+
+// A primary that lets one read of every poll run into its timeout and
+// answers the later ones is still cloned from, in the first such poll.
+func TestPollSilence_AnAnswerTakesTheMarkOff(t *testing.T) {
+	f := newWitnessFixture(t, witnessPrimarySet, witnessPrimarySet, witnessPrimarySet)
+	primary := &lostReads{posServer: &posServer{lossServer: f.dc1}, clk: f.clk, takes: 4 * time.Second}
+	f.tm.sites[0].mysql = primary
+	f.poll(t, 6)
+	freshDC3(f)
+	primary.arm("CheckReadOnly", 2, 1)
+	f.poll(t, 1)
+	if calls, lost := primary.seen("CheckReadOnly"); lost != 1 || calls < 3 {
+		t.Fatalf("setup: the primary was asked %d times (%d timed out), want again after the one timeout", calls, lost)
+	}
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, _, clones, _ := f.dc3.counts(); clones > 0 {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("dc3 was not cloned in the poll whose later reads the primary answered")
+		}
+	}
+}
+
+// The empty-site check waits for one poll, not for as long as some read of
+// every poll times out.
+func TestPollSilence_WaitsForOnePollAtMost(t *testing.T) {
+	f := newWitnessFixture(t, witnessPrimarySet, witnessPrimarySet, witnessPrimarySet)
+	f.poll(t, 6)
+	freshDC3(f)
+	for poll, want := range []string{"", "dc3", "", "dc3"} {
+		f.tm.mu.Lock()
+		f.tm.sites[0].resetSilenceLocked()
+		f.tm.sites[0].readTimedOut = true
+		f.tm.mu.Unlock()
+		if _, empty := f.tm.detectEmptySite(context.Background()); empty != want {
+			t.Errorf("poll %d: empty site = %q, want %q", poll, empty, want)
+		}
+		f.tm.mu.Lock()
+		f.tm.sites[0].readTimedOut = true
+		f.tm.mu.Unlock()
 	}
 }

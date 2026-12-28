@@ -245,7 +245,8 @@ func (h *hangHarness) siteState(site string) v1beta1.SiteState {
 
 // A primary that hangs right after it answered a poll's probe costs that
 // poll one read timeout for each comparison left (every follower to converge,
-// the audit, recovery) and none for the empty-site check after them, and is declared unreachable after three failed probes, as before.
+// the audit, recovery) and none for the empty-site check after them, and is
+// declared unreachable after three failed probes, as before.
 func TestHungPrimary_AfterProbeReadsPerPoll(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -563,12 +563,14 @@ type siteTracker struct {
 	// would stretch every poll and multiply detection time. Protected by
 	// TopologyManager.mu.
 	probeFailed bool
-	// readTimedOut: the site answered this poll's liveness probe, and a
-	// later read of the same poll ran into its timeout (poll_silence.go).
+	// readTimedOut: the site answered this poll's liveness probe, and its
+	// latest read since ran into its timeout (poll_silence.go).
 	// It defers the empty-site check to the next poll, and nothing else: it is
 	// no failed probe, so it changes neither failCount nor the state.
-	// Protected by TopologyManager.mu.
+	// silenceSpent: the poll before ended that way, so this one defers
+	// nothing. Protected by TopologyManager.mu.
 	readTimedOut bool
+	silenceSpent bool
 	// serverUUID is the @@server_uuid the site last reported to the
 	// poll's sample read (startSiteSamples); a failed read keeps it.
 	// gtidExecuted is @@global.gtid_executed from the latest successful
@@ -2990,7 +2992,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			tm.sites[i].lastAnswerWritable = !results[i].readOnly
 		}
 		tm.sites[i].probeFailed = results[i].err != nil
-		tm.sites[i].readTimedOut = false
+		tm.sites[i].resetSilenceLocked()
 		tm.sites[i].superReadOnly = results[i].superReadOnly
 		tm.sites[i].superReadOnlyKnown = results[i].err == nil && results[i].superReadOnlyKnown
 		prevStates[i] = tm.sites[i].state
