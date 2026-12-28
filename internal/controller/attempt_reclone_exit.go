@@ -96,15 +96,13 @@ func (tm *TopologyManager) recloneExitAnswering(ctx context.Context, name, role 
 	if site == nil || !site.isPromotable() || site.host == "" {
 		return nil, fmt.Errorf("%w: %s %s is not a valid donor", errNoRecloneExitDonor, role, name)
 	}
-	tm.mu.RLock()
-	probeFailed := site.probeFailed
-	tm.mu.RUnlock()
-	if probeFailed {
-		return nil, fmt.Errorf("%w: %s %s failed its liveness probe this poll", errNoRecloneExitDonor, role, name)
+	if tm.silentThisPoll(site) {
+		return nil, fmt.Errorf("%w: %s %s did not answer this poll", errNoRecloneExitDonor, role, name)
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if _, err := site.mysql.CheckReadOnly(readCtx); err != nil {
+		tm.noteReadFailed(site, err)
 		return nil, fmt.Errorf("%w: %s %s does not answer: %v", errNoRecloneExitDonor, role, name, err)
 	}
 	return site, nil
@@ -132,10 +130,7 @@ func (tm *TopologyManager) recloneExitPeerDonor(ctx context.Context, recipient s
 		if s.name == recipient || !s.isPromotable() {
 			continue
 		}
-		tm.mu.RLock()
-		probeFailed := s.probeFailed
-		tm.mu.RUnlock()
-		if probeFailed || s.host == "" {
+		if tm.silentThisPoll(s) || s.host == "" {
 			return nil, fmt.Errorf("%w: the recorded authority is the candidate itself, and its peer %s cannot be compared (unreachable this poll, or no host)", errNoRecloneExitDonor, s.name)
 		}
 		if tm.unresolvedAttemptCandidate(s.name) {
@@ -143,6 +138,7 @@ func (tm *TopologyManager) recloneExitPeerDonor(ctx context.Context, recipient s
 		}
 		raw, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (string, error) { return s.mysql.GetGtidExecuted(c) })
 		if err != nil {
+			tm.noteReadFailed(s, err)
 			return nil, fmt.Errorf("%w: the recorded authority is the candidate itself, and its peer %s does not answer: %v", errNoRecloneExitDonor, s.name, err)
 		}
 		set, err := mysql.ParseGTIDSet(raw)

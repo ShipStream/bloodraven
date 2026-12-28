@@ -138,6 +138,7 @@ func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl 
 			return tm.repointReplica(opCtx, active, site, repl.SourceHost)
 		})
 		if errors.Is(err, errRestorePeerHeld) {
+			release()
 			cancel()
 			changed = tm.setSourceConvergence(site, repl, sourceConvergencePending, sourceReasonRestoreHold, active.host) || changed
 			continue

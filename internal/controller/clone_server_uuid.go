@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -16,13 +17,20 @@ import (
 // connection.
 const cloneServerUUIDProbeAttempts = 3
 
+// readServerUUID's errors when the server was not asked, or answered without
+// a server_uuid. Any other error is a read that failed.
+var (
+	errServerUUIDUnsupported = errors.New("the checker does not read @@server_uuid")
+	errServerUUIDEmpty       = errors.New("the server reported an empty @@server_uuid")
+)
+
 // readServerUUID reads @@server_uuid of a clone recipient. It returns ""
 // when the checker cannot read a server's identity (gtidSnapshotReader) or
 // the read fails; the error says which.
 func readServerUUID(ctx context.Context, c mysql.Checker) (string, error) {
 	r, ok := c.(gtidSnapshotReader)
 	if !ok {
-		return "", fmt.Errorf("the checker does not read @@server_uuid")
+		return "", errServerUUIDUnsupported
 	}
 	var snap mysql.GTIDSnapshot
 	err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
@@ -34,7 +42,7 @@ func readServerUUID(ctx context.Context, c mysql.Checker) (string, error) {
 		return "", err
 	}
 	if snap.ServerUUID == "" {
-		return "", fmt.Errorf("the server reported an empty @@server_uuid")
+		return "", errServerUUIDEmpty
 	}
 	return snap.ServerUUID, nil
 }
@@ -577,6 +585,11 @@ func (tm *TopologyManager) settlePendingCloneIdentities(ctx context.Context) {
 				tm.finishCloneIdentity(ctx, name)
 			}
 			tm.cloneIdentity.settleMu.Unlock()
+			continue
+		}
+		if tm.silentThisPoll(site) {
+			// It would only cost the poll another timeout; the record
+			// waits for the next look.
 			continue
 		}
 		tm.settleCloneIdentity(ctx, site.mysql, name)

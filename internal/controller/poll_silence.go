@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 
@@ -29,7 +30,8 @@ import (
 // steps left to the next poll.
 func (tm *TopologyManager) noteReadFailed(site *siteTracker, err error) {
 	var answered *mysqldriver.MySQLError
-	if err == nil || errors.Is(err, context.Canceled) || errors.As(err, &answered) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.As(err, &answered) ||
+		errors.Is(err, errServerUUIDUnsupported) || errors.Is(err, errServerUUIDEmpty) {
 		return
 	}
 	tm.mu.Lock()
@@ -45,13 +47,18 @@ func (tm *TopologyManager) silentThisPoll(site *siteTracker) bool {
 	return site.probeFailed || site.readFailed
 }
 
+// briefProbeTimeout bounds the liveness probe of a down reader in a poll that
+// must not wait for it (briefDownProbes): long enough for a new connection
+// to a server that is alive, half of what a hung one costs otherwise.
+const briefProbeTimeout = 2 * time.Second
+
 // primaryFailureCounting reports whether a writable primary-candidate
-// failed its last probes and is not declared Unreachable yet. While it is
-// so, a poll does not probe a reader that is already Unreachable, as if the
-// reader were still in probe backoff: a poll waits for all its probes, so a
-// hung reader's would delay the next count by a full timeout. It ends after
-// FailureThreshold probes at the latest. A promotable site is not deferred:
-// the failover may need it.
+// failed its last probes and is not declared Unreachable yet. A poll waits
+// for all its probes, so while it is so, a hung reader's due probe would
+// delay the next count by a full timeout; the poll gives it
+// briefProbeTimeout instead (downNonPromotable). It is not skipped: a
+// reader that comes back writable must be seen by the poll that decides the
+// failover, which then fences it first.
 func (tm *TopologyManager) primaryFailureCounting() bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
@@ -63,9 +70,11 @@ func (tm *TopologyManager) primaryFailureCounting() bool {
 	return false
 }
 
-// downReader reports whether site is a reader declared Unreachable.
-func (tm *TopologyManager) downReader(site *siteTracker) bool {
+// downNonPromotable reports whether site is declared Unreachable and is
+// never promoted (a reader or a DR site). A promotable site keeps the full
+// probe timeout: the failover may need it.
+func (tm *TopologyManager) downNonPromotable(site *siteTracker) bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
-	return site.role == state.SiteRoleReadOnly && site.state == state.StateUnreachable
+	return !site.isPromotable() && site.state == state.StateUnreachable
 }

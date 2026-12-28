@@ -1372,6 +1372,7 @@ func (tm *TopologyManager) proveOwnLossHole(ctx context.Context, primary, site *
 				return err
 			}); err != nil {
 				if !errors.Is(err, mysql.ErrBinlogPositionUnavailable) {
+					tm.noteReadFailed(primary, err)
 					// A timeout or a lost connection says nothing about
 					// the primary's log: nothing is concluded, and the
 					// next look asks again. Taken for "no position" it
@@ -1415,11 +1416,15 @@ func (tm *TopologyManager) proveOwnLossHole(ctx context.Context, primary, site *
 			// primary's log as it is now (the log was reset) can never be
 			// passed: it is dropped, and the next look takes another.
 			var now mysql.BinlogPosition
-			if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+			err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 				var err error
 				now, err = positions.ReadBinlogPosition(probeCtx)
 				return err
-			}); err == nil && !(&mysql.ReplicaStatus{ExecSourceLogFile: now.File, ExecSourceLogPos: now.Pos}).ExecutedPast(proof.pos) {
+			})
+			if !errors.Is(err, mysql.ErrBinlogPositionUnavailable) {
+				tm.noteReadFailed(primary, err)
+			}
+			if err == nil && !(&mysql.ReplicaStatus{ExecSourceLogFile: now.File, ExecSourceLogPos: now.Pos}).ExecutedPast(proof.pos) {
 				tm.mu.Lock()
 				delete(tm.ownLossProof, site.name)
 				tm.mu.Unlock()
@@ -1436,6 +1441,7 @@ func (tm *TopologyManager) proveOwnLossHole(ctx context.Context, primary, site *
 		tm.mu.Unlock()
 		if round == 0 {
 			_, primarySet, err := readGTIDSetRaw(ctx, primary.mysql)
+			tm.noteReadFailed(primary, err)
 			if err != nil || ownLostTransactions(primarySet, siteSet, uuids).IsEmpty() {
 				return mysql.GTIDSet{}, err == nil
 			}
@@ -1838,6 +1844,7 @@ func (tm *TopologyManager) verifyOwnLossReclone(ctx context.Context, donor, reci
 		donorRaw, err = donor.mysql.GetGtidExecuted(probeCtx)
 		return err
 	}); err != nil {
+		tm.noteReadFailed(donor, err)
 		return refuse("the primary's GTID set could not be read before the clone", "error", err)
 	}
 	siteSet, err := mysql.ParseGTIDSet(snap.GtidExecuted)
@@ -1870,7 +1877,12 @@ func (tm *TopologyManager) verifyOwnLossReclone(ctx context.Context, donor, reci
 	if !lost.IsEmpty() {
 		// Best effort: it only tells a receiver that still names the
 		// primary's predecessor from one that names this server.
-		donorUUID, _ = readServerUUID(ctx, donor.mysql)
+		var err error
+		donorUUID, err = readServerUUID(ctx, donor.mysql)
+		tm.noteReadFailed(donor, err)
+	}
+	if tm.silentThisPoll(donor) {
+		return refuse("the primary stopped answering while the site was compared with it")
 	}
 	lost, proven := tm.proveOwnLossHole(ctx, donor, recipient, donorUUID, snap.ServerUUID, uuids, lost)
 	if !proven {

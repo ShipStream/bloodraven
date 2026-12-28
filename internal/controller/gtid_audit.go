@@ -171,7 +171,7 @@ func (tm *TopologyManager) auditFollowerDivergence(ctx context.Context, siteRepl
 	for i, follower := range due {
 		followerChanged, primaryFailed := tm.auditFollower(passCtx, epoch, active, follower)
 		changed = changed || followerChanged
-		if primaryFailed || passCtx.Err() != nil {
+		if primaryFailed || passCtx.Err() != nil || tm.silentThisPoll(active) {
 			// A primary that cannot be read, or a spent budget, leaves the
 			// rest of the pass unverified too: those followers wait out
 			// their interval instead of each costing a budget on the

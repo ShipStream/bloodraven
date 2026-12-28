@@ -595,7 +595,7 @@ func (tm *TopologyManager) followerMasterKeyWindow(action state.CrossSiteAction,
 			continue
 		}
 		writable++
-		if s.name == active && (s.probeFailed || s.readFailed || s.failCount > 0) {
+		if s.name == active && (s.probeFailed || s.failCount > 0) {
 			return false
 		}
 	}
@@ -627,6 +627,12 @@ func (tm *TopologyManager) ensureFollowerMasterKeys(ctx context.Context, action 
 	open := tm.followerMasterKeyWindow(action, reasserted)
 	tm.mu.Lock()
 	tm.followerMasterKey.windowOpen = open
+	if active := tm.getSite(tm.activeSiteLocked()); active == nil || active.readFailed {
+		// Key work also waits for a primary that answers every read of the
+		// poll (poll_silence.go). The fence audit does not: it repairs a
+		// follower's fence without reading the primary.
+		open = false
+	}
 	tm.mu.Unlock()
 	if !open {
 		return

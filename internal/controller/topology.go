@@ -2784,10 +2784,10 @@ type pollOptions struct {
 	// is in probe backoff or currently classified Unreachable (used by
 	// pollOnPromotionWake for promotionAwaitingPoll).
 	alwaysProbe string
-	// deferDownReaders skips every reader that is Unreachable, as if it were
-	// in probe backoff: the poll decides an emergency failover, which a hung
-	// reader's probe would hold up for a full timeout.
-	deferDownReaders bool
+	// briefDownProbes probes every non-promotable site that is Unreachable
+	// with briefProbeTimeout: the poll decides an emergency failover, which
+	// a hung reader's probe would hold up for a full timeout.
+	briefDownProbes bool
 	// retryNow runs an armed cross-site retry whose guards are released
 	// without waiting for its time bound (crossSiteRetryNotBefore).
 	retryNow bool
@@ -2824,9 +2824,9 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// a load that failed then is retried off the poll loop.
 	tm.loadSiteIdentitiesInBackground(ctx)
 
-	pollSite := func(site *siteTracker) pollResult {
+	pollSite := func(site *siteTracker, timeout time.Duration) pollResult {
 		start := tm.clock.Now()
-		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		pollCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		// The identity probe reads read_only, super_read_only and the pod
 		// (@@hostname) in one statement: the fence gate's SQL census, and
@@ -2858,23 +2858,26 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// would cost a full timeout per poll if it hangs rather than refuses.
 	base := tm.cfg.PollIntervalDuration()
 	probeStart := tm.clock.Now()
-	deferReaders := opts.deferDownReaders || (backoff && tm.primaryFailureCounting())
+	briefDownProbes := opts.briefDownProbes || (backoff && tm.primaryFailureCounting())
 	results := make([]pollResult, len(tm.sites))
 	var wg sync.WaitGroup
 	for i := range tm.sites {
 		mustProbe := opts.alwaysProbe != "" && tm.sites[i].name == opts.alwaysProbe
 		if !mustProbe && ((backoff && !tm.sites[i].nextProbe.IsZero() && probeStart.Before(tm.sites[i].nextProbe)) ||
 			tm.sites[i].name == opts.skipProbe ||
-			(deferReaders && tm.downReader(&tm.sites[i])) ||
 			(opts.skipUnreachable && tm.sites[i].state == state.StateUnreachable)) {
 			results[i] = pollResult{deferred: true, err: errProbeDeferred}
 			continue
+		}
+		timeout := 5 * time.Second
+		if briefDownProbes && tm.downNonPromotable(&tm.sites[i]) {
+			timeout = briefProbeTimeout
 		}
 		i := i
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i] = pollSite(&tm.sites[i])
+			results[i] = pollSite(&tm.sites[i], timeout)
 		}()
 	}
 	wg.Wait()
@@ -6814,6 +6817,7 @@ func (tm *TopologyManager) isFreshDeploy(ctx context.Context) bool {
 			return probeErr
 		})
 		if err != nil {
+			tm.noteReadFailed(&tm.sites[i], err)
 			tm.logger.Warn("fresh-deploy check: could not read replica status", "site", tm.sites[i].name, "error", err)
 			return false
 		}
@@ -6827,6 +6831,7 @@ func (tm *TopologyManager) isFreshDeploy(ctx context.Context) bool {
 			return probeErr
 		})
 		if err != nil {
+			tm.noteReadFailed(&tm.sites[i], err)
 			tm.logger.Warn("fresh-deploy check: could not read GTID set", "site", tm.sites[i].name, "error", err)
 			return false
 		}
@@ -6842,6 +6847,7 @@ func (tm *TopologyManager) isFreshDeploy(ctx context.Context) bool {
 				hs, probeErr = checker.HasUserSchemas(probeCtx)
 				return probeErr
 			})
+			tm.noteReadFailed(&tm.sites[i], schemaErr)
 			if schemaErr == nil {
 				hasData = hs
 			}
