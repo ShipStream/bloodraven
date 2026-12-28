@@ -53,10 +53,19 @@ func (tm *TopologyManager) silentThisPoll(site *siteTracker) bool {
 // FailureThreshold probes at the latest. A promotable site is not deferred:
 // the failover may need it.
 func (tm *TopologyManager) primaryFailureCounting() bool {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
 	for i := range tm.sites {
 		if s := &tm.sites[i]; s.state == state.StateWritable && s.isPromotable() && s.failCount > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+// downReader reports whether site is a reader declared Unreachable.
+func (tm *TopologyManager) downReader(site *siteTracker) bool {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return site.role == state.SiteRoleReadOnly && site.state == state.StateUnreachable
 }

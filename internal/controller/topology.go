@@ -2865,7 +2865,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 		mustProbe := opts.alwaysProbe != "" && tm.sites[i].name == opts.alwaysProbe
 		if !mustProbe && ((backoff && !tm.sites[i].nextProbe.IsZero() && probeStart.Before(tm.sites[i].nextProbe)) ||
 			tm.sites[i].name == opts.skipProbe ||
-			(deferReaders && tm.sites[i].role == state.SiteRoleReadOnly && tm.sites[i].state == state.StateUnreachable) ||
+			(deferReaders && tm.downReader(&tm.sites[i])) ||
 			(opts.skipUnreachable && tm.sites[i].state == state.StateUnreachable)) {
 			results[i] = pollResult{deferred: true, err: errProbeDeferred}
 			continue
