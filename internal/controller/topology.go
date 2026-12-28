@@ -569,7 +569,7 @@ type siteTracker struct {
 	// and nothing else: it is no failed probe, so it changes neither
 	// failCount nor the state. Protected by TopologyManager.mu.
 	readFailed bool
-	// silenceConfirmed: the recheck after readFailed was not answered either
+	// silenceConfirmed: the recheck after readFailed ran into its timeout
 	// (silentThisPoll). Protected by TopologyManager.mu.
 	silenceConfirmed bool
 	// serverUUID is the @@server_uuid the site last reported to the
@@ -5956,6 +5956,12 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	}
 
 	tm.mu.Lock()
+	if tm.silenceFoundLocked() {
+		// The comparisons skipped in this poll may keep a standby from
+		// being handed the role (poll_silence.go).
+		tm.mu.Unlock()
+		return false
+	}
 	activeName := tm.activeSiteLocked()
 	initRestoreUnfinished := tm.autoBootstrapSuppressed
 	updateAuthorityEpoch := tm.authorityEpoch

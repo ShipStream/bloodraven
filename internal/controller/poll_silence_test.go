@@ -9,6 +9,7 @@ import (
 	mysqldriver "github.com/go-sql-driver/mysql"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/state"
 )
@@ -39,7 +40,7 @@ func TestReadFailed_OwnLossPositionRead(t *testing.T) {
 			clear(f.tm.gtidAudit)
 			f.tm.mu.Unlock()
 			if tc.lose > 0 {
-				primary := &lostReads{posServer: f.primary}
+				primary := &lostReads{posServer: f.primary, clk: f.clk}
 				primary.arm("ReadBinlogPosition", 1, tc.lose)
 				f.tm.sites[0].mysql = primary
 			}
@@ -66,9 +67,7 @@ func TestReadFailed_RecloneDonorIsReadAnyway(t *testing.T) {
 	if _, err := tm.answeringActivePrimary(ctx); err == nil {
 		t.Fatal("setup: the primary's lost read confirmed it")
 	}
-	if _, err := tm.answeringActivePrimary(ctx); err == nil {
-		t.Fatal("setup: the recheck was answered")
-	}
+	tm.sites[0].silenceConfirmed = true
 	primary.err = nil
 	if _, err := tm.answeringActivePrimary(ctx); err == nil {
 		t.Fatal("an optional step read the primary again in the poll that found it silent")
@@ -231,7 +230,7 @@ func (m *recheckedMySQL) CheckReadOnly(ctx context.Context) (bool, error) {
 // would have run without the mark.
 func TestReadFailed_RecheckWaitsAsLongAsTheStep(t *testing.T) {
 	m := &recheckedMySQL{}
-	tm := &TopologyManager{sites: []siteTracker{{name: "dc1", mysql: m, readFailed: true}}}
+	tm := &TopologyManager{clock: clock.RealClock{}, sites: []siteTracker{{name: "dc1", mysql: m, readFailed: true}}}
 	if tm.silentThisPoll(context.Background(), &tm.sites[0]) || tm.sites[0].readFailed {
 		t.Fatal("a server that answered the recheck is still taken for silent")
 	}
@@ -241,9 +240,12 @@ func TestReadFailed_RecheckWaitsAsLongAsTheStep(t *testing.T) {
 }
 
 // lostReads is a primary that leaves reads unanswered when told to: from the
-// nth call of a method since the last arm, that many reads of any kind.
+// nth call of a method since the last arm, that many reads of any kind. Each
+// takes the driver's read timeout on clk; without clk the connection is lost
+// at once.
 type lostReads struct {
 	*posServer
+	clk   *clock.FakeClock
 	calls map[string]int
 	from  string
 	nth   int
@@ -267,6 +269,9 @@ func (s *lostReads) lost(method string) bool {
 		return false
 	}
 	s.left--
+	if s.clk != nil {
+		s.clk.Advance(4 * time.Second)
+	}
 	return true
 }
 
@@ -291,16 +296,19 @@ func (s *lostReads) GetGtidExecuted(ctx context.Context) (string, error) {
 	return s.posServer.GetGtidExecuted(ctx)
 }
 
-// One read of the primary lost in source convergence does not put off the
-// audit of that poll: it finds the hole that keeps a standby from being
-// promoted, by a failover or by the ordered update the same poll may start.
-// A primary that does not answer the recheck either is audited at the next
-// poll, not an interval later.
+// One read of the primary that timed out in source convergence, or two
+// connections lost in a row, do not put off the audit of that poll: it finds
+// the hole that keeps a standby from being promoted, by a failover or by the
+// ordered update the same poll may start. A primary that lets the recheck
+// run out as well is audited at the next poll, not an interval later.
 func TestReadFailed_SkippedAuditStaysDue(t *testing.T) {
-	run := func(lossPoll, lose int) (foundAt int) {
+	run := func(lossPoll, lose int, hang bool) (foundAt int) {
 		f := newLagFixture(t, lagPrimarySet, lagSiteSet, 5000)
 		f.tm.SetKeyringGate(&testKeyringGate{}) // holds the clone
 		primary := &lostReads{posServer: f.primary}
+		if hang {
+			primary.clk = f.clk
+		}
 		f.tm.sites[0].mysql = primary
 		for i := 1; i <= 20; i++ {
 			if i == lossPoll {
@@ -317,15 +325,23 @@ func TestReadFailed_SkippedAuditStaysDue(t *testing.T) {
 		}
 		return 0
 	}
-	first := run(0, 0)
+	first := run(0, 0, false)
 	if first == 0 {
 		t.Fatal("setup: the audit never found the hole")
 	}
-	if got := run(first, 1); got != first {
-		t.Fatalf("hole found at poll %d with one read lost at poll %d, want the same poll", got, first)
-	}
-	if got := run(first, 2); got != first+1 {
-		t.Fatalf("hole found at poll %d with two reads lost at poll %d, want the poll after", got, first)
+	for _, lost := range []struct {
+		name string
+		n    int
+		hang bool
+		want int
+	}{
+		{"one read timed out", 1, true, first},
+		{"two connections lost", 2, false, first},
+		{"read and recheck timed out", 2, true, first + 1},
+	} {
+		if got := run(first, lost.n, lost.hang); got != lost.want {
+			t.Errorf("%s at poll %d: hole found at poll %d, want %d", lost.name, first, got, lost.want)
+		}
 	}
 }
 
@@ -335,7 +351,7 @@ func TestReadFailed_SkippedAuditStaysDue(t *testing.T) {
 func TestReadFailed_RecoveryComparisonStaysDue(t *testing.T) {
 	// 101-105 never reached dc1; 91-100 were lost on dc2.
 	f := newLossFixture(t, lossPrimaryGTID, lossUUIDOld+":1-90:101-105", true)
-	primary := &lostReads{posServer: &posServer{lossServer: f.primary}}
+	primary := &lostReads{posServer: &posServer{lossServer: f.primary}, clk: f.clk}
 	f.tm.sites[0].mysql = primary
 	poll := func() {
 		f.tm.Poll(context.Background())
@@ -363,4 +379,27 @@ func TestReadFailed_RecoveryComparisonStaysDue(t *testing.T) {
 	if rec := recoveryOf(f.tm, "dc2"); rec.state == v1beta1.RecoveryStateBlocked {
 		t.Fatalf("recovery = %+v at the poll after the lost read, want the repaired site compared", rec)
 	}
+}
+
+// No ordered update starts in a poll that skipped steps for a hanging site:
+// one of them may report the standby its handoff would promote.
+func TestReadFailed_NoOrderedUpdateInAPollThatSkippedSteps(t *testing.T) {
+	primary := &mockMySQL{gtidExecuted: peerGTID("1-10")}
+	replica := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: peerGTID("1-10"),
+		replicaStatusVal: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "mysql-dc1"}}
+	tm, _, _ := newTestTopologyManager(primary, replica)
+	tm.updater = NewUpdateController(NewFailoverController(testLogger()), testLogger())
+	tm.updater.tickInterval = time.Millisecond
+	tm.ApplyUpdate = func(context.Context, string) error { return errors.New("refused") }
+	pollN(tm, 3)
+	tm.SetSpecDriftSites([]string{"dc2"})
+	tm.sites[0].silenceConfirmed = true
+	if tm.checkUpdate(context.Background()) {
+		t.Fatal("an ordered update started in a poll that skipped steps")
+	}
+	tm.sites[0].silenceConfirmed = false
+	if !tm.checkUpdate(context.Background()) {
+		t.Fatal("setup: no ordered update started without the skipped steps")
+	}
+	tm.Stop()
 }
