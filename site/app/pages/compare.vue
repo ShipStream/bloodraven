@@ -5,13 +5,17 @@
  * Everything about another project here is a dated snapshot, checked against
  * that project's repository, release notes, docs, CI configuration and issue
  * tracker on `asOf`. Re-verify before changing a cell, and move `asOf` when
- * you do. Prefer the project's own documentation over blog posts; where a
+ * you re-verify them all. `bloodravenAsOf` dates Bloodraven's own column and
+ * the review of what the other projects released after `asOf`. Prefer the project's own documentation over blog posts; where a
  * cell rests on an open issue report rather than maintainer documentation,
  * link the issue so the reader can judge it.
  *
  * Bloodraven's own figures are counted from this repository: chaos scenarios
- * from `runner.Register(` in internal/playground/scenarios, profiles from
- * internal/playground/runner/profile.go. Keep them in step with that code.
+ * and profiles from `go run ./cmd/playground-chaos list [--profile=<name>]`
+ * (not by grepping for `runner.Register(`: some scenarios are registered in a
+ * loop). Keep them in step with that code. Claim a platform as tested only
+ * when its cloud-smoke job ran: a job without credentials is skipped, and the
+ * release workflow still succeeds.
  *
  * Cell text is rendered with v-html so cells can link to sources. It is all
  * static text in this file; never feed it anything user-supplied.
@@ -25,6 +29,7 @@ useSeoMeta({
 })
 
 const asOf = '3 December 2026'
+const bloodravenAsOf = '29 December 2026'
 
 type Tone = 'g' | 'p' | 'b' | 'n'
 interface Operator { id: string, name: string, meta: string, href: string }
@@ -32,21 +37,22 @@ interface Row { label: string, cells: string[] }
 interface Section { title: string, rows: Row[] }
 
 const operators: Operator[] = [
-  { id: 'bloodraven', name: 'Bloodraven', meta: 'ShipStream · v1.8.3', href: 'https://github.com/ShipStream/bloodraven' },
+  { id: 'bloodraven', name: 'Bloodraven', meta: 'ShipStream · v1.12.0', href: 'https://github.com/ShipStream/bloodraven' },
   { id: 'oracle', name: 'Oracle MySQL Operator', meta: 'InnoDBCluster · 26.10.0.1-2.3.2', href: 'https://github.com/mysql/mysql-operator' },
   { id: 'pxc', name: 'Percona PXC', meta: 'XtraDB Cluster · v1.20.0', href: 'https://github.com/percona/percona-xtradb-cluster-operator' },
-  { id: 'ps', name: 'Percona PS', meta: 'Percona Server · v1.3.0', href: 'https://github.com/percona/percona-server-mysql-operator' },
-  { id: 'moco', name: 'MOCO', meta: 'Cybozu · v0.38.0', href: 'https://github.com/cybozu-go/moco' },
+  { id: 'ps', name: 'Percona PS', meta: 'Percona Server · v1.3.1', href: 'https://github.com/percona/percona-server-mysql-operator' },
+  { id: 'moco', name: 'MOCO', meta: 'Cybozu · v0.39.0', href: 'https://github.com/cybozu-go/moco' },
   { id: 'vitess', name: 'Vitess Operator', meta: 'PlanetScale · v2.17.2', href: 'https://github.com/planetscale/vitess-operator' },
   { id: 'mariadb', name: 'mariadb-operator', meta: 'Community · 26.10.2', href: 'https://github.com/mariadb-operator/mariadb-operator' },
   { id: 'kubeblocks', name: 'KubeBlocks MySQL', meta: 'ApeCloud · v1.0.2', href: 'https://github.com/apecloud/kubeblocks-addons' },
-  { id: 'kubedb', name: 'KubeDB MySQL', meta: 'AppsCode · v2026.11.15', href: 'https://kubedb.com/kubernetes/databases/run-and-manage-mysql-on-kubernetes/' },
+  { id: 'kubedb', name: 'KubeDB MySQL', meta: 'AppsCode · v2026.12.15', href: 'https://kubedb.com/kubernetes/databases/run-and-manage-mysql-on-kubernetes/' },
   { id: 'charmed', name: 'Charmed MySQL K8s', meta: 'Canonical · 8.4 rev470', href: 'https://github.com/canonical/mysql-operators' },
   { id: 'tungsten', name: 'Tungsten Operator', meta: 'Continuent · 8.0.0, commercial', href: 'https://docs.continuent.com/operator/' },
 ]
 
 const gh = (repo: string, n: number) =>
   `<a href="https://github.com/${repo}/issues/${n}" rel="noopener">#${n}</a>`
+const BR = 'ShipStream/bloodraven'
 const ORA = 'mysql/mysql-operator'
 const MDB = 'mariadb-operator/mariadb-operator'
 
@@ -127,15 +133,15 @@ const sections: Section[] = [
         'p|GA May 2025',
       ] },
       { label: 'Releases in the last 12 months', cells: [
-        'g|30',
+        'g|34',
         'g|9, on 5 dates',
         'p|3',
-        'p|3',
+        'p|4',
         'g|8',
         'p|3',
         'g|7',
         'p|1 GA, 66 alpha and beta',
-        'g|7 GA, 10 release candidates',
+        'g|8 GA, 9 release candidates',
         'g|6',
         'b|None since 8.0.0 (May 2025)',
       ] },
@@ -175,7 +181,7 @@ const sections: Section[] = [
         'g|MySQL 8.4, 9.7, 26.x (Community or Enterprise)',
         'g|PXC 8.4, 8.0, 5.7',
         'g|Percona Server 9.7, 8.4, 8.0',
-        'p|MySQL 8.0.28 to 8.4',
+        'p|MySQL 8.4 only; 8.0 was dropped in v0.39.0',
         'p|MySQL or Percona 8.0, 8.4',
         'n|MariaDB 10.6 and later only',
         'p|MySQL 5.7, 8.0, 8.4',
@@ -184,7 +190,7 @@ const sections: Section[] = [
         'n|MySQL, Percona, MariaDB',
       ] },
       { label: 'Platforms in CI', cells: [
-        'p|kind (Kubernetes 1.35), amd64 and arm64, in public CI; managed clouds not tested',
+        'p|kind (Kubernetes 1.35), amd64 and arm64, in public CI. Managed clouds not tested. Built to run under OpenShift\'s <code>restricted-v2</code>, but tested only against a simulation of it. <a href="/docs/get-started/install-production#openshift">OpenShift</a>',
         'p|minikube, k3d, kind in internal CI',
         'g|GKE, EKS, AKS, OpenShift, Minikube',
         'g|GKE, EKS, DOKS, OpenShift, Rancher, Minikube',
@@ -288,7 +294,7 @@ const sections: Section[] = [
         'n|Tungsten Manager, by quorum',
       ] },
       { label: 'Documented failover time', cells: [
-        'g|About 6 s to detect plus up to 30 s for the replica to catch up. <a href="/docs/operations/failure-mode-matrix">Failure-mode matrix</a>',
+        'g|About 6 s to detect a stopped primary, 16 to 22 s a hung one. Then up to 30 s until the old primary is proven fenced (no wait when its pod reports a clean stop, the full wait when its node is lost) and up to 30 s for the replica to catch up. A failover within a minute of an operator restart waits longer. <a href="/docs/operations/failure-mode-matrix">Failure-mode matrix</a>',
         `b|Not documented. Open reports describe a 2-minute failover and a 22-minute write outage (${gh(ORA, 69)})`,
         'g|About 5 s for Galera, then 10 to 20 s for HAProxy',
         'p|Group Replication: seconds. Async: waits to recover the old primary\'s binlogs, up to a 1 h default timeout',
@@ -327,7 +333,7 @@ const sections: Section[] = [
         'g|Yes',
       ] },
       { label: 'Split-brain protection', cells: [
-        'g|<code>super_read_only</code>, read-only boot, a sidecar that fences an isolated primary on its own, and node taints that evict application pods from the old site',
+        `g|No promotion until every pod of the old primary is proven fenced or its lease has run out; also <code>super_read_only</code>, read-only boot, a sidecar that fences an isolated primary on its own, and node taints that evict application pods from the old site. Three narrow races found in code review are open (${gh(BR, 434)}, ${gh(BR, 435)}, ${gh(BR, 436)})`,
         'p|Quorum and self-abort on expulsion; across clusters the old primary must be fenced by hand',
         'g|Quorum: a minority refuses queries',
         'p|Quorum with Group Replication; async relies on <code>read_only</code> and refuses a forced promotion while the old primary is writable',
@@ -366,7 +372,7 @@ const sections: Section[] = [
         'b|Not documented',
       ] },
       { label: 'While the operator is down', cells: [
-        'b|No promotion; sidecars keep it safe, but writes stop if the primary also dies. <a href="/docs/architecture/operator-availability">Operator availability</a>',
+        'b|No promotion. The primary keeps serving while another site\'s sidecar can confirm the outage, and otherwise fences itself after 20 s. Writes stop if the primary also dies. <a href="/docs/architecture/operator-availability">Operator availability</a>',
         'p|Failover continues; restarted members stay offline',
         'g|Failover continues',
         'g|Failover continues',
@@ -397,7 +403,7 @@ const sections: Section[] = [
         'b|Within one region only',
       ] },
       { label: 'Across separate Kubernetes clusters', cells: [
-        'b|Manual: restore from S3 with PITR in the other cluster. <a href="/docs/architecture/multi-cluster-dr">Multi-cluster DR</a>',
+        'b|Manual: restore from object storage with PITR in the other cluster. <a href="/docs/architecture/multi-cluster-dr">Multi-cluster DR</a>',
         'p|ClusterSet (Enterprise); manual failover; needs cross-cluster pod networking',
         'p|Async replication; manual promotion',
         `p|ClusterSet; manual, or a forced failover flagged unsafe (${gh('percona/percona-server-mysql-operator', 1658)})`,
@@ -405,7 +411,7 @@ const sections: Section[] = [
         'p|Do-it-yourself federation, or commercial',
         `p|Manual switchover; an open report describes both clusters left writable (${gh(MDB, 1965)})`,
         'b|Not documented',
-        'p|Remote replica; manual promotion',
+        'p|Remote replica with manual promotion. v2026.12.15 adds MySQL across data centers; the vendor <a href="https://kubedb.com/solutions/bcdr/" rel="noopener">advertises</a> automatic failover with a third tie-breaker site, but has no MySQL guide for it yet',
         'p|ClusterSet; manual; a forced promotion can split-brain',
         'b|No',
       ] },
@@ -417,7 +423,7 @@ const sections: Section[] = [
         'b|No', 'b|No', 'b|No', 'b|No',
       ] },
       { label: 'Client routing', cells: [
-        'n|No proxy: primary, replica and per-site Services, plus DNS',
+        'n|No proxy: primary, replica and per-site Services, plus DNS. Optionally labels application pods so that a Service follows the writable site while standby pods stay Ready. <a href="/docs/configuration/app-integration#strategy-3-site-local-warm-standby">Warm standby</a>',
         'g|MySQL Router',
         'g|HAProxy or ProxySQL',
         'g|HAProxy or MySQL Router',
@@ -466,7 +472,7 @@ const sections: Section[] = [
         'p|S3, folder',
       ] },
       { label: 'Point-in-time recovery', cells: [
-        'p|Yes, into a new group, not in place; replays in order across sites after a failover. <a href="/docs/backup-and-restore/backup-restore#point-in-time-recovery-pitr">Point-in-time recovery</a>',
+        'p|Yes, into a new group, not in place; replays in order across sites after a failover, with parallel threads. <a href="/docs/backup-and-restore/backup-restore#point-in-time-recovery-pitr">Point-in-time recovery</a>',
         'b|Enterprise only',
         'g|Yes',
         'p|Tech preview',
@@ -529,7 +535,7 @@ const sections: Section[] = [
     title: 'Day-2 operations',
     rows: [
       { label: 'Rolling MySQL upgrade', cells: [
-        'g|Standby first, then a no-loss handoff; writes pause for up to about 30 s',
+        'g|Standby first, then a no-loss handoff; writes pause for up to about 30 s. Dirty pages are flushed before each restart to keep it short',
         'g|Yes', 'g|Yes, with automatic minor upgrades', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'n|Not documented',
       ] },
       { label: 'Configuration changes on a live cluster', cells: [
@@ -538,7 +544,7 @@ const sections: Section[] = [
         'g|Yes', 'g|Yes, without restart where possible', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'n|Not documented',
       ] },
       { label: 'Command-line tool', cells: [
-        'g|<code>kubectl bloodraven</code> for status, promote, reclone, backup, verify and storage migration. <a href="/docs/operations/kubectl-plugin">kubectl plugin</a>',
+        'g|<code>kubectl bloodraven</code> for status, promote, reclone, backup, keeping a backup out of retention, verify, storage migration and confirming that a lost pod is gone. <a href="/docs/operations/kubectl-plugin">kubectl plugin</a>',
         'b|MySQL Shell only',
         'p|None; GUI through OpenEverest',
         'b|None',
@@ -551,7 +557,7 @@ const sections: Section[] = [
         'g|<code>kubectl tungsten</code>',
       ] },
       { label: 'Databases and users as resources', cells: [
-        'g|MysqlDatabase: database, owner, users, grants, limits',
+        'g|MysqlDatabase: database, owner, users, grants, limits; checked on the new primary after a failover',
         'b|No',
         'p|Users in the cluster resource',
         'p|Users and grants in the cluster resource; no database resource',
@@ -609,7 +615,7 @@ const sections: Section[] = [
     title: 'Observability and documentation',
     rows: [
       { label: 'Metrics', cells: [
-        'g|About 69 operator and sidecar metrics with a ServiceMonitor',
+        'g|About 120 operator and sidecar metrics with a ServiceMonitor and a PodMonitor',
         `b|Bring your own exporter, with an open report it breaks on recent versions (${gh(ORA, 61)}); no operator metrics`,
         'g|PMM',
         'g|PMM',
@@ -653,7 +659,7 @@ const sections: Section[] = [
     title: 'Failure testing',
     rows: [
       { label: 'Real-cluster test scenarios', cells: [
-        'g|74 chaos scenarios. <a href="/docs/get-started/playground#automated-chaos-suite">Chaos suite</a>',
+        'g|84 chaos scenarios. <a href="/docs/get-started/playground#automated-chaos-suite">Chaos suite</a>',
         'p|51 suites',
         'g|70 suites',
         'g|65 suites',
@@ -666,7 +672,7 @@ const sections: Section[] = [
         'n|Test code is private',
       ] },
       { label: '…that inject a failure', cells: [
-        'g|About 51: kills, sustained outages, network partitions, frozen processes, wiped volumes, RBAC, DNS and storage outages, rogue writes, lag',
+        'g|About 56: kills, node drains, sustained outages, network partitions, frozen processes, wiped volumes, forged sidecar reports, RBAC, DNS and storage outages, rogue writes, lag',
         'b|About 13: process kills and pod deletes',
         'p|About 9',
         'p|About 9',
@@ -687,7 +693,7 @@ const sections: Section[] = [
         'b|No', 'b|No', 'b|No', 'b|No', 'b|No', 'b|No', 'b|No', 'b|No', 'b|No', 'b|No',
       ] },
       { label: 'Where the tests run', cells: [
-        'p|Public GitHub Actions on kind: a smoke set gates every release on amd64 and arm64, 29 scenarios nightly, the full set on demand',
+        'p|Public GitHub Actions on kind: a smoke set gates every release on amd64 and arm64, an encryption set on amd64; 34 scenarios nightly, the full set on demand',
         'b|Internal CI, results not public',
         'g|GKE on every PR with some failure tests; chaos suites at release on five platforms',
         'g|GKE on every PR, failure tests included; six platforms at release',
@@ -741,7 +747,10 @@ function cell(raw: string | undefined): { tone: Tone, html: string } {
       </p>
       <p class="note">
         Checked on <strong>{{ asOf }}</strong> against each project's repository,
-        release notes, documentation, CI configuration and issue tracker. Where a
+        release notes, documentation, CI configuration and issue tracker.
+        Bloodraven's column describes v1.12.0, checked on
+        <strong>{{ bloodravenAsOf }}</strong>. On that day we also reviewed what
+        Percona PS 1.3.1, MOCO 0.39.0 and KubeDB 2026.12.15 changed since. Where a
         cell rests on an open issue report rather than the maintainers' own
         documentation, it links the report. Projects change; if a cell is wrong or
         out of date,
@@ -763,16 +772,19 @@ function cell(raw: string | undefined): { tone: Tone, html: string } {
           loss on an unplanned failover.
         </p>
         <p>
-          <strong>No operator, Bloodraven included, fails over automatically between
-          separate Kubernetes clusters.</strong> Every cross-cluster path in this
-          table is a manual promotion. Bloodraven automates failover between sites
-          of one Kubernetes cluster that spans zones or regions; recovering in a
-          different cluster is a restore from S3.
+          <strong>Failover between separate Kubernetes clusters is almost always
+          manual, in Bloodraven too.</strong> The one exception we know of is new:
+          KubeDB advertises automatic failover across data centers and added MySQL
+          to it in December 2026, without a MySQL guide so far. Bloodraven
+          automates failover between sites of one Kubernetes cluster that spans
+          zones or regions; recovering in a different cluster is a restore from
+          object storage.
         </p>
         <p>
           <strong>Where Bloodraven is ahead:</strong> automatic failover with only
-          two sites, layered fencing that includes evicting application pods from
-          the old site, DNS steering, an interlock before discarding divergent
+          two sites, promotion only once the old primary is proven fenced or its
+          lease has run out, eviction of application pods from the old site, DNS
+          steering, an interlock before discarding divergent
           transactions, automated restore testing, and the most failure testing
           of any project here.
         </p>
@@ -780,8 +792,11 @@ function cell(raw: string | undefined): { tone: Tone, html: string } {
           <strong>Where Bloodraven is behind:</strong> it is new, with one primary
           maintainer and a v1beta1 API. It runs MySQL 9.7 only, takes logical
           backups only, has no proxy, and cannot promote while the operator itself
-          is down. Companies over $1M revenue pay for production use. Two failure
-          scenarios are open known failures; see
+          is down. Its releases are not tested on managed clouds. Companies over
+          $1M revenue pay for production use. Two failure scenarios are open known
+          failures, and the
+          <a class="link br-focus" href="https://github.com/ShipStream/bloodraven/releases/tag/v1.12.0" rel="noopener">v1.12.0 release notes</a>
+          list three rare races that could briefly leave two servers writable. See also
           <NuxtLink class="link br-focus" to="/docs/get-started/known-limitations">Known limitations</NuxtLink>.
         </p>
       </div>
@@ -886,7 +901,7 @@ function cell(raw: string | undefined): { tone: Tone, html: string } {
           count.
         </p>
         <ul class="method">
-          <li><strong>Bloodraven:</strong> 74 registered scenarios. Five need the encryption setup and two an installed previous release; those run in their own CI jobs. Two are open known failures, kept quarantined. Every PR runs 328 component tests, 171 envtest tests and a 400-seed deterministic simulation sweep.</li>
+          <li><strong>Bloodraven:</strong> 84 registered scenarios. Six need the encryption setup and two an installed previous release; those run in their own CI jobs. Two are open known failures, kept quarantined. Every PR that changes code runs 499 component tests, 208 envtest tests and a 400-seed deterministic simulation sweep.</li>
           <li><strong>Oracle:</strong> 51 end-to-end files, three of them empty placeholders (the network one among them); about 13 tests crash a process or delete a pod. No partition or node-loss tests. CI is internal.</li>
           <li><strong>Percona PXC:</strong> 70 end-to-end tests; 4 chaos-mesh suites plus 5 with kill or delete steps. Some run on every PR on GKE; the three self-healing chaos suites run at release time.</li>
           <li><strong>Percona PS:</strong> 65 kuttl suites, including Group Replication self-healing and async failover with a killed primary; 63 of them run on every PR.</li>
