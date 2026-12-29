@@ -29,6 +29,18 @@ import (
 
 const mysqlSafetyProbeTimeout = 5 * time.Second
 
+const (
+	// siteProbeTimeout bounds a poll's probe of one site.
+	siteProbeTimeout = 5 * time.Second
+
+	// endedPodProbeTimeout bounds it while the pod that answered the site's
+	// last probe has ended. Kubernetes can route the Service to that pod's
+	// address for a moment after its network is gone, and a connection
+	// opened then hangs until the timeout, which every poll waits for. Long
+	// enough for a replacement to answer after one lost SYN.
+	endedPodProbeTimeout = 2 * time.Second
+)
+
 func withMySQLSafetyTimeout(ctx context.Context, probe func(context.Context) error) error {
 	probeCtx, cancel := context.WithTimeout(ctx, mysqlSafetyProbeTimeout)
 	defer cancel()
@@ -2872,6 +2884,24 @@ type pollOptions struct {
 	retryNow bool
 }
 
+// siteProbeTimeout is how long a poll waits for site's probe. A site already
+// declared unreachable has no failover waiting for its probes, and keeps the
+// full time for a replacement that is slow to answer.
+func (tm *TopologyManager) siteProbeTimeout(site *siteTracker) time.Duration {
+	tm.mu.RLock()
+	pod, unreachable := site.polledPod, site.state == state.StateUnreachable
+	tm.mu.RUnlock()
+	if pod == "" || unreachable {
+		return siteProbeTimeout
+	}
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	if tm.stoppedLocked(site.name, pod) {
+		return endedPodProbeTimeout
+	}
+	return siteProbeTimeout
+}
+
 // pollWith is one poll cycle with opts.
 func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	backoff := opts.backoff
@@ -2905,7 +2935,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 
 	pollSite := func(site *siteTracker) pollResult {
 		start := tm.clock.Now()
-		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		pollCtx, cancel := context.WithTimeout(ctx, tm.siteProbeTimeout(site))
 		defer cancel()
 		// The identity probe reads read_only, super_read_only and the pod
 		// (@@hostname) in one statement: the fence gate's SQL census, and
