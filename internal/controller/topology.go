@@ -36,8 +36,7 @@ const (
 	// endedPodProbeTimeout bounds it while the pod that answered the site's
 	// last probe has ended. Kubernetes can route the Service to that pod's
 	// address for a moment after its network is gone, and a connection
-	// opened then hangs until the timeout, which every poll waits for. Long
-	// enough for a replacement to answer after one lost SYN.
+	// opened then hangs until the timeout, which every poll waits for.
 	endedPodProbeTimeout = 2 * time.Second
 )
 
@@ -2886,7 +2885,9 @@ type pollOptions struct {
 
 // siteProbeTimeout is how long a poll waits for site's probe. A site already
 // declared unreachable has no failover waiting for its probes, and keeps the
-// full time for a replacement that is slow to answer.
+// full time for a replacement that is slow to answer. So does a site whose
+// replacement has been heard of (its sidecar starts beside mysqld): cut
+// short, its late first answer would count as the site's loss.
 func (tm *TopologyManager) siteProbeTimeout(site *siteTracker) time.Duration {
 	tm.mu.RLock()
 	pod, unreachable := site.polledPod, site.state == state.StateUnreachable
@@ -2896,10 +2897,16 @@ func (tm *TopologyManager) siteProbeTimeout(site *siteTracker) time.Duration {
 	}
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
-	if tm.stoppedLocked(site.name, pod) {
-		return endedPodProbeTimeout
+	end, ok := tm.fence.ended[podKey{site.name, pod}]
+	if !ok || end.reason == endedLeaseExpired {
+		return siteProbeTimeout
 	}
-	return siteProbeTimeout
+	for name, c := range tm.fence.pods[site.name] {
+		if name != pod && c.heard.After(end.at) && !tm.stoppedLocked(site.name, name) {
+			return siteProbeTimeout
+		}
+	}
+	return endedPodProbeTimeout
 }
 
 // pollWith is one poll cycle with opts.

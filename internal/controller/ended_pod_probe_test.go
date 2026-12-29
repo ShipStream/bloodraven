@@ -44,6 +44,14 @@ func TestPollBoundsTheProbeOfAnEndedPod(t *testing.T) {
 		{"another pod of the site has ended", func(tm *TopologyManager) {
 			tm.noteEndedLocked("dc1", "mysql-dc1-older", endedTerminated, tm.clock.Now())
 		}, siteProbeTimeout},
+		{"its replacement was heard", func(tm *TopologyManager) {
+			tm.noteEndedLocked("dc1", gatePod("dc1"), endedTerminated, tm.clock.Now())
+			tm.fence.pods["dc1"]["mysql-dc1-new"] = &podContact{heard: tm.clock.Now().Add(time.Second)}
+		}, siteProbeTimeout},
+		{"another pod was heard before the end only", func(tm *TopologyManager) {
+			tm.fence.pods["dc1"]["mysql-dc1-older"] = &podContact{heard: tm.clock.Now().Add(-time.Second)}
+			tm.noteEndedLocked("dc1", gatePod("dc1"), endedTerminated, tm.clock.Now())
+		}, endedPodProbeTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tm, dc1, _, _ := newGateTopologyManager(t)
