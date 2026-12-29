@@ -13,9 +13,9 @@
  * Bloodraven's own figures are counted from this repository: chaos scenarios
  * and profiles from `go run ./cmd/playground-chaos list [--profile=<name>]`
  * (not by grepping for `runner.Register(`: some scenarios are registered in a
- * loop). Keep them in step with that code. Claim a platform as tested only
- * when its cloud-smoke job ran: a job without credentials is skipped, and the
- * release workflow still succeeds.
+ * loop). Keep them in step with that code. EKS, GKE, AKS and OpenShift were
+ * tested by hand by the maintainer; the cloud-smoke jobs are skipped until
+ * they have credentials, so do not list those platforms as CI coverage yet.
  *
  * Cell text is rendered with v-html so cells can link to sources. It is all
  * static text in this file; never feed it anything user-supplied.
@@ -189,8 +189,8 @@ const sections: Section[] = [
         'p|MySQL 8.0, 8.4',
         'n|MySQL, Percona, MariaDB',
       ] },
-      { label: 'Platforms in CI', cells: [
-        'p|kind (Kubernetes 1.35), amd64 and arm64, in public CI. Managed clouds not tested. Built to run under OpenShift\'s <code>restricted-v2</code>, but tested only against a simulation of it. <a href="/docs/get-started/install-production#openshift">OpenShift</a>',
+      { label: 'Tested platforms', cells: [
+        'g|EKS, GKE, AKS and OpenShift, tested by hand; kind (Kubernetes 1.35), amd64 and arm64, in public CI. <a href="/docs/get-started/install-production#openshift">OpenShift setup</a>',
         'p|minikube, k3d, kind in internal CI',
         'g|GKE, EKS, AKS, OpenShift, Minikube',
         'g|GKE, EKS, DOKS, OpenShift, Rancher, Minikube',
@@ -411,7 +411,7 @@ const sections: Section[] = [
         'p|Do-it-yourself federation, or commercial',
         `p|Manual switchover; an open report describes both clusters left writable (${gh(MDB, 1965)})`,
         'b|Not documented',
-        'p|Remote replica with manual promotion. v2026.12.15 adds MySQL across data centers; the vendor <a href="https://kubedb.com/solutions/bcdr/" rel="noopener">advertises</a> automatic failover with a third tie-breaker site, but has no MySQL guide for it yet',
+        'p|Remote replica with manual promotion. v2026.12.15 adds code for MySQL across data centers, undocumented so far; the vendor <a href="https://kubedb.com/solutions/bcdr/" rel="noopener">advertises</a> automatic failover for its databases, with a third tie-breaker site, without saying which engines have it',
         'p|ClusterSet; manual; a forced promotion can split-brain',
         'b|No',
       ] },
@@ -774,8 +774,9 @@ function cell(raw: string | undefined): { tone: Tone, html: string } {
         <p>
           <strong>Failover between separate Kubernetes clusters is almost always
           manual, in Bloodraven too.</strong> The one exception we know of is new:
-          KubeDB advertises automatic failover across data centers and added MySQL
-          to it in December 2026, without a MySQL guide so far. Bloodraven
+          KubeDB advertises automatic failover across data centers and documents it
+          for PostgreSQL. Its December 2026 release adds code for MySQL, with no
+          MySQL guide so far. Bloodraven
           automates failover between sites of one Kubernetes cluster that spans
           zones or regions; recovering in a different cluster is a restore from
           object storage.
@@ -792,7 +793,7 @@ function cell(raw: string | undefined): { tone: Tone, html: string } {
           <strong>Where Bloodraven is behind:</strong> it is new, with one primary
           maintainer and a v1beta1 API. It runs MySQL 9.7 only, takes logical
           backups only, has no proxy, and cannot promote while the operator itself
-          is down. Its releases are not tested on managed clouds. Companies over
+          is down. Companies over
           $1M revenue pay for production use. Two failure scenarios are open known
           failures, and the
           <a class="link br-focus" href="https://github.com/ShipStream/bloodraven/releases/tag/v1.12.0" rel="noopener">v1.12.0 release notes</a>
