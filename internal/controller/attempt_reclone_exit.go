@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/mysql"
+	"github.com/shipstream/bloodraven/internal/state"
 )
 
 // An emergency promotion attempt whose candidate is read-only, whose
@@ -31,8 +34,8 @@ import (
 var errNoRecloneExitDonor = errors.New("no donor for the attempt's candidate")
 
 // recloneDonor returns the donor of an administrator's reclone of
-// recipient: the confirmed active primary, or, when no site is writable
-// and the reclone is the exit of the supersedable attempts that hold the
+// recipient: the confirmed active primary, or, when no site was last seen
+// writable and the reclone is the exit of the supersedable attempts that hold the
 // group (exit), recloneExitDonor's site.
 func (tm *TopologyManager) recloneDonor(ctx context.Context, recipient string, exit bool) (*siteTracker, error) {
 	donor, err := tm.confirmedActivePrimary(ctx)
@@ -42,6 +45,17 @@ func (tm *TopologyManager) recloneDonor(ctx context.Context, recipient string, e
 	exitDonor, exitErr := tm.recloneExitDonor(ctx, recipient)
 	if exitErr != nil {
 		return nil, fmt.Errorf("%w; %w", err, exitErr)
+	}
+	// Another site may be the writable primary all the same: only its
+	// confirming read failed. Its data is then what the group keeps (#418).
+	// Beside a second writable site the donor still qualifies when it is
+	// writable itself: nothing else ends that split brain while the attempt
+	// holds the group.
+	if slices.Contains(tm.writableElsewhere(recipient), exitDonor.name) {
+		return exitDonor, nil
+	}
+	if objection := tm.readOnlyDonorObjection(recipient, exitDonor.name); objection != "" {
+		return nil, fmt.Errorf("%w; %w: %s", err, errNoRecloneExitDonor, objection)
 	}
 	return exitDonor, nil
 }
@@ -213,4 +227,33 @@ func (tm *TopologyManager) AttemptAwaitsRecloneForSim(site string) bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	return tm.attemptRecloneExitLocked(site)
+}
+
+// readOnlyDonorObjection says why recipient must not be cloned from the
+// read-only donor now ("" when it may): another site may be the writable
+// primary, whose data the clone would leave out. That is a site seen writable
+// (donor included: it answered read-only only just now), a promotable site
+// whose current state is not known, as after an operator start, and the
+// group's last primary while it does not answer. Any other site that has been
+// unreachable for long enough to be classified so does not object: it had
+// not the writes, and would block the reclone for as long as it is gone.
+func (tm *TopologyManager) readOnlyDonorObjection(recipient, donor string) string {
+	if writable := tm.writableElsewhere(recipient); len(writable) > 0 {
+		return strings.Join(writable, ", ") + " was last seen writable"
+	}
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	for i := range tm.sites {
+		s := &tm.sites[i]
+		if s.name == recipient || s.name == donor || !s.isPromotable() {
+			continue
+		}
+		switch {
+		case s.state == state.StateReadOnly && !s.probeFailed:
+		case s.state == state.StateUnreachable && s.name != tm.lastPrimarySite && s.name != tm.lastActiveSite:
+		default:
+			return s.name + " may be writable: it does not answer, or was not classified yet"
+		}
+	}
+	return ""
 }

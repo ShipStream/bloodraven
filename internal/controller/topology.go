@@ -7564,7 +7564,7 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 			// clone needs a writable donor.
 			var readOnlyDonor func() bool
 			if exitSite != "" {
-				readOnlyDonor = func() bool { return tm.recloneExitStill(recipient) }
+				readOnlyDonor = func() bool { return tm.recloneExitStill(recipient) && tm.readOnlyDonorObjection(recipient, donor) == "" }
 			}
 			// From here the clone lowers the recipient's super_read_only:
 			// no attempt naming the recipient is resolved (and fenced)

@@ -81,6 +81,15 @@ func (b *BootstrapController) BootstrapReplica(ctx context.Context, opts Bootstr
 		b.logger.Info("killed connections before clone", "count", killed)
 	}
 
+	// The steps above may have waited: a read-only donor is asked for once
+	// more right before the clone overwrites the replica.
+	if readOnly && !opts.ReadOnlyDonorAuthorized() {
+		if fenceErr := opts.Replica.SetSuperReadOnly(ctx, true); fenceErr != nil {
+			b.logger.Warn("failed to re-enable super_read_only after the read-only donor was refused", "error", fenceErr)
+		}
+		return fmt.Errorf("primary is read-only, cannot bootstrap from it")
+	}
+
 	// Step 5: Clone from primary (this may take a long time)
 	b.logger.Info("cloning from primary", "donor", opts.PrimaryHost)
 	cloneTimeout := opts.CloneTimeout
