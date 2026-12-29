@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -412,6 +413,13 @@ type fenceGate struct {
 	// handoff sent its clears to, until its promotion is recorded there or
 	// they are excluded (noteUnrecordedGrantLocked).
 	unrecorded map[string]unrecordedGrant
+	// podGone is the administrator's confirmation being served, unproven the
+	// wait it would end (confirm_pod_gone.go).
+	podGone  podGoneTrack
+	unproven unprovenWait
+	// podsGone are, by site, the accepted confirmations that spoke of every
+	// pod of it but one, until a poll observes a primary.
+	podsGone map[string]podsGone
 	// sqlIdentified are the sites whose server said which pod it runs in.
 	sqlIdentified map[string]bool
 	// pods holds each site's pods by name. Pods not heard of within the
@@ -1621,8 +1629,8 @@ func (tm *TopologyManager) noteLegacyLocked(site string, t time.Time) {
 
 // prunePodsLocked forgets the pods not heard of within the window: before
 // the earliest member's window, or the window before now when none is
-// published. A pod whose failure stands is kept. Callers hold
-// tm.fence.mu.
+// published. A pod whose failure stands is kept, and so is one heard after an
+// administrator said that it has stopped. Callers hold tm.fence.mu.
 func (tm *TopologyManager) prunePodsLocked(now time.Time) {
 	from := now
 	for _, m := range tm.fence.intent.members {
@@ -1632,8 +1640,9 @@ func (tm *TopologyManager) prunePodsLocked(now time.Time) {
 	}
 	from = from.Add(-tm.fenceGateWindowLocked())
 	for site, pods := range tm.fence.pods {
+		contradicted := tm.heardSinceGoneLocked(site, "")
 		for name, p := range pods {
-			if p.heard.Before(from) && p.failedSeen.IsZero() {
+			if p.heard.Before(from) && p.failedSeen.IsZero() && !slices.Contains(contradicted, name) {
 				delete(pods, name)
 			}
 		}
@@ -2376,7 +2385,13 @@ func (tm *TopologyManager) fenceGateVerdict() fenceProof {
 	return tm.fenceGateVerdictLocked(tm.currentDemotionLocked(now, active), now)
 }
 
-// logFenceWait logs a wait once per member, token and reason.
+// waitTimes are the times in a wait's reason: they move with every poll
+// (a witness last heard at …) while the reason stays the same.
+var waitTimes = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z`)
+
+// logFenceWait logs a wait once per member, token and reason. More would use
+// up the Events the API client allows one object, and drop the ones that
+// follow, which may name what an administrator has to do.
 func (tm *TopologyManager) logFenceWait(candidate string, p fenceProof) {
 	type wait struct {
 		site  string
@@ -2393,7 +2408,7 @@ func (tm *TopologyManager) logFenceWait(candidate string, p fenceProof) {
 		if !ok || mp.proven {
 			continue
 		}
-		key := m.token + "|" + mp.reason
+		key := m.token + "|" + waitTimes.ReplaceAllString(mp.reason, "")
 		first := tm.fence.waitLogged[m.site] != key
 		tm.fence.waitLogged[m.site] = key
 		waits = append(waits, wait{m.site, mp, first})
@@ -3049,6 +3064,8 @@ func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 	g.waitLogged, p.waitLogged = p.waitLogged, nil
 	g.provenLogged, p.provenLogged = p.provenLogged, nil
 	g.armedLogged = p.armedLogged
+	g.podGone, g.unproven = p.podGone, p.unproven
+	g.podsGone, p.podsGone = p.podsGone, nil
 	tm.takeWriterLocked(prev)
 	// Pods: the predecessor's, and what was restored from status for a pod
 	// the predecessor does not track. A pod it tracks keeps its precise

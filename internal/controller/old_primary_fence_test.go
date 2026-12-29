@@ -335,3 +335,27 @@ func memberAddedLocked(tm *TopologyManager, site string) time.Time {
 	}
 	return time.Time{}
 }
+
+// The reason of a wait names when a witness was last heard, which moves with
+// every poll. The wait is logged, and its Event sent, once all the same: one
+// per poll would use up the Events the API client allows the group, and the one
+// that names an administrator's command would be dropped.
+func TestFenceGate_WaitThatOnlyItsTimesChangeIsReportedOnce(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	tm.publishDemotion([]string{"dc1"}, "dc2")
+	wait := func(reason string) uint64 {
+		tm.logFenceWait("dc2", fenceProof{members: map[string]fenceProof{"dc1": {reason: reason}}})
+		tm.mu.RLock()
+		defer tm.mu.RUnlock()
+		return tm.fenceWait.Seq
+	}
+	first := wait("no witness (last heard " + clk.Now().UTC().Format(time.RFC3339) + ")")
+	clk.Advance(2 * time.Second)
+	if got := wait("no witness (last heard " + clk.Now().UTC().Format(time.RFC3339) + ")"); got != first {
+		t.Errorf("the same wait is reported again (number %d after %d)", got, first)
+	}
+	if got := wait("its sidecar failed to fence it"); got == first {
+		t.Error("a wait for another reason is not reported")
+	}
+}

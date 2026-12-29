@@ -11,12 +11,10 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	k8sretry "k8s.io/client-go/util/retry"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	brcontroller "github.com/shipstream/bloodraven/internal/controller"
@@ -151,7 +149,7 @@ func s84Prepare(ctx context.Context, env *runner.Env, run *s84Run) error {
 	if err := s84EnsureOperator(ctx, env); err != nil {
 		return err
 	}
-	if err := s84DeleteGroup(ctx, env); err != nil {
+	if err := deleteAuxGroup(ctx, env, s84Group); err != nil {
 		return fmt.Errorf("remove what an abandoned run left: %w", err)
 	}
 	// The operator log is followed from here, across its restarts.
@@ -748,7 +746,7 @@ func s84Cleanup(ctx context.Context, env *runner.Env) error {
 	} else if err := s73RefreshMetrics(ctx, env); err != nil {
 		errs = append(errs, err)
 	}
-	if err := s84DeleteGroup(ctx, env); err != nil {
+	if err := deleteAuxGroup(ctx, env, s84Group); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
@@ -771,67 +769,9 @@ func s84EnsureOperator(ctx context.Context, env *runner.Env) error {
 	return env.Chaos.WaitForOperatorAvailable(waitCtx)
 }
 
-// s84DeleteGroup deletes the scenario's group and waits until it, its
-// pods and its volume claims are gone.
-func s84DeleteGroup(ctx context.Context, env *runner.Env) error {
-	fg := &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Namespace: env.Namespace, Name: s84Group}}
-	if err := env.Kube.Controller.Delete(ctx, fg, client.PropagationPolicy(metav1.DeletePropagationForeground)); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("delete group %s: %w", s84Group, err)
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
-	last := ""
-	for {
-		var left []string
-		if _, err := env.Kube.GetMFGNamed(waitCtx, env.Namespace, s84Group); err == nil {
-			left = append(left, "group")
-		}
-		if pods, err := env.Kube.Kubernetes.CoreV1().Pods(env.Namespace).List(waitCtx, metav1.ListOptions{
-			LabelSelector: "app.kubernetes.io/name=mysql,app.kubernetes.io/instance=" + s84Group}); err != nil || len(pods.Items) > 0 {
-			left = append(left, "pods")
-		}
-		if pvcs, err := env.Kube.Kubernetes.CoreV1().PersistentVolumeClaims(env.Namespace).List(waitCtx, metav1.ListOptions{
-			LabelSelector: "app.kubernetes.io/instance=" + s84Group}); err != nil || len(pvcs.Items) > 0 {
-			left = append(left, "volume claims")
-		}
-		if len(left) == 0 {
-			return nil
-		}
-		last = strings.Join(left, ", ")
-		select {
-		case <-waitCtx.Done():
-			return fmt.Errorf("group %s not removed (%s still present): kubectl -n %s delete mysqlfailovergroup %s, and if the operator is down also kubectl -n %s patch mysqlfailovergroup %s --type merge -p '{\"metadata\":{\"finalizers\":null}}'",
-				s84Group, last, env.Namespace, s84Group, env.Namespace, s84Group)
-		case <-time.After(2 * time.Second):
-		}
-	}
-}
-
 // s84WaitGroup polls the auxiliary group until cond holds.
 func s84WaitGroup(ctx context.Context, env *runner.Env, what string, timeout time.Duration, cond func(*v1beta1.MysqlFailoverGroup) (bool, string)) error {
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	last := ""
-	for {
-		fg, err := env.Kube.GetMFGNamed(waitCtx, env.Namespace, s84Group)
-		if err == nil {
-			ok, msg := cond(fg)
-			if ok {
-				return nil
-			}
-			last = msg
-		} else {
-			last = err.Error()
-		}
-		select {
-		case <-waitCtx.Done():
-			return fmt.Errorf("group %s: %s not reached within %s: %s", s84Group, what, timeout, last)
-		case <-time.After(time.Second):
-		}
-	}
+	return waitAuxGroup(ctx, env, s84Group, what, timeout, cond)
 }
 
 // s84Sample is one reading of both sites' @@read_only.

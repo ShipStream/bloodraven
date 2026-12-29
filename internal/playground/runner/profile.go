@@ -26,7 +26,8 @@ import (
 //     surviving an operator restart (#235), the paced rollout of a
 //     release-driven pod change halting at a bad build (#244), and the
 //     re-assert of a primary that fenced itself during an operator outage
-//     while its only peer's sidecar was down (#391).
+//     while its only peer's sidecar was down (#391), and the primary's pod
+//     replaced while the other site is down (#417, #423).
 //   - full:   every registered scenario (existing run-all behaviour).
 type Profile string
 
@@ -98,6 +99,8 @@ var releaseScenarios = map[string]bool{
 	"73-paced-rollout-bad-build-halt": true, // a bad release halts at the first group; a good one rolls one group at a time
 	// operator outage with the only peer's sidecar down (#391)
 	"84-operator-outage-self-fenced-primary-reasserted": true, // a self-fenced lone primary is re-asserted when the operator returns
+	// the primary's pod replaced while the other site is down (#417, #423)
+	"86-primary-pod-replaced-while-peer-down": true, // clean shutdown lets the replacement in; a lost pod needs confirm-pod-gone
 	// authenticated /active-site reports
 	"85-forged-aux-reports-rejected": true, // forged and mis-bound reports rejected; no failover from them, fast-path RTO under a sustained flood
 }

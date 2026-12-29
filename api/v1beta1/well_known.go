@@ -153,6 +153,25 @@ const (
 	// Stability: Public.
 	PITRReplayModeAnnotation = "bloodraven.shipstream.io/pitr-replay-mode"
 
+	// ConfirmPodGoneAnnotation is an administrator's statement that mysqld of
+	// a pod that may hold the last primary's writes is stopped and cannot
+	// start again. The operator waits for that proof before it gives writes
+	// to another pod of the site; use it only when no sidecar can bring the
+	// proof, and only after the pod's node was powered off, or its containers
+	// were stopped there with the kubelet stopped. A wrong statement can leave
+	// two writable pods. With survivor= it speaks of a pod the operator could
+	// not identify: every pod of the site but the survivor is gone; record= is
+	// the generation of the last-writer annotation it was made about. id= is
+	// new for every request.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: administrator (kubectl bloodraven confirm-pod-gone); the
+	// operator removes it.
+	// Value: `<site>:pod=<pod>:id=<uuid>:confirm=<metadata.name>:uid=<metadata.uid>`,
+	// or `<site>:survivor=<pod>:record=<generation>:id=<uuid>:confirm=<metadata.name>:uid=<metadata.uid>`.
+	// Stability: Public.
+	ConfirmPodGoneAnnotation = "bloodraven.shipstream.io/confirm-pod-gone"
+
 	// RotateKeyringAnnotation triggers an InnoDB master-key rotation on the
 	// named site. The operator refuses to rotate the active primary: rotate
 	// the replicas, run a planned failover, then rotate the former primary.
@@ -262,8 +281,8 @@ const (
 	// On: MysqlFailoverGroup.
 	// Writer: operator.
 	// Value: JSON with the site, its pods (an empty name is a pod the
-	// operator could not identify), whether each has ended, and the failover
-	// it belongs to.
+	// operator could not identify), whether each has ended, the failover it
+	// belongs to, and other pods an administrator confirmed as stopped.
 	// Stability: Operator-owned read-only.
 	LastWriterAnnotation = "bloodraven.shipstream.io/last-writer"
 

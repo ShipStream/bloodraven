@@ -34,13 +34,17 @@ func TestProfilesSelectRegisteredScenarios(t *testing.T) {
 	// and the paced rollout halt (73, #244) to 29, and the claim on a
 	// read-only site's node (83, #294), which is also in smoke, to 30, and
 	// the re-assert of a self-fenced lone primary after an operator outage
-	// (84, #391) to 32, and the forged /active-site reports (85) to 33.
+	// (84, #391) to 32, and the forged /active-site reports (85) to 33, and
+	// the primary's pod replaced while the other site is down (86, #423) to 34.
 	release := runner.SelectForProfile(all, runner.ProfileRelease)
-	if len(release) != 33 {
-		t.Fatalf("release profile selected %d scenarios, want 33", len(release))
+	if len(release) != 34 {
+		t.Fatalf("release profile selected %d scenarios, want 34", len(release))
 	}
 	if !containsScenarioID(release, "84-operator-outage-self-fenced-primary-reasserted") {
 		t.Error("release profile must include 84-operator-outage-self-fenced-primary-reasserted (#391)")
+	}
+	if !containsScenarioID(release, "86-primary-pod-replaced-while-peer-down") {
+		t.Error("release profile must include 86-primary-pod-replaced-while-peer-down (#423)")
 	}
 	if !containsScenarioID(release, "73-paced-rollout-bad-build-halt") {
 		t.Error("release profile must include 73-paced-rollout-bad-build-halt (#244)")

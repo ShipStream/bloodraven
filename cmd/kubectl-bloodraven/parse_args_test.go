@@ -54,6 +54,8 @@ func TestCommandsAcceptTrailingFlags(t *testing.T) {
 		{"ack-planned-failover-hold", "orders", "-n", "orders", "--run-id", "r1", "--kubeconfig", kc},
 		{"promote", "orders", "pdx", "-n", "orders", "--kubeconfig", kc},
 		{"reclone", "orders", "iad", "-n", "orders", "--cold", "--kubeconfig", kc},
+		{"confirm-pod-gone", "orders", "--pod", "orders-iad-a", "-n", "orders", "--yes", "--kubeconfig", kc},
+		{"confirm-pod-gone", "orders", "--unknown-pod", "-n", "orders", "--kubeconfig", kc},
 		{"backup", "orders", "--profile", "nightly", "-n", "orders", "--kubeconfig", kc},
 		{"verify-backup", "orders", "--profile", "nightly", "-n", "orders", "--kubeconfig", kc},
 		{"verify-backup", "orders", "--profile", "nightly", "--backup", "b", "--no-point-in-time", "--kubeconfig", kc},

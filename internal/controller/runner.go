@@ -812,6 +812,7 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			existing.tm.SetCloneHeldSites(cloneHeldSites(fg))
 			existing.tm.SetResealSites(resealSites(fg))
 			r.syncFenceFailureRemovals(ctx, nn, fg, existing.tm)
+			r.handleConfirmPodGone(ctx, fg, nn, existing.tm)
 			// Detect spec drift for ordered rolling updates.
 			r.checkSpecDrift(ctx, fg, existing.tm)
 			// The running manager is now current for this generation: an
@@ -883,6 +884,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			r.handleRecloneAnnotation(ctx, fg, nn, mt.tm)
 			mt.tm.SetCloneHeldSites(cloneHeldSites(fg))
 			mt.tm.SetResealSites(resealSites(fg))
+			// From the manager's start: a pod heard later than the request
+			// is not gone.
+			r.handleConfirmPodGone(ctx, fg, nn, mt.tm)
 		}
 	}
 

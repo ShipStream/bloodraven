@@ -19,6 +19,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
 	"github.com/shipstream/bloodraven/internal/sidecar"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -71,7 +72,7 @@ func newWriterRig(t *testing.T, cooldown time.Duration) *writerRig {
 		dc2: &mockMySQL{readOnly: true, hostname: "mysql-dc2-a", gtidExecuted: writerGTID}}
 	r.sites = []mysql.Checker{r.dc1, r.dc2}
 	scheme := runtime.NewScheme()
-	if err := v1beta1.AddToScheme(scheme); err != nil {
+	if err := errors.Join(v1beta1.AddToScheme(scheme), corev1.AddToScheme(scheme)); err != nil {
 		t.Fatal(err)
 	}
 	r.client = fake.NewClientBuilder().WithScheme(scheme).WithObjects(r.fg.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{

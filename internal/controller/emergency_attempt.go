@@ -2235,8 +2235,8 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	// this server, and the site's data decides as usual.
 	otherPod := a.Candidate.Hostname != "" && cur.Hostname != "" && a.Candidate.Hostname != cur.Hostname
 	if otherPod && !tm.attemptCandidateExcluded(a) {
-		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's site answers from pod %s, and pod %s, which the promotion's writes went to, is not proven stopped or out of its lease",
-			cur.Hostname, a.Candidate.Hostname))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's site answers from pod %s, and pod %s, which the promotion's writes went to, is not proven stopped or out of its lease%s",
+			cur.Hostname, a.Candidate.Hostname, tm.confirmPodGoneHint(a.Candidate.Site, a.Candidate.Hostname)))
 	}
 	t.mu.Lock()
 	t.otherPod, t.landedPod = otherPod, ""
