@@ -5,8 +5,35 @@ entries:
       artifacthub.io/license: BUSL-1.1
       category: Database
     apiVersion: v2
+    appVersion: 1.12.0
+    created: "2026-12-29T13:33:23.150773358Z"
+    description: Bloodraven MySQL operator - automated cross-DC MySQL replication
+      and failover
+    digest: 089641d2dc2f550c9d7fd293d19bc4867bdd33dc6ebe24d40120e25bcc2d2c1d
+    home: https://github.com/shipstream/bloodraven
+    keywords:
+    - mysql
+    - operator
+    - replication
+    - failover
+    - kubernetes
+    kubeVersion: '>=1.31.0-0'
+    maintainers:
+    - name: ShipStream
+      url: https://github.com/shipstream
+    name: bloodraven
+    sources:
+    - https://github.com/shipstream/bloodraven
+    type: application
+    urls:
+    - https://raw.githubusercontent.com/ShipStream/bloodraven/gh-pages/charts/bloodraven-1.12.0.tgz
+    version: 1.12.0
+  - annotations:
+      artifacthub.io/license: BUSL-1.1
+      category: Database
+    apiVersion: v2
     appVersion: 1.11.0
-    created: "2026-12-21T08:10:31.062493318Z"
+    created: "2026-12-29T13:33:23.143458597Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: a0a422ba8259f3392bd764d11c88fbaebc40d359756a0050d1e096903f63de78
@@ -33,7 +60,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.10.0
-    created: "2026-12-21T08:10:31.054662576Z"
+    created: "2026-12-29T13:33:23.135017668Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 6469fcd8a634071d171fc7bc64d9cbdbb5c3f0e1228b689f37461327ad766c18
@@ -60,7 +87,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.9.0
-    created: "2026-12-21T08:10:31.140115195Z"
+    created: "2026-12-29T13:33:23.229312272Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 0e645c19c800a4ff6e9f4e660fbd6c490f7e66ef96fc89ad80e24fe25143983c
@@ -87,7 +114,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.8.3
-    created: "2026-12-21T08:10:31.13278042Z"
+    created: "2026-12-29T13:33:23.222215996Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 20ade5b114a56848aa1719d5f5d35f765b2be6da9267651e9b5f4b69373a5598
@@ -114,7 +141,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.8.2
-    created: "2026-12-21T08:10:31.126215538Z"
+    created: "2026-12-29T13:33:23.215388468Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 987b98e31e9e69a83051e7254ecf03e686911a8444bddd7e318b032b971b49b0
@@ -141,7 +168,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.8.1
-    created: "2026-12-21T08:10:31.11885487Z"
+    created: "2026-12-29T13:33:23.208628304Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 312c3503b0b57726a91d4c7dd48b0ecb9bc17b1b9d4ad3271eb58e0059d53998
@@ -168,7 +195,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.8.0
-    created: "2026-12-21T08:10:31.111432931Z"
+    created: "2026-12-29T13:33:23.201633817Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: a20559f6bef9e2d9b8dfb026d9e4d48a29839f64083104ea958c1d5b26d46024
@@ -195,7 +222,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.7.0
-    created: "2026-12-21T08:10:31.104650982Z"
+    created: "2026-12-29T13:33:23.194584624Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 8cdc59e9da3617f5ee3cbc98e3b0cf6bc7da0daa71f073e1b256232ec686ff6f
@@ -222,7 +249,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.6.0
-    created: "2026-12-21T08:10:31.101090513Z"
+    created: "2026-12-29T13:33:23.19103744Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 02fb0a9ee4e69ce22b1f6a203cdae4673c1b5dd78ad79437f94921b0ca1d02ac
@@ -249,7 +276,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.5.0
-    created: "2026-12-21T08:10:31.095483245Z"
+    created: "2026-12-29T13:33:23.185514302Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 4302f1abac9fba1c13c9d815669a58f6cb5aa50af617894213de6c33477c3d89
@@ -276,7 +303,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.4.0
-    created: "2026-12-21T08:10:31.091181463Z"
+    created: "2026-12-29T13:33:23.180984447Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 035f6451d7b09ab48d960fe70108e47b877c0a31e72e9f1a8becb47e13c6ea62
@@ -303,7 +330,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.3.4
-    created: "2026-12-21T08:10:31.086158589Z"
+    created: "2026-12-29T13:33:23.175288722Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: b29e4a80f04e0ddbcbdcad74d1efb5eafaa6534535b1f0f950d52bc028a0df15
@@ -330,7 +357,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.3.2
-    created: "2026-12-21T08:10:31.081230738Z"
+    created: "2026-12-29T13:33:23.170139166Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 17adf7cee5ca773ecccac5f091644bfc52b22899b76ddd796def4e18fd0b71ce
@@ -357,7 +384,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.3.1
-    created: "2026-12-21T08:10:31.076892478Z"
+    created: "2026-12-29T13:33:23.164875442Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: c28e5d3b3db4ed227af32a29b109a64e070b375d104ed3bb4c79513134ee6b5e
@@ -384,7 +411,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.3.0
-    created: "2026-12-21T08:10:31.071388947Z"
+    created: "2026-12-29T13:33:23.160761142Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 80b527a84a520ecedf4c30785d67f6385e27db9b6cd728790334aecfb2b1cde7
@@ -411,7 +438,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.2.0
-    created: "2026-12-21T08:10:31.067231825Z"
+    created: "2026-12-29T13:33:23.155593206Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 31cec6b1e4a3e8282fb6ac94a9144d55a2f34e632e013d8b79f250f5e05a0567
@@ -438,7 +465,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.1.0
-    created: "2026-12-21T08:10:31.045177898Z"
+    created: "2026-12-29T13:33:23.125969653Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 5e52cb68b1a6ac0c69028afb762d38672abe9e288a2739aa6e2a41223f5901c1
@@ -465,7 +492,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 1.0.0
-    created: "2026-12-21T08:10:31.040979858Z"
+    created: "2026-12-29T13:33:23.121628515Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 4cc49db5940bbb4bed1581ec4845003c2c073e3ee5349dbf72dd676c6ba300f0
@@ -491,7 +518,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.9.1
-    created: "2026-12-21T08:10:31.036671063Z"
+    created: "2026-12-29T13:33:23.115420412Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: c52742dda13c05a9e8f7fdb564cc8803782352ca35d22e5516ac6575a91f152c
@@ -517,7 +544,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.9.0
-    created: "2026-12-21T08:10:31.031759653Z"
+    created: "2026-12-29T13:33:23.109353884Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: fa5ec83d66a40188a3eee29634741e32c76756b7c1c5d236a591d195721c5047
@@ -543,7 +570,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.8.0
-    created: "2026-12-21T08:10:31.028007737Z"
+    created: "2026-12-29T13:33:23.103750241Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 36cc0c4652fb0bef6250a4aa93c30a07688b021ae7dd4378a6dfd57a12cf23ed
@@ -569,7 +596,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.7.0
-    created: "2026-12-21T08:10:31.023315538Z"
+    created: "2026-12-29T13:33:23.09733899Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 7f5a53cda4f715500833cbb3ba73ace9c502305e91f5c40c5fb1d65b8c944f11
@@ -595,7 +622,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.6.2
-    created: "2026-12-21T08:10:31.018757109Z"
+    created: "2026-12-29T13:33:23.09354728Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: a516507948df41d31e20b6edbb5292ed11f2aba062f11463c3db0fb9f03c7e55
@@ -621,7 +648,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.6.1
-    created: "2026-12-21T08:10:31.015408334Z"
+    created: "2026-12-29T13:33:23.088868802Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: bbe535150df760a7b2b793c047a0f92686150beeeef4fe00531f48373308447b
@@ -647,7 +674,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.6.0
-    created: "2026-12-21T08:10:31.011127902Z"
+    created: "2026-12-29T13:33:23.084489607Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 8267245b5d9b66fbd0a1ba8cf7d0c06bf481f3c6b0a0f6e1ac127396b5112be7
@@ -673,7 +700,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.5.2
-    created: "2026-12-21T08:10:31.007733642Z"
+    created: "2026-12-29T13:33:23.080788102Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 8e4ed0c97cd5b45b1696a445a4ad0a4f0a243e7d5262228a7bb421900bc7658b
@@ -699,7 +726,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.5.1
-    created: "2026-12-21T08:10:31.002876215Z"
+    created: "2026-12-29T13:33:23.076283545Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 7dea2a90c76877a40c22bb8aca627393c14fba715f9ccec462e31ad37b52c046
@@ -725,7 +752,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.4.0
-    created: "2026-12-21T08:10:30.999128225Z"
+    created: "2026-12-29T13:33:23.072426649Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 99cb39d40093ce3fae2f60ef0d97249438c53cc51500ba8061be4a116cb68d17
@@ -751,7 +778,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.3.0
-    created: "2026-12-21T08:10:30.995577771Z"
+    created: "2026-12-29T13:33:23.069044378Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 5707b7274b243e3ada60ed9abb4184b1002fe428f3edc4e629d5ad6991fab70f
@@ -777,7 +804,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.2.0
-    created: "2026-12-21T08:10:30.993463508Z"
+    created: "2026-12-29T13:33:23.066908531Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: 1d82cf3a185ef45f68f9d7d42e966a0da45d49770ac62d8e442ce65da9931a17
@@ -803,7 +830,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.1.6
-    created: "2026-12-21T08:10:30.991639046Z"
+    created: "2026-12-29T13:33:23.06507532Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: c2219008f7d88ed13a5246d91e7c049e0a3832c3c92259e1212a741ca66addf5
@@ -829,7 +856,7 @@ entries:
       category: Database
     apiVersion: v2
     appVersion: 0.1.5
-    created: "2026-12-21T08:10:30.990982913Z"
+    created: "2026-12-29T13:33:23.064483303Z"
     description: Bloodraven MySQL operator - automated cross-DC MySQL replication
       and failover
     digest: ac9498a877e9e22d21846fad42c52a3b626dd5dfea706b6e738b1f1cd13b31d5
@@ -851,4 +878,4 @@ entries:
     urls:
     - https://raw.githubusercontent.com/ShipStream/bloodraven/gh-pages/charts/bloodraven-0.1.5.tgz
     version: 0.1.5
-generated: "2026-12-21T08:10:30.990105085Z"
+generated: "2026-12-29T13:33:23.063653536Z"
