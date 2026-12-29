@@ -106,7 +106,7 @@ type HandoffHooks struct {
 	AfterSourceRelease    func(source string)
 	LeaveSourceHeld       func(source string)
 	SourceClearsSettledAt func(source string) time.Time
-	Granting              func(ctx context.Context, site string, sess mysql.Session) error
+	Granting              func(ctx context.Context, site string, sess mysql.Session) (withdraw func(), err error)
 	ObservePromoted       func(site string, probe mysql.IdentityProbe, start, end time.Time)
 	WritableElsewhere     func(source string) string
 }
@@ -943,7 +943,9 @@ func (u *UpdateController) withHandoffHooks(opts HandoffOptions, source, candida
 		opts.SourceClearsSettledAt = func() time.Time { return h.SourceClearsSettledAt(source) }
 	}
 	if h.Granting != nil && opts.Granting == nil {
-		opts.Granting = func(ctx context.Context, sess mysql.Session) error { return h.Granting(ctx, candidate, sess) }
+		opts.Granting = func(ctx context.Context, sess mysql.Session) (func(), error) {
+			return h.Granting(ctx, candidate, sess)
+		}
 	}
 	if h.ObservePromoted != nil && opts.ObservePromoted == nil {
 		opts.ObservePromoted = func(probe mysql.IdentityProbe, start, end time.Time) { h.ObservePromoted(candidate, probe, start, end) }

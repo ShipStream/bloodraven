@@ -246,6 +246,13 @@ type trackedAttempt struct {
 	// acknowledged (or the restore read): persistAttemptFlag writes the
 	// flags to every store that holds the prepared marker with others.
 	flagStored map[AttemptStoreKind]attemptFlags
+	// flagUnknown are the stores a write of the prepared marker failed to
+	// with an outcome that is not known, since the last one they
+	// acknowledged: which flags they hold is not known either.
+	flagUnknown map[AttemptStoreKind]bool
+	// preparedInFlight counts, per store, the writes of the prepared marker
+	// that have not answered.
+	preparedInFlight map[AttemptStoreKind]int
 	// otherPod: the latest resolution read the candidate's site on another
 	// pod than the one the attempt's clears went to (Candidate.Hostname),
 	// which it found excluded (attemptCandidateExcluded). A landed attempt
@@ -306,11 +313,17 @@ func (a EmergencyAttempt) flags() attemptFlags {
 // t.mu.
 func (t *trackedAttempt) candidateEndStoredLocked() bool {
 	stored := false
+	for _, n := range t.preparedInFlight {
+		if n > 0 {
+			// It may land after the flagged copy, without the flag.
+			return false
+		}
+	}
 	for kind, phase := range t.durable {
 		if phase != AttemptPhasePrepared {
 			continue
 		}
-		if !t.flagStored[kind].candidateEnded {
+		if !t.flagStored[kind].candidateEnded || t.flagUnknown[kind] {
 			return false
 		}
 		stored = true
@@ -820,6 +833,7 @@ func (tm *TopologyManager) noteAttemptDurable(t *trackedAttempt, kind AttemptSto
 				t.flagStored = make(map[AttemptStoreKind]attemptFlags)
 			}
 			t.flagStored[kind] = a.flags()
+			delete(t.flagUnknown, kind)
 		}
 	}
 	t.mu.Unlock()
@@ -860,13 +874,18 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 		}
 		if tm.attemptIOInline() {
 			for _, kind := range attemptStoreKinds {
-				if err := store.WriteAttempt(wctx, kind, a); err != nil {
+				t.beginPreparedWrite(kind, a.Phase)
+				err := store.WriteAttempt(wctx, kind, a)
+				if err != nil {
 					fail(kind, err)
-					continue
+				} else {
+					tm.noteAttemptDurable(t, kind, a)
 				}
-				tm.noteAttemptDurable(t, kind, a)
-				finish(nil)
-				return
+				t.endPreparedWrite(kind, a.Phase)
+				if err == nil {
+					finish(nil)
+					return
+				}
 			}
 			finish(attemptWriteErrors(errs))
 			return
@@ -880,6 +899,7 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 		// Lease is released only once no write of this manager can be
 		// sent (joinWork).
 		write := func(kind AttemptStoreKind) {
+			t.beginPreparedWrite(kind, a.Phase)
 			tm.detachedWork.Add(1)
 			go func() {
 				defer tm.detachedWork.Done()
@@ -896,10 +916,12 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 				pending--
 				if r.err == nil {
 					tm.noteAttemptDurable(t, r.kind, a)
+					t.endPreparedWrite(r.kind, a.Phase)
 					finish(nil)
 					continue
 				}
 				fail(r.kind, r.err)
+				t.endPreparedWrite(r.kind, a.Phase)
 				if !fallback {
 					fallback = true
 					pending++
@@ -940,6 +962,35 @@ func attemptWriteRefused(err error) bool {
 		errors.Is(err, errAttemptStoreTerminating)
 }
 
+// beginPreparedWrite and endPreparedWrite count the writes of t's prepared
+// marker to kind that have not answered. No others are sent beside one
+// (persistAttemptFlag): which lands last is not known. The outcome is noted
+// before endPreparedWrite.
+func (t *trackedAttempt) beginPreparedWrite(kind AttemptStoreKind, phase AttemptPhase) {
+	if phase != AttemptPhasePrepared {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.beginPreparedWriteLocked(kind)
+}
+
+func (t *trackedAttempt) beginPreparedWriteLocked(kind AttemptStoreKind) {
+	if t.preparedInFlight == nil {
+		t.preparedInFlight = make(map[AttemptStoreKind]int)
+	}
+	t.preparedInFlight[kind]++
+}
+
+func (t *trackedAttempt) endPreparedWrite(kind AttemptStoreKind, phase AttemptPhase) {
+	if phase != AttemptPhasePrepared {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.preparedInFlight[kind]--
+}
+
 // noteAttemptWriteUnknown records that a write of t in phase to kind
 // failed with err: one whose outcome is unknown may hold the marker in
 // that phase (mayHold).
@@ -953,6 +1004,12 @@ func (tm *TopologyManager) noteAttemptWriteUnknown(t *trackedAttempt, kind Attem
 	}
 	if got, ok := t.mayHold[kind]; !ok || attemptPhaseRank(phase) > attemptPhaseRank(got) {
 		t.mayHold[kind] = phase
+	}
+	if phase == AttemptPhasePrepared {
+		if t.flagUnknown == nil {
+			t.flagUnknown = make(map[AttemptStoreKind]bool)
+		}
+		t.flagUnknown[kind] = true
 	}
 	t.mu.Unlock()
 }
@@ -1076,14 +1133,17 @@ func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAtt
 	ended := a.Candidate.Hostname != "" && h.stoppedLocked(a.Candidate.Site, a.Candidate.Hostname)
 	h.fence.mu.Unlock()
 	t.mu.Lock()
-	if t.ended || t.committed || t.retirePending != "" || t.a.Phase != AttemptPhasePrepared {
+	if t.ended || t.committed || t.retirePending != "" || t.a.Phase != AttemptPhasePrepared || t.deleting || t.retiringLocked() {
 		t.mu.Unlock()
 		return
 	}
 	want := attemptFlags{supersedable: t.supersedable, candidateEnded: ended}
 	var kinds []AttemptStoreKind
 	for _, kind := range attemptStoreKinds {
-		if (t.durable[kind] == AttemptPhasePrepared && t.flagStored[kind] != want) ||
+		if t.preparedInFlight[kind] > 0 {
+			continue // sent once that one has answered, by a later call
+		}
+		if (t.durable[kind] == AttemptPhasePrepared && (t.flagStored[kind] != want || t.flagUnknown[kind])) ||
 			(want.candidateEnded && t.mayHold[kind] == AttemptPhasePrepared && t.durable[kind] != AttemptPhasePrepared) {
 			kinds = append(kinds, kind)
 		}
@@ -1094,10 +1154,15 @@ func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAtt
 	}
 	t.a.Supersedable, t.a.CandidateEnded = want.supersedable, want.candidateEnded
 	a = t.a
-	t.mu.Unlock()
-	store := tm.attempt.store
+	// Registered under the lock the check was made under: a retired write or a
+	// removal that starts now waits for these.
 	t.writes.Add(1)
 	t.phaseWrites.Add(1)
+	for _, kind := range kinds {
+		t.beginPreparedWriteLocked(kind)
+	}
+	t.mu.Unlock()
+	store := tm.attempt.store
 	run := func() {
 		defer t.writes.Done()
 		defer t.phaseWrites.Done()
@@ -1108,9 +1173,10 @@ func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAtt
 				tm.noteAttemptWriteUnknown(t, kind, a.Phase, err)
 				tm.logger.Warn("emergency promotion attempt: the marker's supersedable flag not stored; retried after the next resolution",
 					"attempt", a.ID, "store", string(kind), "supersedable", a.Supersedable, "candidateEnded", a.CandidateEnded, "error", err)
-				continue
+			} else {
+				tm.noteAttemptDurable(t, kind, a)
 			}
-			tm.noteAttemptDurable(t, kind, a)
+			t.endPreparedWrite(kind, a.Phase)
 		}
 	}
 	if tm.attemptIOInline() {
@@ -1121,6 +1187,20 @@ func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAtt
 			defer tm.detachedWork.Done()
 			run()
 		}()
+	}
+}
+
+// retiringLocked reports whether a retired write of t is under way. Callers
+// hold t.mu.
+func (t *trackedAttempt) retiringLocked() bool {
+	if t.retireW == nil {
+		return false
+	}
+	select {
+	case <-t.retireW.done:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -1876,11 +1956,13 @@ func (tm *TopologyManager) RestoreAttempts(ctx context.Context) error {
 // their candidates' pods having ended.
 func (tm *TopologyManager) restoreAttemptCandidateEnds(restored map[string]*trackedAttempt, now time.Time) {
 	h := tm.fenceHolder()
-	h.fence.mu.Lock()
-	defer h.fence.mu.Unlock()
 	for _, t := range restored {
-		if c := t.a.Candidate; t.a.Phase == AttemptPhasePrepared && t.a.CandidateEnded && c.Hostname != "" {
+		// Tracked already, so others write its flags.
+		a, _, _, _ := t.snapshot()
+		if c := a.Candidate; a.Phase == AttemptPhasePrepared && a.CandidateEnded && c.Hostname != "" {
+			h.fence.mu.Lock()
 			h.noteEndedLocked(c.Site, c.Hostname, endedTerminated, now)
+			h.fence.mu.Unlock()
 		}
 	}
 }

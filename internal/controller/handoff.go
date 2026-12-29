@@ -111,8 +111,9 @@ type HandoffOptions struct {
 	SourceClearsSettledAt func() time.Time
 	// Granting is asked right before the candidate's clears, on the session
 	// they run on: another pod of the candidate's site that may hold writes
-	// refuses them (TopologyManager.targetPodGate).
-	Granting func(ctx context.Context, sess mysql.Session) error
+	// refuses them (TopologyManager.targetPodGate). withdraw is called when
+	// read_only was not cleared after all.
+	Granting func(ctx context.Context, sess mysql.Session) (withdraw func(), err error)
 	// ObservePromoted receives the identity of the pod the promotion made
 	// writable, read on the promotion's own connection (V8).
 	ObservePromoted func(probe mysql.IdentityProbe, start, end time.Time)

@@ -227,6 +227,12 @@ type podContact struct {
 	grantedAt time.Time
 }
 
+// sawLive reports whether anything said that the pod's mysqld runs, or gave it
+// writes: more than a fence failure restored from status.
+func (p *podContact) sawLive() bool {
+	return p != nil && (!p.liveAt.IsZero() || !p.grantedAt.IsZero() || !p.runningAt.IsZero())
+}
+
 // observe records a fence observation of the pod.
 func (p *podContact) observe(obs fenceObservation) {
 	if obs.seen.After(p.heard) {
@@ -402,10 +408,10 @@ type fenceGate struct {
 	writer     lastWriter
 	ended      map[podKey]podEnded
 	writerWake bool
-	// unrecorded are, by site, the pods a planned failover or a maintenance
+	// unrecorded is, by site, the pod a planned failover or a maintenance
 	// handoff sent its clears to, until its promotion is recorded there or
 	// they are excluded (noteUnrecordedGrantLocked).
-	unrecorded map[string][]string
+	unrecorded map[string]unrecordedGrant
 	// sqlIdentified are the sites whose server said which pod it runs in.
 	sqlIdentified map[string]bool
 	// pods holds each site's pods by name. Pods not heard of within the
@@ -1054,7 +1060,7 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 	}
 	tm.settleTerminalPodsLocked(req.Listed, at)
 	if (unnamed && tm.fence.sqlIdentified[answerActive]) ||
-		(activePod != "" && (tm.endedLocked(answerActive, activePod) || tm.fence.writer.mayBeStoredEnded(answerActive, activePod))) {
+		(activePod != "" && (tm.endedLocked(answerActive, activePod) || tm.fence.writer.mayBeStoredWithout(answerActive, activePod))) {
 		answerActive, activePod = "", ""
 	}
 	answer := sidecar.ActiveSiteAnswer{
@@ -1743,9 +1749,12 @@ func (tm *TopologyManager) attemptCandidatePodsProvenLocked(m *demotionMember, l
 
 // attemptCandidatePods returns, by candidate site, the pods the sessions of
 // the attempts whose outcome is unproven ran in, and which of them their
-// markers hold as ended. "" is a pod its attempt could not name.
-func (tm *TopologyManager) attemptCandidatePods() (pods map[string][]string, stored map[podKey]bool) {
+// markers hold as ended. "" is a pod its attempt could not name. unread says
+// that the markers were not read, and seq orders the views: all of it is one
+// view of the attempts, taken under tm.mu.
+func (tm *TopologyManager) attemptCandidatePods() (pods map[string][]string, stored map[podKey]bool, unread bool, seq uint64) {
 	tm.mu.RLock()
+	seq, unread = tm.attemptPodsReads.Add(1), tm.attempt.restoreErr != nil
 	ts := make([]*trackedAttempt, 0, len(tm.attempt.tracked))
 	for _, t := range tm.attempt.tracked {
 		ts = append(ts, t)
@@ -1770,18 +1779,14 @@ func (tm *TopologyManager) attemptCandidatePods() (pods map[string][]string, sto
 		}
 		stored[k] = endedStored
 	}
-	return pods, stored
+	return pods, stored, unread, seq
 }
 
 // refreshAttemptCandidatePods gives the gate the pods of the unresolved
 // attempts (tm.mu is never taken under fence.mu). Requests and polls refresh
 // them side by side: a view does not replace one that was read later.
 func (tm *TopologyManager) refreshAttemptCandidatePods() {
-	seq := tm.attemptPodsReads.Add(1)
-	pods, stored := tm.attemptCandidatePods()
-	tm.mu.RLock()
-	unread := tm.attempt.restoreErr != nil
-	tm.mu.RUnlock()
+	pods, stored, unread, seq := tm.attemptCandidatePods()
 	tm.fence.mu.Lock()
 	if seq > tm.fence.attemptPodsSeq {
 		tm.fence.attemptsUnread = unread
@@ -2127,7 +2132,8 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 	// (sessionsEnded): a time bound assumed a sidecar that ends the
 	// session, and the operator has since read it alive, so a clear the
 	// server evaluated in time may still install.
-	if m.proof != nil && tm.fence.attemptCandidates[site] && tm.fence.attemptSessionListed[site] && !m.proof.sessionsEnded {
+	if m.proof != nil && tm.fence.attemptCandidates[site] && tm.fence.attemptSessionListed[site] && !m.proof.sessionsEnded &&
+		!tm.attemptPodsStoppedLocked(site) {
 		tm.logger.Warn("emergency failover: the attempt candidate's session is listed after KILL; its latched fence proof is dropped",
 			"oldPrimary", site, "proof", m.proof.reason)
 		m.proof, m.provenAt = nil, time.Time{}
@@ -3365,6 +3371,32 @@ func (tm *TopologyManager) peerPodsNotWritableLocked(site, readPod string, now t
 	return len(writable) == 0, writable
 }
 
+// otherGrantOutstanding reports that a planned failover or a handoff sent its
+// clears to another pod of site than pod, which reads read-only now, and that
+// the other one may still hold the writes (fenceGate.unrecorded). No other
+// site is granted any then.
+func (tm *TopologyManager) otherGrantOutstanding(site, pod string) error {
+	h := tm.fenceHolder()
+	now := h.clock.Now()
+	h.fence.mu.Lock()
+	defer h.fence.mu.Unlock()
+	name, ok := h.unrecordedGrantLocked(site, now)
+	if !ok || (name != "" && name == pod) {
+		return nil
+	}
+	if name == "" {
+		// Its pod was not named: it is the one read now, unless another was
+		// heard that may still run.
+		for other := range h.fence.pods[site] {
+			if other != pod && !h.podOutLocked(site, other, now) {
+				return fmt.Errorf("a promotion of site %s was not confirmed, and pod %s of it is not proven stopped or out of its lease", site, other)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("pod %s of site %s was made writable by a promotion that was not confirmed, and is not proven stopped or out of its lease", name, site)
+}
+
 // readSessionGTIDSnapshot is readSiteGTIDSnapshot on a pinned session.
 func readSessionGTIDSnapshot(ctx context.Context, sess mysql.Session) (mysql.GTIDSnapshot, bool, error) {
 	snap, err := sess.ReadGTIDSnapshot(ctx)
@@ -3423,6 +3455,9 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 		tm.fence.mu.Unlock()
 		if !ok {
 			return false, "", false, fmt.Errorf("pods %s of the site answer writable", strings.Join(writable, ", ")), nil
+		}
+		if err := tm.otherGrantOutstanding(s.name, pod); err != nil {
+			return false, "", false, err, nil
 		}
 	}
 	gerr = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {

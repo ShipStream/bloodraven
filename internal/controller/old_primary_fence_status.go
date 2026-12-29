@@ -393,15 +393,19 @@ func (tm *TopologyManager) noteLastPrimaryLocked() {
 // adopted says that another manager of this process recorded the promotion.
 // Callers hold tm.mu.
 func (tm *TopologyManager) notePromotedPrimaryLocked(p pendingPromotionRecord, adopted bool) {
-	event, now := p.event, tm.clock.Now()
+	event, now, at := p.event, tm.clock.Now(), p.grantedAt
+	if at.IsZero() {
+		at = tm.clock.Now()
+		if adopted {
+			at = p.at
+		}
+	}
 	tm.fence.mu.Lock()
 	switch {
 	case p.writerPod != "":
 		tm.landedWriterLocked(p.target, p.writerPod, event, now)
-	case adopted:
-		tm.adoptWriterLocked(p.target, p.targetPod, event, p.at, now)
 	default:
-		tm.grantWriterLocked(p.target, p.targetPod, event, now)
+		tm.grantWriterLocked(p.target, p.targetPod, event, at)
 	}
 	tm.fence.mu.Unlock()
 	if p.targetPod == "" {

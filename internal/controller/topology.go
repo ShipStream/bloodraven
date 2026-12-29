@@ -2161,10 +2161,13 @@ func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt
 	tm.promotionEndedWritePause = fencedSource != ""
 	recorded := pendingPromotionRecord{target: target, at: installAt, fencedSource: fencedSource, writerPod: writerPod}
 	if t := tm.getSite(target); t != nil {
+		pod, at := tm.unrecordedGrantOf(target, fencedSource != "")
 		if t.writablePod == "" {
-			t.writablePod = tm.unrecordedGrantPod(target)
+			t.writablePod = pod
 		}
-		recorded.targetPod = t.writablePod
+		if recorded.targetPod = t.writablePod; pod == t.writablePod {
+			recorded.grantedAt = at
+		}
 	}
 	// A promotion observed by this process supersedes restored state even if
 	// the wall clock moved backward. Thereafter, only advance the anti-flap
@@ -2219,6 +2222,10 @@ func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt
 	tm.lastRecordedPromotion = recorded
 	tm.notePromotedPrimaryLocked(recorded, false)
 	tm.mu.Unlock()
+	if fencedSource == "" {
+		// Every other site was proven fenced for it (possibleOldPrimaries).
+		tm.forgetOtherUnrecordedGrants(target)
+	}
 	// A promotion recorded on a retired manager (an ordered update's
 	// handoff that outlived a spec edit) is pending on the manager that
 	// holds its fence gate and polls now, too: that manager's answers name
@@ -2269,6 +2276,10 @@ type pendingPromotionRecord struct {
 	// targetPod is the target's pod the record kept (writablePod): the one
 	// the promotion's confirmation read named, or "" (V8).
 	targetPod string
+	// grantedAt is when the promotion sent its clears to targetPod, zero when
+	// that was not noted (unrecordedGrantOf): what was heard of the pod
+	// since is later than its grant.
+	grantedAt time.Time
 	// writerPod is the target's pod the promotion's writes went to when it
 	// was replaced and excluded before the promotion was recorded
 	// (recordPromotionBy), "" otherwise.
@@ -8711,6 +8722,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	if confirmed.identified {
 		tm.notePromotedPod(target, confirmed.probe, true, confirmStart, tm.clock.Now())
 	}
+	tm.forgetOtherUnrecordedGrants(target)
 	tm.mu.Lock()
 	tm.reassertConfirmed = target
 	tm.mu.Unlock()

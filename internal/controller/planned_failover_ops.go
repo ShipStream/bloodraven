@@ -2018,6 +2018,14 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 		res.Outcome = v1beta1.PlannedFailoverOutcomeRolledBack
 		return res, nil
 	}
+	if err := tm.targetGrantSettled(ctx, tgt); err != nil {
+		// The target was fenced above, on a pod the run's clears did not go
+		// to: retried until rollbackDeadline, and the source stays fenced
+		// then.
+		tm.logger.Warn("planned failover: rollback waits before it unfences the source",
+			"runId", ref.RunID, "site", ref.Source, "reason", err)
+		return res, nil
+	}
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
 		return RollbackResult{}, err
 	}
@@ -2055,6 +2063,7 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	}); err != nil || ro {
 		return res, nil
 	}
+	tm.forgetOtherUnrecordedGrants(ref.Source)
 	res.Outcome, res.Unfenced = v1beta1.PlannedFailoverOutcomeRolledBack, true
 	return res, nil
 }
@@ -2652,6 +2661,13 @@ func (tm *TopologyManager) promotePlannedRun(ctx context.Context, p *runnerPlann
 			gateWarnings, gateGtid = w, gtid
 			return err
 		},
+		granting: func(gateCtx context.Context, sess mysql.Session) (func(), error) {
+			withdraw, err := tm.targetPodGate(gateCtx, ref.Target, sess)
+			if err != nil {
+				return nil, fmt.Errorf("planned failover: the target %w", err)
+			}
+			return withdraw, nil
+		},
 		// The claim and the leader are re-checked immediately before
 		// every statement, including the SRO clear right after the
 		// gate's probes (§3.3): a pass that lost either while it waited
@@ -2926,10 +2942,6 @@ func (tm *TopologyManager) plannedPreWriteGate(ctx context.Context, p *runnerPla
 	}
 	if len(v.unreadableReaders) > 0 {
 		warnings = append(warnings, v1beta1.PlannedFailoverWarningUnreachablePeers)
-	}
-	// 5. The target's pod.
-	if err := tm.targetPodGate(ctx, ref.Target, sess); err != nil {
-		return nil, "", fmt.Errorf("planned failover: the target %w", err)
 	}
 	return warnings, live.gtidRaw, nil
 }

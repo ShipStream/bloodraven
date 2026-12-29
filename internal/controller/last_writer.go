@@ -52,7 +52,7 @@ import (
 // and a maintenance handoff note the pod they are about to send their clears
 // to (targetPodGate, fenceGate.unrecorded): when the promotion is never
 // confirmed, that pod is excluded like an entry before another pod of its site
-// gets writes.
+// gets writes, and before another site does.
 
 // podKey names a pod of a site.
 type podKey struct{ site, pod string }
@@ -381,11 +381,10 @@ func (tm *TopologyManager) expireWritersLocked(now time.Time) {
 	if !tm.fenceGateEnabled() {
 		return
 	}
-	for site := range tm.fence.unrecorded {
-		if left := tm.unrecordedGrantsLocked(site, now); len(left) > 0 {
-			tm.fence.unrecorded[site] = left
-		} else {
-			delete(tm.fence.unrecorded, site)
+	for site, g := range tm.fence.unrecorded {
+		if _, may := tm.unrecordedGrantLocked(site, now); !may {
+			g.out = true
+			tm.fence.unrecorded[site] = g
 		}
 	}
 	if w.site == "" {
@@ -422,6 +421,10 @@ func (tm *TopologyManager) endAcknowledgedLocked(site, pod string) bool {
 	}
 	if tm.fence.attemptsUnread {
 		// Whether it is the candidate of an attempt is not known.
+		return false
+	}
+	if g, ok := tm.fence.unrecorded[site]; ok && g.pod == pod {
+		// Its promotion is about to be recorded, with the pod's end.
 		return false
 	}
 	return !slices.Contains(tm.fence.attemptCandidatePods[site], pod) || tm.fence.attemptEndedStored[podKey{site, pod}]
@@ -473,37 +476,65 @@ func valueSaysEnded(raw, site, pod string) bool {
 	return err == nil && j.ended(site, pod)
 }
 
-// unrecordedGrantsLocked returns the pods of site that a promotion sent its
-// clears to and never recorded, and that may still hold writes. Callers hold
-// tm.fence.mu.
-func (tm *TopologyManager) unrecordedGrantsLocked(site string, now time.Time) []string {
-	return slices.DeleteFunc(slices.Clone(tm.fence.unrecorded[site]), func(name string) bool {
-		if name != "" {
-			return tm.podOutLocked(site, name, now)
-		}
-		if ok, _, _ := tm.ghostFreeLocked(site, now, now); !ok {
-			return false
-		}
-		for other := range tm.fence.pods[site] {
-			if !tm.podOutLocked(site, other, now) {
-				return false
-			}
-		}
-		return true
-	})
+// unrecordedGrant is the pod a planned failover or a maintenance handoff sent
+// its clears to ("" when it could not be named), and when. out says that the
+// pod was excluded since: it holds no writes, and the grant is kept for the
+// record of its promotion only.
+type unrecordedGrant struct {
+	pod string
+	at  time.Time
+	out bool
 }
 
-// unrecordedGrantPod is the pod a promotion of site that is recorded now sent
-// its clears to, "" when that is not known. While such a pod may hold writes no
-// other one of the site is granted any, so the promotion is that pod's.
-func (tm *TopologyManager) unrecordedGrantPod(site string) string {
+// unrecordedGrantLocked returns the pod of site that a promotion sent its
+// clears to and never recorded, and whether there is one that may still hold
+// writes. Callers hold tm.fence.mu.
+func (tm *TopologyManager) unrecordedGrantLocked(site string, now time.Time) (pod string, may bool) {
+	g, ok := tm.fence.unrecorded[site]
+	if !ok || g.out {
+		return "", false
+	}
+	if g.pod != "" {
+		return g.pod, !tm.podOutLocked(site, g.pod, now)
+	}
+	if ok, _, _ := tm.ghostFreeLocked(site, now, now); !ok {
+		return "", true
+	}
+	for other := range tm.fence.pods[site] {
+		if !tm.podOutLocked(site, other, now) {
+			return "", true
+		}
+	}
+	return "", false
+}
+
+// unrecordedGrantSitesLocked are the sites with such a pod, in name order.
+// Callers hold tm.fence.mu.
+func (tm *TopologyManager) unrecordedGrantSitesLocked(now time.Time) []string {
+	var sites []string
+	for site := range tm.fence.unrecorded {
+		if _, may := tm.unrecordedGrantLocked(site, now); may {
+			sites = append(sites, site)
+		}
+	}
+	sort.Strings(sites)
+	return sites
+}
+
+// unrecordedGrantOf is the pod a promotion of site that is recorded now sent
+// its clears to, and when, "" when that is not known. While such a pod may hold
+// writes no other one of the site is granted any, so the promotion is that
+// pod's. own says that the promotion is the one that noted the grant (a planned
+// failover or a handoff): then it is so although the pod stopped since.
+func (tm *TopologyManager) unrecordedGrantOf(site string, own bool) (pod string, at time.Time) {
 	h := tm.fenceHolder()
 	h.fence.mu.Lock()
 	defer h.fence.mu.Unlock()
-	if pods := h.unrecordedGrantsLocked(site, h.clock.Now()); len(pods) == 1 {
-		return pods[0]
+	g := h.fence.unrecorded[site]
+	if _, may := h.unrecordedGrantLocked(site, h.clock.Now()); !may && !own {
+		return "", time.Time{}
 	}
-	return ""
+	return g.pod, g.at
 }
 
 // noteUnrecordedGrantLocked notes that a promotion is about to send its
@@ -512,30 +543,43 @@ func (tm *TopologyManager) unrecordedGrantPod(site string) string {
 // (grantWriterLocked) and ends the note. Callers hold tm.fence.mu.
 func (tm *TopologyManager) noteUnrecordedGrantLocked(site, pod string, now time.Time) {
 	if tm.fence.unrecorded == nil {
-		tm.fence.unrecorded = make(map[string][]string)
+		tm.fence.unrecorded = make(map[string]unrecordedGrant)
 	}
-	tm.fence.unrecorded[site] = []string{pod}
+	tm.fence.unrecorded[site] = unrecordedGrant{pod: pod, at: now}
 	tm.noteGrantContactLocked(site, pod, now)
 }
 
-// noteGrantContactLocked notes a grant of writes to pod of site: it may renew
-// its lease from now, and an end it reported before is no end of it. Callers
-// hold tm.fence.mu.
-func (tm *TopologyManager) noteGrantContactLocked(site, pod string, now time.Time) {
+// forgetOtherUnrecordedGrants ends the notes of every site but granted, which
+// was given the writes after each of their pods was excluded or read fenced.
+func (tm *TopologyManager) forgetOtherUnrecordedGrants(granted string) {
+	h := tm.fenceHolder()
+	h.fence.mu.Lock()
+	defer h.fence.mu.Unlock()
+	maps.DeleteFunc(h.fence.unrecorded, func(site string, _ unrecordedGrant) bool { return site != granted })
+}
+
+// noteGrantContactLocked notes a grant of writes to pod of site at the time
+// at: it may renew its lease from then, and an end from before it is no end of
+// the pod. Callers hold tm.fence.mu.
+func (tm *TopologyManager) noteGrantContactLocked(site, pod string, at time.Time) {
 	if pod == "" {
 		if tm.fence.unaddressedAt == nil {
 			tm.fence.unaddressedAt = make(map[string]time.Time)
 		}
-		if now.After(tm.fence.unaddressedAt[site]) {
-			tm.fence.unaddressedAt[site] = now
+		if at.After(tm.fence.unaddressedAt[site]) {
+			tm.fence.unaddressedAt[site] = at
 		}
 		return
 	}
-	tm.voidEndedLocked(site, pod, "it was granted writes")
-	if p := tm.podLocked(site, pod, now); p != nil {
-		p.grantedAt = now
-		if now.After(p.heard) {
-			p.heard = now
+	if e, ok := tm.fence.ended[podKey{site, pod}]; ok && !e.at.After(at) {
+		tm.voidEndedLocked(site, pod, "it was granted writes")
+	}
+	if p := tm.podLocked(site, pod, at); p != nil {
+		if at.After(p.grantedAt) {
+			p.grantedAt = at
+		}
+		if at.After(p.heard) {
+			p.heard = at
 		}
 	}
 }
@@ -544,17 +588,20 @@ func (tm *TopologyManager) noteGrantContactLocked(site, pod string, now time.Tim
 // handoff back while another pod of its target may be writable: one the
 // group observed as its primary since, or one an earlier promotion sent its
 // clears to that was not confirmed. sess is the session the clears run on.
-func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess mysql.Session) error {
+// Admitted, the pod is noted (noteUnrecordedGrantLocked); withdraw takes the
+// note back when read_only was not cleared after all.
+func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess mysql.Session) (withdraw func(), err error) {
+	withdraw = func() {}
 	if !tm.fenceGateEnabled() {
-		return nil
+		return withdraw, nil
 	}
 	start := tm.clock.Now()
 	id, err := probeSessionIdentity(ctx, sess)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !id.identified {
-		return nil
+		return withdraw, nil
 	}
 	now := tm.clock.Now()
 	pod := tm.observeSQL(site, id.probe, start, now)
@@ -562,11 +609,58 @@ func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess 
 	h.fence.mu.Lock()
 	defer h.fence.mu.Unlock()
 	if v := h.writersExcludedLocked(site, pod, "", "", now); !v.ok {
-		return fmt.Errorf("%q answers from pod %q, and %s, which may be writable, is not proven stopped or out of its lease",
+		return nil, fmt.Errorf("%q answers from pod %q, and %s, which may be writable, is not proven stopped or out of its lease",
 			site, pod, strings.Join(writerOpenText(v.open), ", "))
 	}
+	prev, had := h.fence.unrecorded[site]
 	h.noteUnrecordedGrantLocked(site, pod, now)
-	return nil
+	return func() {
+		h := tm.fenceHolder()
+		h.fence.mu.Lock()
+		defer h.fence.mu.Unlock()
+		if g, ok := h.fence.unrecorded[site]; !ok || g.pod != pod || !g.at.Equal(now) {
+			return
+		}
+		if had {
+			h.fence.unrecorded[site] = prev
+		} else {
+			delete(h.fence.unrecorded, site)
+		}
+	}, nil
+}
+
+// targetGrantSettled reports, before a rolled-back planned failover gives the
+// source its writes back, that no pod of the target its clears went to may
+// still hold them: the target answers read-only from that pod, or the pod is
+// excluded.
+func (tm *TopologyManager) targetGrantSettled(ctx context.Context, tgt *siteTracker) error {
+	h := tm.fenceHolder()
+	h.fence.mu.Lock()
+	_, may := h.unrecordedGrantLocked(tgt.name, h.clock.Now())
+	h.fence.mu.Unlock()
+	if !may {
+		return nil
+	}
+	var sess mysql.Session
+	if err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
+		var err error
+		sess, err = tgt.mysql.PinSession(c)
+		return err
+	}); err != nil {
+		return err
+	}
+	defer func() { _ = sess.Close() }()
+	start := tm.clock.Now()
+	id, err := probeSessionIdentity(ctx, sess)
+	switch {
+	case err != nil:
+		return err
+	case !id.probe.ReadOnly:
+		return fmt.Errorf("site %s answers writable", tgt.name)
+	case !id.identified:
+		return nil
+	}
+	return tm.otherGrantOutstanding(tgt.name, h.observeSQL(tgt.name, id.probe, start, tm.clock.Now()))
 }
 
 // writerView is the writer set a decision reads: the gate's, or the last
@@ -601,10 +695,8 @@ func (tm *TopologyManager) writersExcludedLocked(site, p string, lastSite, lastP
 		pods = nil
 	}
 	pods = slices.Clone(pods)
-	for _, name := range tm.unrecordedGrantsLocked(site, now) {
-		if !slices.Contains(pods, name) {
-			pods = append(pods, name)
-		}
+	if name, may := tm.unrecordedGrantLocked(site, now); may && !slices.Contains(pods, name) {
+		pods = append(pods, name)
 	}
 	if len(pods) == 0 {
 		return writerVerdict{ok: true}
@@ -698,9 +790,8 @@ func (tm *TopologyManager) writersEndedLocked(site, p string) bool {
 			return false
 		}
 	}
-	return !slices.ContainsFunc(tm.fence.unrecorded[site], func(name string) bool {
-		return (name == "" || name != p) && !tm.endedLocked(site, name)
-	})
+	g, ok := tm.fence.unrecorded[site]
+	return !ok || g.out || (g.pod != "" && (g.pod == p || tm.endedLocked(site, g.pod)))
 }
 
 // writerOpenText names the open entries for a log line or an Event.
@@ -717,9 +808,10 @@ func writerOpenText(open []string) []string {
 }
 
 // grantWriterLocked makes pod of site the only entry of the writer set: it
-// was granted writes, after every other entry was excluded. A grant is a
-// contact: the pod may renew its lease from now. Callers hold tm.fence.mu.
-func (tm *TopologyManager) grantWriterLocked(site, pod string, event FailoverRecord, now time.Time) {
+// was granted writes at the time at, after every other entry was excluded. A
+// grant is a contact: the pod may renew its lease from then. What was heard of
+// the pod since stands, its end included. Callers hold tm.fence.mu.
+func (tm *TopologyManager) grantWriterLocked(site, pod string, event FailoverRecord, at time.Time) {
 	w := &tm.fence.writer
 	if w.site == site {
 		for _, name := range w.pods {
@@ -733,34 +825,7 @@ func (tm *TopologyManager) grantWriterLocked(site, pod string, event FailoverRec
 	w.site, w.pods, w.aheadBy = site, []string{pod}, ""
 	w.advanceEvent(event)
 	delete(tm.fence.unrecorded, site)
-	tm.noteGrantContactLocked(site, pod, now)
-}
-
-// adoptWriterLocked takes over the grant a promotion made at the time at, as
-// another manager of this process recorded it: grantWriterLocked, unless the
-// set names the pod already. Then what is known of the pod since at stands,
-// its end included. Callers hold tm.fence.mu.
-func (tm *TopologyManager) adoptWriterLocked(site, pod string, event FailoverRecord, at, now time.Time) {
-	w := &tm.fence.writer
-	if w.site != site || !slices.Contains(w.pods, pod) {
-		tm.grantWriterLocked(site, pod, event, now)
-		return
-	}
-	w.advanceEvent(event)
-	if e, ok := tm.fence.ended[podKey{site, pod}]; ok && e.at.Before(at) {
-		tm.voidEndedLocked(site, pod, "it was granted writes")
-	}
-	if pod == "" {
-		return
-	}
-	if p := tm.podLocked(site, pod, now); p != nil {
-		if at.After(p.grantedAt) {
-			p.grantedAt = at
-		}
-		if at.After(p.heard) {
-			p.heard = at
-		}
-	}
+	tm.noteGrantContactLocked(site, pod, at)
 }
 
 // landedWriterLocked makes pod of site the only entry after a promotion that
@@ -788,15 +853,13 @@ func (tm *TopologyManager) observeWriterLocked(site, pod string, event FailoverR
 	w := &tm.fence.writer
 	w.aheadBy = ""
 	w.advanceEvent(event)
-	unrecorded := tm.unrecordedGrantsLocked(site, now)
+	unrecorded, _ := tm.unrecordedGrantLocked(site, now)
 	delete(tm.fence.unrecorded, site)
 	if w.site != site {
 		w.site, w.pods, w.excluded = site, []string{pod}, nil
 	}
-	for _, name := range unrecorded {
-		if name != "" && !slices.Contains(w.pods, name) {
-			w.pods = append(slices.Clone(w.pods), name)
-		}
+	if unrecorded != "" && !slices.Contains(w.pods, unrecorded) {
+		w.pods = append(slices.Clone(w.pods), unrecorded)
 	}
 	if pod == "" {
 		return
@@ -1120,7 +1183,8 @@ func (tm *TopologyManager) writerAhead(ctx context.Context, site, pod, podCheck 
 	h.mu.RUnlock()
 	now := h.clock.Now()
 	h.fence.mu.Lock()
-	prev, prevUnrecorded := h.fence.writer, h.fence.unrecorded[site]
+	prev := h.fence.writer
+	prevGrant, hadGrant := h.fence.unrecorded[site]
 	prevEnd, hadEnd := h.fence.ended[podKey{site, pod}]
 	var prevGranted, prevHeard time.Time
 	if c := h.fence.pods[site][pod]; c != nil {
@@ -1152,8 +1216,8 @@ func (tm *TopologyManager) writerAhead(ctx context.Context, site, pod, podCheck 
 	if w := &h.fence.writer; w.site == site && slices.Equal(w.pods, []string{pod}) {
 		w.site, w.pods, w.excluded, w.event = prev.site, prev.pods, prev.excluded, prev.event
 		w.mustStore, w.aheadBy = prev.mustStore, prev.aheadBy
-		if len(prevUnrecorded) > 0 {
-			h.fence.unrecorded[site] = prevUnrecorded
+		if hadGrant {
+			h.fence.unrecorded[site] = prevGrant
 		}
 		if c := h.fence.pods[site][pod]; c != nil && c.grantedAt.Equal(now) {
 			// Nothing was granted, so the pod was not heard by it either.
@@ -1271,15 +1335,15 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 // takeWriterLocked is takeFenceGate's hand-over of the writer set. What the
 // successor restored from the group stands when the predecessor's writes were
 // refused as another process's; the predecessor's pods of that site join it.
-// Otherwise an end the predecessor no longer held of a pod it knew, although
-// the group still says so, is gone: the pod was heard again. Of a pod it did
-// not know (the candidate of an attempt it could not read) the group's word
-// stands. Callers hold both gates' mu, before the pods are handed over.
+// Otherwise an end the predecessor no longer held of a pod it saw running or
+// granted writes, although the group still says so, is gone: the pod was heard
+// again. Of any other pod (the candidate of an attempt it could not read, known
+// to it by no more than a fence failure in status) the group's word stands. Callers hold both gates' mu, before the pods are handed over.
 func (tm *TopologyManager) takeWriterLocked(prev *TopologyManager) {
 	g, p := &tm.fence, &prev.fence
 	if p.writer.site != "" && !p.writer.foreign {
 		maps.DeleteFunc(g.ended, func(k podKey, _ podEnded) bool {
-			return p.pods[k.site][k.pod] != nil || (k.site == p.writer.site && slices.Contains(p.writer.pods, k.pod))
+			return p.pods[k.site][k.pod].sawLive() || (k.site == p.writer.site && slices.Contains(p.writer.pods, k.pod))
 		})
 	}
 	g.unrecorded, p.unrecorded = p.unrecorded, nil

@@ -806,7 +806,7 @@ type promoteHooks struct {
 	flush func(send func())
 	// granting, when set, is asked right before the clears, after gate, with
 	// the session they run on (HandoffOptions.Granting).
-	granting func(ctx context.Context, sess mysql.Session) error
+	granting func(ctx context.Context, sess mysql.Session) (withdraw func(), err error)
 	// confirmed, when set, receives the pod of the server the clears made
 	// writable: read on sess right after them (V8), so it names the pod
 	// the promotion reached, never one an earlier observation left. A read
@@ -918,12 +918,16 @@ func (f *FailoverController) promoteVerifiedFrom(ctx context.Context, sess mysql
 			return "", reached, err
 		}
 	}
+	withdraw := func() {}
 	if h.granting != nil {
-		if err := h.granting(ctx, sess); err != nil {
+		w, err := h.granting(ctx, sess)
+		if err != nil {
 			return "", reached, err
 		}
+		withdraw = w
 	}
 	if err := h.send(ctx, promoteMemoSROClearSent, func(c context.Context) error { return sess.SetSuperReadOnly(c, false) }); err != nil {
+		withdraw()
 		return "", reached, err
 	}
 	if err := h.send(ctx, promoteMemoROClearSent, func(c context.Context) error { return sess.SetReadOnly(c, false) }); err != nil {
