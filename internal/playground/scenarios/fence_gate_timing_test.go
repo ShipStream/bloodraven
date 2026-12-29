@@ -11,18 +11,18 @@ import (
 
 func TestColdFailoverBound(t *testing.T) {
 	twoSites := &v1beta1.MysqlFailoverGroup{Spec: v1beta1.MysqlFailoverGroupSpec{Sites: []v1beta1.SiteSpec{{Name: "iad"}, {Name: "pdx"}}}}
-	// plans/final.md §7: rtt 2s + TTL 38s + I 5s + B 5s + s 3s, then the
+	// plans/final.md §7: rtt 2s + TTL 38s + I 5s + C 6s + B 5s + s 3s, then the
 	// 30s drain and 10s of slack.
-	if got := coldFailoverBound(fenceGateTiming(twoSites)); got != 93*time.Second {
-		t.Fatalf("cold bound with the defaults and two sites = %s, want 93s", got)
+	if got := coldFailoverBound(fenceGateTiming(twoSites)); got != 99*time.Second {
+		t.Fatalf("cold bound with the defaults and two sites = %s, want 99s", got)
 	}
 
 	// A third site adds a peer to every sidecar's request phase, which
 	// lengthens the attestation TTL by two request timeouts.
 	threeSites := twoSites.DeepCopy()
 	threeSites.Spec.Sites = append(threeSites.Spec.Sites, v1beta1.SiteSpec{Name: "ord"})
-	if got := coldFailoverBound(fenceGateTiming(threeSites)); got != 97*time.Second {
-		t.Fatalf("cold bound with the defaults and three sites = %s, want 97s", got)
+	if got := coldFailoverBound(fenceGateTiming(threeSites)); got != 103*time.Second {
+		t.Fatalf("cold bound with the defaults and three sites = %s, want 103s", got)
 	}
 
 	// The durable ceiling raises it: a sidecar may still run a longer lease

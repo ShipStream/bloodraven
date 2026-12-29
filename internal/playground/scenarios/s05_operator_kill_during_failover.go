@@ -29,7 +29,7 @@ func init() {
 // We therefore assert *invariants*, not identity-of-primary:
 //   - cluster eventually reports exactly one writable site, within the
 //     cold-start bound of the fence gate after the new operator is
-//     Available (coldFailoverBound, about 93s with the defaults): the new
+//     Available (coldFailoverBound, about 99s with the defaults): the new
 //     process has heard no pod yet, so the failover (or the re-assert of
 //     the respawned primary's new pod) waits for a witness sidecar to
 //     vouch for the pods it never heard; the measured time is reported

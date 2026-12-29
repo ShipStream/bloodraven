@@ -127,7 +127,9 @@ type FencingMonitor struct {
 	// operatorReachable is whether the latest /active-site request was
 	// answered (true before the first); reachableSince is the start of the
 	// current run of answered requests: the first answered one after a
-	// failure, or the process's start.
+	// failure, or the process's start. After a failure an answer of an
+	// operator that has not classified its sites yet starts no run
+	// (ActiveSiteAnswer.endsOutage).
 	operatorReachable bool
 	reachableSince    time.Time
 	// lastSeenWritable is true when the latest answered probe said
@@ -1363,13 +1365,11 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	answer, sent, ok := f.queryOperator(ctx)
 	f.noteTerminationReport(sent)
 	f.mu.Lock()
-	if ok && !f.operatorReachable {
-		f.reachableSince = f.clock.Now()
-	}
 	if ok {
 		f.noteOperatorProtocolLocked(sent.seq, answer.Protocol)
+	} else {
+		f.operatorReachable = false
 	}
-	f.operatorReachable = ok
 	f.mu.Unlock()
 	if !ok {
 		return
@@ -1386,6 +1386,14 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	// and does not renew the lease. What it says about this sidecar's
 	// termination still counts.
 	applied := f.applyOperatorAnswer(sent.seq, answer, now, false)
+	// The end of an outage is published after the answer's view: a peer's
+	// ping in between would find neither an attestation nor a view to renew
+	// its lease from, and the primary could fence itself on it.
+	f.mu.Lock()
+	if !f.operatorReachable && answer.endsOutage() {
+		f.operatorReachable, f.reachableSince = true, f.clock.Now()
+	}
+	f.mu.Unlock()
 	f.noteTerminationAnswer(sent, answer)
 	if !applied {
 		return
