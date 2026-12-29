@@ -423,7 +423,7 @@ func (tm *TopologyManager) endAcknowledgedLocked(site, pod string) bool {
 		// Whether it is the candidate of an attempt is not known.
 		return false
 	}
-	if g, ok := tm.fence.unrecorded[site]; ok && g.pod == pod {
+	if g, ok := tm.fence.unrecorded[site]; ok && !g.taken && g.pod == pod {
 		// Its promotion is about to be recorded, with the pod's end.
 		return false
 	}
@@ -479,11 +479,12 @@ func valueSaysEnded(raw, site, pod string) bool {
 // unrecordedGrant is the pod a planned failover or a maintenance handoff sent
 // its clears to ("" when it could not be named), and when. out says that the
 // pod was excluded since: it holds no writes, and the grant is kept for the
-// record of its promotion only.
+// record of its promotion only. taken says that a poll observed the site
+// writable since, and the writer set speaks of the pod.
 type unrecordedGrant struct {
-	pod string
-	at  time.Time
-	out bool
+	pod        string
+	at         time.Time
+	out, taken bool
 }
 
 // unrecordedGrantLocked returns the pod of site that a promotion sent its
@@ -854,7 +855,12 @@ func (tm *TopologyManager) observeWriterLocked(site, pod string, event FailoverR
 	w.aheadBy = ""
 	w.advanceEvent(event)
 	unrecorded, _ := tm.unrecordedGrantLocked(site, now)
-	delete(tm.fence.unrecorded, site)
+	if g, ok := tm.fence.unrecorded[site]; ok {
+		// Its promotion may be recorded only now: an end of the pod since the
+		// grant stands then.
+		g.out, g.taken = true, true
+		tm.fence.unrecorded[site] = g
+	}
 	if w.site != site {
 		w.site, w.pods, w.excluded = site, []string{pod}, nil
 	}
@@ -1321,7 +1327,11 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 	identified, unrecorded := maps.Clone(prev.fence.sqlIdentified), maps.Clone(prev.fence.unrecorded)
 	known := make(map[string]map[string]*podContact, len(prev.fence.pods))
 	for site, pods := range prev.fence.pods {
-		known[site] = maps.Clone(pods)
+		known[site] = make(map[string]*podContact, len(pods))
+		for name, c := range pods {
+			cp := *c
+			known[site][name] = &cp
+		}
 	}
 	prev.fence.mu.Unlock()
 	from := &TopologyManager{}

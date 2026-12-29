@@ -930,7 +930,14 @@ func (f *FailoverController) promoteVerifiedFrom(ctx context.Context, sess mysql
 		withdraw()
 		return "", reached, err
 	}
-	if err := h.send(ctx, promoteMemoROClearSent, func(c context.Context) error { return sess.SetReadOnly(c, false) }); err != nil {
+	sent := false
+	if err := h.send(ctx, promoteMemoROClearSent, func(c context.Context) error {
+		sent = true
+		return sess.SetReadOnly(c, false)
+	}); err != nil {
+		if !sent {
+			withdraw()
+		}
 		// The statement may have applied: the proven set comes back with
 		// the error, so a caller that confirms the candidate writable can
 		// record the promotion it made.

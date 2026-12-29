@@ -3385,8 +3385,11 @@ func (tm *TopologyManager) otherGrantOutstanding(site, pod string) error {
 		return nil
 	}
 	if name == "" {
-		// Its pod was not named: it is the one read now, unless another was
-		// heard that may still run.
+		// Its pod was not named: it is the one read now, unless another may
+		// still run, heard or not.
+		if ghostFree, _, _ := h.ghostFreeLocked(site, now, now); !ghostFree {
+			return fmt.Errorf("a promotion of site %s was not confirmed, and another pod of it than %q may still hold its lease", site, pod)
+		}
 		for other := range h.fence.pods[site] {
 			if other != pod && !h.podOutLocked(site, other, now) {
 				return fmt.Errorf("a promotion of site %s was not confirmed, and pod %s of it is not proven stopped or out of its lease", site, other)

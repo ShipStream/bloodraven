@@ -950,6 +950,66 @@ func TestTargetGrantSettled(t *testing.T) {
 	}
 }
 
+// The clears went to a pod that could not be named and that nobody heard: the
+// pod that answers read-only now may be its replacement. No other site gets
+// writes until no pod of the site can hold a lease from then.
+func TestOtherGrantOutstanding_UnnamedPodNobodyHeard(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	clk.Advance(5 * time.Minute)
+	replacement := gatePod("dc2")
+	tm.fence.mu.Lock()
+	tm.fence.pods["dc2"] = nil
+	tm.noteUnrecordedGrantLocked("dc2", "", clk.Now())
+	tm.fence.mu.Unlock()
+	outstanding := func() error {
+		podReport{site: "dc1", pod: gatePod("dc1"), state: sidecar.FenceStateFenced}.ask(tm)
+		podReport{site: "dc2", pod: replacement, state: sidecar.FenceStateFenced}.ask(tm)
+		return tm.otherGrantOutstanding("dc2", replacement)
+	}
+	clk.Advance(time.Second)
+	if outstanding() == nil {
+		t.Fatal("dc1 may get writes beside a pod whose lease still runs")
+	}
+	for range 60 {
+		clk.Advance(2 * time.Second)
+		if outstanding() == nil {
+			return
+		}
+	}
+	t.Errorf("still held back after two minutes: %v", outstanding())
+}
+
+// A poll sees the target writable before its promotion is recorded, and the
+// target then stops cleanly: the record keeps that end, which was
+// acknowledged.
+func TestLastWriter_EndAfterThePollBeforeTheRecord(t *testing.T) {
+	tm, _, db, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	clk.Advance(time.Second)
+	pod := gatePod("dc2")
+	sess, err := db.PinSession(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.targetPodGate(context.Background(), "dc2", sess); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	tm.fence.mu.Lock()
+	tm.observeWriterLocked("dc2", pod, FailoverRecord{}, clk.Now())
+	tm.fence.mu.Unlock()
+	clk.Advance(5 * time.Second)
+	tm.fence.mu.Lock()
+	tm.noteEndedLocked("dc2", pod, endedTerminated, clk.Now())
+	tm.fence.mu.Unlock()
+	clk.Advance(time.Second)
+	tm.recordPromotion(context.Background(), clk.Now(), "dc2", "", "dc1")
+	if got, want := writerSet(tm), "dc2:"+pod+"!"; got != want {
+		t.Errorf("the last primary's pods are %s, want %s", got, want)
+	}
+}
+
 // A handoff's target stops cleanly between the clears and the promotion's
 // record. Its end is not acknowledged before the record holds it, and the
 // record does hold it, polls in between included.
@@ -983,30 +1043,76 @@ func TestLastWriter_EndBetweenTheClearsAndTheRecord(t *testing.T) {
 
 // read_only was never cleared, so nothing is left to exclude.
 func TestTargetPodGate_WithdrawnWhenNothingWasGranted(t *testing.T) {
-	ctx := context.Background()
-	tm, _, db, clk := newGateTopologyManager(t)
-	pollN(tm, 2)
-	tm.fence.mu.Lock()
-	tm.noteUnrecordedGrantLocked("dc2", gatePod("dc2"), clk.Now())
-	tm.fence.mu.Unlock()
-	before := tm.fence.unrecorded["dc2"]
-	clk.Advance(time.Second)
-	db.mu.Lock()
-	db.superReadOnlyErr = errors.New("connection lost")
-	db.mu.Unlock()
-	f := tm.failover
-	sess, err := db.PinSession(ctx)
-	if err != nil {
-		t.Fatal(err)
+	refused := errors.New("the pass lost its claim")
+	for name, tc := range map[string]struct {
+		clearErr error
+		refuseAt int // the statement before which the guard refuses
+	}{
+		"the super_read_only clear failed":           {clearErr: errors.New("connection lost")},
+		"refused before the read_only clear is sent": {refuseAt: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			tm, _, db, clk := newGateTopologyManager(t)
+			pollN(tm, 2)
+			tm.fence.mu.Lock()
+			tm.noteUnrecordedGrantLocked("dc2", gatePod("dc2"), clk.Now())
+			tm.fence.mu.Unlock()
+			before := tm.fence.unrecorded["dc2"]
+			clk.Advance(time.Second)
+			db.mu.Lock()
+			db.superReadOnlyErr = tc.clearErr
+			db.mu.Unlock()
+			sess, err := db.PinSession(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			statements := 0
+			if _, _, err := tm.failover.promoteVerifiedFrom(ctx, sess, nil, "dc2", nil, PromotionStageReplicaReset, promoteHooks{
+				granting: func(ctx context.Context, s mysql.Session) (func(), error) { return tm.targetPodGate(ctx, "dc2", s) },
+				guard: func() error {
+					if statements++; statements == tc.refuseAt {
+						return refused
+					}
+					return nil
+				},
+			}); err == nil {
+				t.Fatal("setup: the promotion did not fail")
+			}
+			if got := tm.fence.unrecorded["dc2"]; got != before {
+				t.Errorf("the note is %+v, want the earlier one %+v", got, before)
+			}
+		})
 	}
-	if _, _, err := f.promoteVerifiedFrom(ctx, sess, db, "dc2", nil, PromotionStageReplicaReset, promoteHooks{
-		granting: func(ctx context.Context, s mysql.Session) (func(), error) { return tm.targetPodGate(ctx, "dc2", s) },
-	}); err == nil {
-		t.Fatal("setup: the clear did not fail")
+}
+
+// A manager that carries the set over from one that still runs reads its
+// contacts while that one writes them (the race detector's test).
+func TestCarryLastWriter_SharesNoContact(t *testing.T) {
+	prev, _, _, clk := newGateTopologyManager(t)
+	pollN(prev, 2)
+	prev.fence.mu.Lock()
+	prev.fence.writer = lastWriter{site: "dc1", pods: []string{gatePod("dc1")}}
+	contact := &podContact{}
+	prev.fence.pods["dc1"][gatePod("dc1")] = contact
+	prev.fence.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			prev.fence.mu.Lock()
+			contact.grantedAt = clk.Now()
+			prev.fence.mu.Unlock()
+		}
+	}()
+	for range 200 {
+		next, _, _, _ := newGateTopologyManager(t)
+		next.fence.mu.Lock()
+		next.noteEndedLocked("dc1", gatePod("dc1"), endedTerminated, clk.Now())
+		next.fence.mu.Unlock()
+		next.carryLastWriter(prev)
 	}
-	if got := tm.fence.unrecorded["dc2"]; got != before {
-		t.Errorf("the note is %+v, want the earlier one %+v", got, before)
-	}
+	<-done
 }
 
 // A manager that restored a fence failure of a pod from status, and could not
