@@ -937,6 +937,17 @@ func TestTargetGrantSettled(t *testing.T) {
 	if err := tm.targetGrantSettled(ctx, tgt); err == nil {
 		t.Error("settled although the pod the clears went to is not excluded")
 	}
+	// A poll saw the lost pod writable: the note is taken over by the writer
+	// set, which says the same.
+	tm.fence.mu.Lock()
+	tm.observeWriterLocked("dc2", "mysql-dc2-lost", FailoverRecord{}, clk.Now())
+	tm.fence.mu.Unlock()
+	if err := tm.targetGrantSettled(ctx, tgt); err == nil {
+		t.Error("settled although the pod that was seen writable is not excluded")
+	}
+	tm.fence.mu.Lock()
+	tm.fence.writer = lastWriter{site: "dc1", pods: []string{gatePod("dc1")}}
+	tm.fence.mu.Unlock()
 	// Its pod could not be named: any other pod heard that may still run.
 	note("")
 	if err := tm.targetGrantSettled(ctx, tgt); err == nil {
@@ -984,6 +995,11 @@ func TestOtherGrantOutstanding_UnnamedPodNobodyHeard(t *testing.T) {
 // target then stops cleanly: the record keeps that end, which was
 // acknowledged.
 func TestLastWriter_EndAfterThePollBeforeTheRecord(t *testing.T) {
+	t.Run("named before the clears", func(t *testing.T) { testEndAfterThePoll(t, true) })
+	t.Run("named by the confirmation", func(t *testing.T) { testEndAfterThePoll(t, false) })
+}
+
+func testEndAfterThePoll(t *testing.T, named bool) {
 	tm, _, db, clk := newGateTopologyManager(t)
 	pollN(tm, 2)
 	clk.Advance(time.Second)
@@ -994,6 +1010,14 @@ func TestLastWriter_EndAfterThePollBeforeTheRecord(t *testing.T) {
 	}
 	if _, err := tm.targetPodGate(context.Background(), "dc2", sess); err != nil {
 		t.Fatal(err)
+	}
+	if !named {
+		tm.fence.mu.Lock()
+		tm.noteUnrecordedGrantLocked("dc2", "", clk.Now())
+		tm.fence.mu.Unlock()
+		tm.mu.Lock()
+		tm.getSite("dc2").writablePod, tm.promotedPodNoted = pod, "dc2"
+		tm.mu.Unlock()
 	}
 	clk.Advance(time.Second)
 	tm.fence.mu.Lock()

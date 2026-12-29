@@ -2165,7 +2165,9 @@ func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt
 		if t.writablePod == "" {
 			t.writablePod = pod
 		}
-		if recorded.targetPod = t.writablePod; pod == t.writablePod {
+		// "": the pod could not be named before the clears, and the
+		// confirmation, on the same session, named it.
+		if recorded.targetPod = t.writablePod; pod == t.writablePod || pod == "" {
 			recorded.grantedAt = at
 		}
 	}

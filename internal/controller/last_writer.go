@@ -495,18 +495,35 @@ func (tm *TopologyManager) unrecordedGrantLocked(site string, now time.Time) (po
 	if !ok || g.out {
 		return "", false
 	}
-	if g.pod != "" {
-		return g.pod, !tm.podOutLocked(site, g.pod, now)
+	return g.pod, !tm.writerOutLocked(site, g.pod, now)
+}
+
+// writerOutLocked reports whether pod of site, "" for one nobody could name,
+// holds no writes: it has ended, or its lease has run out. Callers hold
+// tm.fence.mu.
+func (tm *TopologyManager) writerOutLocked(site, pod string, now time.Time) bool {
+	if pod != "" {
+		return tm.podOutLocked(site, pod, now)
 	}
 	if ok, _, _ := tm.ghostFreeLocked(site, now, now); !ok {
-		return "", true
+		return false
 	}
 	for other := range tm.fence.pods[site] {
 		if !tm.podOutLocked(site, other, now) {
-			return "", true
+			return false
 		}
 	}
-	return "", false
+	return true
+}
+
+// siteMayWriteLocked reports whether a pod of site that was granted writes, or
+// was observed with them, may still hold them. Callers hold tm.fence.mu.
+func (tm *TopologyManager) siteMayWriteLocked(site string, now time.Time) bool {
+	if _, may := tm.unrecordedGrantLocked(site, now); may {
+		return true
+	}
+	w := &tm.fence.writer
+	return w.site == site && slices.ContainsFunc(w.pods, func(pod string) bool { return !tm.writerOutLocked(site, pod, now) })
 }
 
 // unrecordedGrantSitesLocked are the sites with such a pod, in name order.
@@ -631,13 +648,13 @@ func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess 
 }
 
 // targetGrantSettled reports, before a rolled-back planned failover gives the
-// source its writes back, that no pod of the target its clears went to may
-// still hold them: the target answers read-only from that pod, or the pod is
-// excluded.
+// source its writes back, that no pod of the target its clears went to, or
+// that a poll saw writable since, may still hold them: the target answers
+// read-only from that pod, or the pod is excluded.
 func (tm *TopologyManager) targetGrantSettled(ctx context.Context, tgt *siteTracker) error {
 	h := tm.fenceHolder()
 	h.fence.mu.Lock()
-	_, may := h.unrecordedGrantLocked(tgt.name, h.clock.Now())
+	may := h.siteMayWriteLocked(tgt.name, h.clock.Now())
 	h.fence.mu.Unlock()
 	if !may {
 		return nil

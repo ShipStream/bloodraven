@@ -3371,33 +3371,19 @@ func (tm *TopologyManager) peerPodsNotWritableLocked(site, readPod string, now t
 	return len(writable) == 0, writable
 }
 
-// otherGrantOutstanding reports that a planned failover or a handoff sent its
-// clears to another pod of site than pod, which reads read-only now, and that
-// the other one may still hold the writes (fenceGate.unrecorded). No other
-// site is granted any then.
+// otherGrantOutstanding reports that another pod of site than pod, which
+// reads read-only now, may hold writes: one of the writer set, or one a
+// planned failover or a handoff sent its clears to (fenceGate.unrecorded). No
+// other site is granted any then.
 func (tm *TopologyManager) otherGrantOutstanding(site, pod string) error {
 	h := tm.fenceHolder()
-	now := h.clock.Now()
 	h.fence.mu.Lock()
 	defer h.fence.mu.Unlock()
-	name, ok := h.unrecordedGrantLocked(site, now)
-	if !ok || (name != "" && name == pod) {
-		return nil
+	if v := h.writersExcludedLocked(site, pod, "", "", h.clock.Now()); !v.ok {
+		return fmt.Errorf("site %s reads read-only on pod %q, and another pod of it, which may be writable, is not proven stopped or out of its lease (%s)",
+			site, pod, strings.Join(writerOpenText(v.open), ", "))
 	}
-	if name == "" {
-		// Its pod was not named: it is the one read now, unless another may
-		// still run, heard or not.
-		if ghostFree, _, _ := h.ghostFreeLocked(site, now, now); !ghostFree {
-			return fmt.Errorf("a promotion of site %s was not confirmed, and another pod of it than %q may still hold its lease", site, pod)
-		}
-		for other := range h.fence.pods[site] {
-			if other != pod && !h.podOutLocked(site, other, now) {
-				return fmt.Errorf("a promotion of site %s was not confirmed, and pod %s of it is not proven stopped or out of its lease", site, other)
-			}
-		}
-		return nil
-	}
-	return fmt.Errorf("pod %s of site %s was made writable by a promotion that was not confirmed, and is not proven stopped or out of its lease", name, site)
+	return nil
 }
 
 // readSessionGTIDSnapshot is readSiteGTIDSnapshot on a pinned session.
