@@ -98,23 +98,18 @@ func TestPrimaryReassert_SamePodLiftedWhileLegacySidecarsPoll(t *testing.T) {
 }
 
 // V1 (R8): in a group whose hostnames are truncated, the operator can name
-// no pod of the target over SQL. With a warm gate and no legacy sidecar
-// possible, the fenced last primary is re-asserted once no pod of the site
-// the operator has not heard can hold a lease (podCheck=ghostFree).
-func TestPrimaryReassert_TruncatedHostnameReassertedOnGhostFree(t *testing.T) {
-	tm, site0, site1, logs := fencedTruncatedPrimary(t, false)
-	for i := 0; i < 5 && !mockWritable(site0); i++ {
+// neither the last primary's pod nor the one that answers now. That one pod of
+// the site was heard does not make it the server that answers: it may run on,
+// cut off, beside a replacement whose hostname is the same. No pod of a
+// Deployment has such a name.
+func TestPrimaryReassert_TruncatedHostnameIsNotTheHeardPod(t *testing.T) {
+	tm, site0, site1, _ := fencedTruncatedPrimary(t, false)
+	for range 5 {
 		untellableSidecars(tm)
 		pollN(tm, 1)
 	}
-	if !mockWritable(site0) {
-		t.Fatalf("dc1 still fenced after 5 polls in a group with truncated hostnames: NO PRIMARY\n%s", logs.String())
-	}
-	if mockWritable(site1) {
-		t.Fatal("dc2 was made writable too")
-	}
-	if line := reassertLine(logs.String()); !strings.Contains(line, "podCheck=ghostFree") {
-		t.Fatalf("re-assert line %q, want podCheck=ghostFree", line)
+	if mockWritable(site0) || mockWritable(site1) {
+		t.Fatal("a server nobody can name was made writable beside a pod that was just heard")
 	}
 }
 

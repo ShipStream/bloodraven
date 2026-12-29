@@ -383,7 +383,7 @@ func (s *annotationFailoverStateRecorder) record(ctx context.Context, rec Failov
 			}
 			write := mergeFailoverRecord(stored, rec, tieTakesIncoming)
 			if putWriter && compareFailoverRecords(stored, rec) > 0 {
-				putWriter, writerErr = false, errLastWriterForeign
+				putWriter, writerErr = false, &foreignLastWriterError{stored: storedWriter}
 			}
 			if write == stored && !putWriter {
 				return writerErr, nil

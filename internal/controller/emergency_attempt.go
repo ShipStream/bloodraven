@@ -315,6 +315,13 @@ func (t *trackedAttempt) candidateEndStoredLocked() bool {
 		}
 		stored = true
 	}
+	// One that may hold it without the flag is written first
+	// (persistAttemptFlag): a restarted operator would read it there.
+	for kind, phase := range t.mayHold {
+		if phase == AttemptPhasePrepared && (t.durable[kind] != AttemptPhasePrepared || !t.flagStored[kind].candidateEnded) {
+			return false
+		}
+	}
 	return stored
 }
 
@@ -1076,7 +1083,8 @@ func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAtt
 	want := attemptFlags{supersedable: t.supersedable, candidateEnded: ended}
 	var kinds []AttemptStoreKind
 	for _, kind := range attemptStoreKinds {
-		if t.durable[kind] == AttemptPhasePrepared && t.flagStored[kind] != want {
+		if (t.durable[kind] == AttemptPhasePrepared && t.flagStored[kind] != want) ||
+			(want.candidateEnded && t.mayHold[kind] == AttemptPhasePrepared && t.durable[kind] != AttemptPhasePrepared) {
 			kinds = append(kinds, kind)
 		}
 	}

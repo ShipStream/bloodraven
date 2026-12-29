@@ -816,6 +816,9 @@ type TopologyManager struct {
 	// writerFlush ends the write of the last-writer record that runs beside
 	// the polls (flushLastWriterSoon); nil when none does.
 	writerFlush atomic.Pointer[context.CancelFunc]
+	// attemptPodsReads numbers the refreshes of the attempts' pods
+	// (refreshAttemptCandidatePods).
+	attemptPodsReads atomic.Uint64
 
 	// Promotion state: tracks which site was promoted and is pending DNS flip.
 	promotedSite          string // empty = no pending promotion
@@ -1758,6 +1761,7 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 				tm.leaveOperatorFenceHold(source, holdOwnerHandoff)
 			},
 			SourceClearsSettledAt: tm.sourceClearsSettledAt,
+			Granting:              tm.targetPodGate,
 			ObservePromoted:       tm.notePromotionConfirmed,
 			WritableElsewhere: func(source string) string {
 				return tm.writableElsewhereText(source)
@@ -2157,10 +2161,11 @@ func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt
 	tm.promotionEndedWritePause = fencedSource != ""
 	recorded := pendingPromotionRecord{target: target, at: installAt, fencedSource: fencedSource, writerPod: writerPod}
 	if t := tm.getSite(target); t != nil {
+		if t.writablePod == "" {
+			t.writablePod = tm.unrecordedGrantPod(target)
+		}
 		recorded.targetPod = t.writablePod
 	}
-	tm.lastRecordedPromotion = recorded
-	tm.notePromotedPrimaryLocked(recorded, false)
 	// A promotion observed by this process supersedes restored state even if
 	// the wall clock moved backward. Thereafter, only advance the anti-flap
 	// pair: the ordered-update and poll goroutines sample `now` before this
@@ -2208,6 +2213,11 @@ func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt
 			tm.noteFailoverExecutedLocked(target)
 		}
 	}
+	// With this promotion's number: a pod's end stored right after under an
+	// older one would be discarded by a restart (restoreLastWriter).
+	recorded.event = tm.inMemoryFailoverRecordLocked()
+	tm.lastRecordedPromotion = recorded
+	tm.notePromotedPrimaryLocked(recorded, false)
 	tm.mu.Unlock()
 	// A promotion recorded on a retired manager (an ordered update's
 	// handoff that outlived a spec edit) is pending on the manager that
@@ -2263,6 +2273,9 @@ type pendingPromotionRecord struct {
 	// was replaced and excluded before the promotion was recorded
 	// (recordPromotionBy), "" otherwise.
 	writerPod string
+	// event is the group's failover record with this promotion, which a
+	// manager that takes the promotion over does not have yet.
+	event FailoverRecord
 }
 
 // adoptRecordedPromotion makes p, a promotion a retired manager recorded
@@ -2333,13 +2346,16 @@ func (tm *TopologyManager) flushFailoverState(ctx context.Context, wait bool) {
 		return
 	}
 
+	// The write carries the last-writer record of the manager that holds the
+	// gate, which may be this one's successor.
+	h := tm.fenceHolder()
 	if wait {
-		tm.fenceHolder().endBackgroundFlush()
-		tm.failoverStateWriteMu.Lock()
-	} else if !tm.failoverStateWriteMu.TryLock() {
+		h.endBackgroundFlush()
+		h.failoverStateWriteMu.Lock()
+	} else if !h.failoverStateWriteMu.TryLock() {
 		return
 	}
-	defer tm.failoverStateWriteMu.Unlock()
+	defer h.failoverStateWriteMu.Unlock()
 
 	// Read the record only after winning the write lock: a flush that
 	// queued behind another must write whatever is newest NOW, not what was

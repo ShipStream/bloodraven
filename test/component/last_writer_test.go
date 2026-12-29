@@ -40,6 +40,7 @@ type writerRig struct {
 	fg       *v1beta1.MysqlFailoverGroup // status only
 	mu       sync.Mutex
 	denied   bool
+	lost     bool // writes are stored, and their answers lost
 	cooldown time.Duration
 	store    *attemptMemStore
 	dc1, dc2 *mockMySQL
@@ -76,12 +77,15 @@ func newWriterRig(t *testing.T, cooldown time.Duration) *writerRig {
 	r.client = fake.NewClientBuilder().WithScheme(scheme).WithObjects(r.fg.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 			r.mu.Lock()
-			denied := r.denied
+			denied, lost := r.denied, r.lost
 			r.mu.Unlock()
 			if denied {
 				return errAPIDown
 			}
-			return c.Patch(ctx, obj, p, opts...)
+			if err := c.Patch(ctx, obj, p, opts...); err != nil || !lost {
+				return err
+			}
+			return errAPIDown
 		},
 	}).Build()
 	return r
@@ -556,6 +560,52 @@ func TestLastWriter_ReassertStoresThePodBeforeItLiftsIt(t *testing.T) {
 			t.Fatal("mysql-dc1-b was not lifted")
 		}
 	})
+}
+
+// The write ahead of a re-assert of mysql-dc1-b, which leaves mysql-dc1-a out,
+// is stored and its answer lost. mysql-dc1-a comes back before mysql-dc1-b got
+// writes: it gets them only once the store names it again, or a restarted
+// operator would let mysql-dc1-b in beside it.
+func TestLastWriter_LostAnswerThatLeavesThePodOut(t *testing.T) {
+	r := newWriterRig(t, 0)
+	r.dc2.superReadOnly = true
+	r.start(true)
+	r.op.pollN(3)
+	r.dc1.replacePod(podReplacement{hostname: "mysql-dc1-b"})
+	r.dc1.setRO(true, true)
+	r.mu.Lock()
+	r.lost = true
+	r.mu.Unlock()
+	named := func(pod string) bool {
+		return strings.Contains(r.object().Annotations[v1beta1.LastWriterAnnotation], `"pod":"`+pod+`"`)
+	}
+	for i := 0; i < 60 && !(named("mysql-dc1-b") && !named("mysql-dc1-a")); i++ {
+		r.op.demoted()
+		r.op.tick()
+	}
+	if !named("mysql-dc1-b") || named("mysql-dc1-a") || !r.dc1.isReadOnly() {
+		t.Fatalf("setup: stored %s, dc1 read-only %v", r.object().Annotations[v1beta1.LastWriterAnnotation], r.dc1.isReadOnly())
+	}
+	r.dc1.replacePod(podReplacement{hostname: "mysql-dc1-a"})
+	r.dc1.setRO(true, true)
+	r.deny(true)
+	for range 40 {
+		r.op.demoted()
+		r.op.tick()
+		if !r.dc1.isReadOnly() {
+			t.Fatal("mysql-dc1-a was lifted although the stored record leaves it out")
+		}
+	}
+	r.mu.Lock()
+	r.denied, r.lost = false, false
+	r.mu.Unlock()
+	for i := 0; i < 60 && r.dc1.isReadOnly(); i++ {
+		r.op.demoted()
+		r.op.tick()
+	}
+	if r.dc1.isReadOnly() || !named("mysql-dc1-a") {
+		t.Fatalf("mysql-dc1-a read-only %v, stored %s", r.dc1.isReadOnly(), r.object().Annotations[v1beta1.LastWriterAnnotation])
+	}
 }
 
 // A process that lost its leadership without noticing holds an older set. Its

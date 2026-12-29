@@ -85,6 +85,23 @@ func (s *connSession) GetOfflineMode(ctx context.Context) (bool, error) {
 	return readOfflineMode(ctx, s.conn)
 }
 
+// EventsStopped reports whether the server's event scheduler is off and no
+// event of it runs.
+func (s *connSession) EventsStopped(ctx context.Context) (bool, error) {
+	var scheduler string
+	if err := s.conn.QueryRowContext(ctx, "SELECT @@GLOBAL.event_scheduler").Scan(&scheduler); err != nil {
+		return false, err
+	}
+	if scheduler != "OFF" && scheduler != "DISABLED" {
+		return false, nil
+	}
+	var workers int
+	if err := s.conn.QueryRowContext(ctx, restoreEventWorkerCountSQL).Scan(&workers); err != nil {
+		return false, err
+	}
+	return workers == 0, nil
+}
+
 func (s *connSession) StopReplica(ctx context.Context) error {
 	return stopReplica(ctx, s.conn)
 }

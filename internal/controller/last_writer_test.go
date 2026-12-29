@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -302,6 +304,19 @@ func TestLastWriter_CarriedToTheReplacementManager(t *testing.T) {
 			t.Errorf("%s, want b not ended", got)
 		}
 	})
+	t.Run("an end of a pod the predecessor did not know stands", func(t *testing.T) {
+		// The candidate of an attempt whose marker it could not read.
+		prev, tm := seed(t, false), next(t, "old")
+		tm.fence.mu.Lock()
+		tm.noteEndedLocked("dc2", "c", endedTerminated, tm.clock.Now())
+		tm.fence.mu.Unlock()
+		tm.inheritFenceGate(prev)
+		tm.fence.mu.Lock()
+		defer tm.fence.mu.Unlock()
+		if !tm.stoppedLocked("dc2", "c") {
+			t.Error("the end the group's record holds is gone")
+		}
+	})
 	t.Run("another process heard the pod since", func(t *testing.T) {
 		prev, tm := seed(t, true), next(t, "a")
 		tm.inheritFenceGate(prev)
@@ -447,7 +462,10 @@ func TestLastWriter_AdoptedPromotionKeepsTheEnd(t *testing.T) {
 			tm.noteEndedLocked("dc2", "a", endedTerminated, at.Add(tc.end))
 			tm.fence.mu.Unlock()
 			clk.Advance(10 * time.Second)
-			tm.adoptRecordedPromotion(pendingPromotionRecord{target: "dc2", targetPod: "a", at: at})
+			tm.adoptRecordedPromotion(pendingPromotionRecord{target: "dc2", targetPod: "a", at: at, event: writerRecord(4, "dc2", at)})
+			if tm.fence.writer.event.Sequence != 4 {
+				t.Errorf("the set is of failover %d, want the promotion's", tm.fence.writer.event.Sequence)
+			}
 			if got := writerSet(tm); got != tc.want {
 				t.Errorf("%s, want %s", got, tc.want)
 			}
@@ -486,29 +504,28 @@ func TestLastWriter_UnnamedServerIsNotTheHeardPod(t *testing.T) {
 	}
 }
 
-// A planned failover's clears went to a pod of the target and were not
-// confirmed. A replacement that answers the next pass gets none until that
-// pod is proven stopped; neither does one beside a pod the group observed as
-// its primary since.
-func TestPlannedTargetPodGate(t *testing.T) {
-	ref := PlannedRunRef{RunID: "run-1", Source: "dc1", Target: "dc2"}
+// A planned failover's, or a maintenance handoff's, clears went to a pod of
+// the target and were not confirmed. A replacement that answers next gets no
+// writes until that pod is proven stopped, by this run or by anything later;
+// neither does one beside a pod the group observed as its primary since.
+func TestTargetPodGate(t *testing.T) {
 	ctx := context.Background()
-	gate := func(tm *TopologyManager, db *mockMySQL, topo *runnerPlannedTopology) error {
+	gate := func(tm *TopologyManager, db *mockMySQL) error {
 		sess, err := db.PinSession(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return tm.plannedTargetPodGate(ctx, topo, ref, sess)
+		return tm.targetPodGate(ctx, "dc2", sess)
 	}
-	setup := func(t *testing.T) (*TopologyManager, *mockMySQL, *runnerPlannedTopology) {
+	setup := func(t *testing.T) (*TopologyManager, *mockMySQL) {
 		tm, _, db, clk := newGateTopologyManager(t)
 		pollN(tm, 2)
 		clk.Advance(time.Second)
-		return tm, db, newRunnerPlannedTopology(&opsRegistry{current: tm, slot: &PlannedClaimSlot{}})
+		return tm, db
 	}
-	replace := func(db *mockMySQL) {
+	answersFrom := func(db *mockMySQL, pod string) {
 		db.mu.Lock()
-		db.hostname = "mysql-dc2-1"
+		db.hostname = pod
 		db.mu.Unlock()
 	}
 	ends := func(tm *TopologyManager) {
@@ -517,35 +534,311 @@ func TestPlannedTargetPodGate(t *testing.T) {
 		tm.fence.mu.Unlock()
 	}
 	t.Run("an earlier pass sent the clears", func(t *testing.T) {
-		tm, db, topo := setup(t)
+		tm, db := setup(t)
 		for range 2 { // the same pod may be cleared again
-			if err := gate(tm, db, topo); err != nil {
+			if err := gate(tm, db); err != nil {
 				t.Fatal(err)
 			}
 		}
-		replace(db)
-		if err := gate(tm, db, topo); err == nil || !strings.Contains(err.Error(), gatePod("dc2")) {
+		answersFrom(db, "mysql-dc2-1")
+		if err := gate(tm, db); err == nil || !strings.Contains(err.Error(), gatePod("dc2")) {
 			t.Fatalf("the replacement passes the gate: %v", err)
 		}
 		ends(tm)
-		if err := gate(tm, db, topo); err != nil {
+		if err := gate(tm, db); err != nil {
 			t.Fatalf("the first pod has ended: %v", err)
 		}
 	})
+	t.Run("to a pod that could not be named", func(t *testing.T) {
+		tm, db := setup(t)
+		answersFrom(db, strings.Repeat("x", maxPodHostnameLen))
+		if err := gate(tm, db); err != nil {
+			t.Fatal(err)
+		}
+		for _, pod := range []string{strings.Repeat("y", maxPodHostnameLen), "mysql-dc2-1"} {
+			answersFrom(db, pod)
+			if err := gate(tm, db); err == nil {
+				t.Fatalf("%q passes the gate beside a pod nobody can name", pod)
+			}
+		}
+	})
+	t.Run("the run ended without a record", func(t *testing.T) {
+		tm, db := setup(t)
+		if err := gate(tm, db); err != nil {
+			t.Fatal(err)
+		}
+		topo := newRunnerPlannedTopology(&opsRegistry{current: tm, slot: &PlannedClaimSlot{}})
+		topo.forgetRun("run-1")
+		admitted := func() (reassert, failover bool) {
+			// The unheard pods of dc2 are bounded: dc1's sidecar vouches.
+			podReport{site: "dc1", pod: gatePod("dc1"), state: sidecar.FenceStateReadOnly}.ask(tm)
+			tm.fence.mu.Lock()
+			defer tm.fence.mu.Unlock()
+			now := tm.clock.Now()
+			return tm.reassertPodCheckLocked("dc2", "mysql-dc2-1", "dc1", gatePod("dc1"), now).ok,
+				tm.candidatePodCheckLocked("dc2", "mysql-dc2-1", "dc1", gatePod("dc1"), now, false).ok
+		}
+		podReport{site: "dc2", pod: gatePod("dc2"), state: sidecar.FenceStateFenced}.ask(tm)
+		if reassert, failover := admitted(); reassert || failover {
+			t.Fatalf("the replacement is admitted beside %s: re-assert %v, failover %v", gatePod("dc2"), reassert, failover)
+		}
+		ends(tm)
+		if _, failover := admitted(); !failover {
+			t.Fatal("the pod has ended, and the replacement is not admitted")
+		}
+	})
+	t.Run("the next manager knows", func(t *testing.T) {
+		tm, db := setup(t)
+		if err := gate(tm, db); err != nil {
+			t.Fatal(err)
+		}
+		next, _, _, _ := newGateTopologyManager(t)
+		next.inheritFenceGate(tm)
+		next.fence.mu.Lock()
+		defer next.fence.mu.Unlock()
+		if v := next.writersExcludedLocked("dc2", "mysql-dc2-1", "", "", tm.clock.Now()); v.ok {
+			t.Fatal("the replacement is admitted")
+		}
+	})
 	t.Run("a poll saw the target writable", func(t *testing.T) {
-		tm, db, topo := setup(t)
+		tm, db := setup(t)
 		tm.fence.mu.Lock()
 		tm.observeWriterLocked("dc2", gatePod("dc2"), FailoverRecord{}, tm.clock.Now())
 		tm.fence.mu.Unlock()
-		replace(db)
-		if err := gate(tm, db, topo); err == nil {
+		answersFrom(db, "mysql-dc2-1")
+		if err := gate(tm, db); err == nil {
 			t.Fatal("the replacement passes the gate")
 		}
 		ends(tm)
-		if err := gate(tm, db, topo); err != nil {
+		if err := gate(tm, db); err != nil {
 			t.Fatalf("the primary's pod has ended: %v", err)
 		}
 	})
+	t.Run("the promotion is recorded", func(t *testing.T) {
+		tm, db := setup(t)
+		if err := gate(tm, db); err != nil {
+			t.Fatal(err)
+		}
+		tm.fence.mu.Lock()
+		defer tm.fence.mu.Unlock()
+		tm.grantWriterLocked("dc2", gatePod("dc2"), FailoverRecord{}, tm.clock.Now())
+		if len(tm.fence.unrecorded) != 0 {
+			t.Errorf("still noted as unrecorded: %v", tm.fence.unrecorded)
+		}
+	})
+}
+
+// Only a pod that stopped is recorded as excluded. One whose lease ran out may
+// get writes from an older operator after a rollback, which leaves no trace in
+// status when the pod was the last primary before, too: the next start adds
+// it, and finds it out again.
+func TestLastWriter_RecordsNoExpiredLeaseAsExcluded(t *testing.T) {
+	for reason, want := range map[string]string{endedTerminated: "dc1:b", endedConfirmed: "dc1:b", endedLeaseExpired: "dc1:a,b"} {
+		t.Run(reason, func(t *testing.T) {
+			tm, _, _, clk := newGateTopologyManager(t)
+			tm.fence.mu.Lock()
+			tm.fence.writer = lastWriter{site: "dc1", pods: []string{"a"}}
+			tm.noteEndedLocked("dc1", "a", reason, clk.Now())
+			tm.grantWriterLocked("dc1", "b", FailoverRecord{}, clk.Now())
+			w, _ := tm.beginWriterWriteLocked(FailoverRecord{})
+			tm.fence.mu.Unlock()
+			next, _, _, _ := newGateTopologyManager(t)
+			next.restoreLastWriter(map[string]string{v1beta1.LastWriterAnnotation: w.Value}, "",
+				&v1beta1.FenceGateStatus{LastPrimary: &v1beta1.LastPrimaryPod{Site: "dc1", Pod: "a", ObservedAt: metav1.NewTime(clk.Now().Add(-time.Hour))}}, FailoverRecord{})
+			if got := writerSet(next); got != want {
+				t.Errorf("%s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// The failover the set was last written with never moves back: a successor that
+// has not heard of the failover its retired predecessor recorded polls the
+// target, and the pod's end is stored after that.
+func TestLastWriter_FailoverNeverMovesBack(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	older, newer := writerRecord(3, "dc1", writerBase), writerRecord(4, "dc2", writerBase.Add(time.Minute))
+	tm.fence.writer = lastWriter{site: "dc2", pods: []string{"a"}}
+	w, _ := tm.beginWriterWriteLocked(newer)
+	tm.endWriterWriteLocked(w, nil)
+	tm.observeWriterLocked("dc2", "a", older, clk.Now())
+	tm.noteEndedLocked("dc2", "a", endedTerminated, clk.Now())
+	w, _ = tm.beginWriterWriteLocked(FailoverRecord{})
+	if j, err := decodeLastWriter(w.Value); err != nil || j.event().Sequence != 4 {
+		t.Errorf("the end is stored with failover %+v (%v), want number 4", j.event(), err)
+	}
+}
+
+// A promotion moves the set with its own number already: the pod's end may be
+// stored before the failover record is.
+func TestLastWriter_PromotionMovesTheSetWithItsNumber(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	seq := tm.recordPromotion(context.Background(), clk.Now(), "dc2", "", "")
+	if got := tm.lastRecordedPromotion.event.Sequence; seq == 0 || got != seq {
+		t.Errorf("the set moved with failover %d, the record is number %d", got, seq)
+	}
+}
+
+// The outcomes of two writes arrive in the wrong order: the later one stands.
+func TestLastWriter_OutcomesOutOfOrder(t *testing.T) {
+	tm, _, _, _ := newGateTopologyManager(t)
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	tm.fence.writer = lastWriter{site: "dc1", pods: []string{"a"}}
+	older, _ := tm.beginWriterWriteLocked(FailoverRecord{})
+	tm.fence.writer.pods = []string{"b"}
+	newer, _ := tm.beginWriterWriteLocked(FailoverRecord{})
+	tm.endWriterWriteLocked(newer, nil)
+	tm.endWriterWriteLocked(older, nil)
+	if tm.fence.writer.stored != newer.Value || tm.writerDirtyLocked() {
+		t.Errorf("the older write counts as the stored one (dirty %v)", tm.writerDirtyLocked())
+	}
+}
+
+// A write the API server refuses is stored nowhere and not remembered, unless
+// an earlier try of the same value may have landed.
+func TestLastWriter_RefusedWritesAreNotKept(t *testing.T) {
+	tm, _, _, _ := newGateTopologyManager(t)
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	w := &tm.fence.writer
+	*w = lastWriter{site: "dc1"}
+	refused := apierrors.NewForbidden(schema.GroupResource{Resource: "mysqlfailovergroups"}, "g", errors.New("no"))
+	for _, pod := range []string{"a", "b", "c"} {
+		w.pods, w.mustStore = []string{pod}, true
+		write, _ := tm.beginWriterWriteLocked(FailoverRecord{})
+		tm.endWriterWriteLocked(write, refused)
+	}
+	if len(w.attempted) != 0 || !tm.writerDirtyLocked() {
+		t.Fatalf("%d refused values kept, dirty %v", len(w.attempted), tm.writerDirtyLocked())
+	}
+	for _, err := range []error{context.DeadlineExceeded, refused} {
+		write, _ := tm.beginWriterWriteLocked(FailoverRecord{})
+		tm.endWriterWriteLocked(write, err)
+		if len(w.attempted) != 1 {
+			t.Fatalf("after %v: %d values kept, want the one that may be stored", err, len(w.attempted))
+		}
+	}
+}
+
+// The last primary's pod is unknown, and one pod of the site was heard: a
+// server that cannot be named may be neither.
+func TestLastWriter_UnnamedServerBesideAnUnknownPod(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	refresh := podReport{site: "dc2", pod: gatePod("dc2"), state: sidecar.FenceStateReadOnly}
+	refresh.ask(tm)
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	tm.fence.writer.pods = []string{""}
+	if v := tm.writersExcludedLocked("dc1", "", "", "", clk.Now()); v.ok {
+		t.Error("an unnamed server gets the writes right after a pod of its site was heard")
+	}
+}
+
+// A marker's copy whose write had no known outcome may not say that the
+// candidate's pod has ended: the end counts as stored only once it does.
+func TestAttemptCandidateEnd_CopyOfUnknownOutcome(t *testing.T) {
+	ctx := context.Background()
+	_, store, _ := eatAPIStore(t)
+	tm, _, _, clk := newGateTopologyManager(t)
+	tm.SetAttemptStore(store, "leader")
+	a := EmergencyAttempt{ID: "a1", Phase: AttemptPhasePrepared, AttemptAt: clk.Now(), Candidate: AttemptCandidate{Site: "dc2", Hostname: gatePod("dc2")}}
+	for _, kind := range attemptStoreKinds {
+		if err := store.WriteAttempt(ctx, kind, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The annotation's answer was lost.
+	tr := &trackedAttempt{a: a, durable: map[AttemptStoreKind]AttemptPhase{AttemptStoreConfigMap: AttemptPhasePrepared},
+		mayHold:    map[AttemptStoreKind]AttemptPhase{AttemptStoreAnnotation: AttemptPhasePrepared},
+		flagStored: map[AttemptStoreKind]attemptFlags{AttemptStoreConfigMap: {candidateEnded: true}}}
+	if tr.candidateEndStoredLocked() {
+		t.Fatal("the end counts as stored although the annotation may not hold it")
+	}
+	tr.flagStored = map[AttemptStoreKind]attemptFlags{AttemptStoreConfigMap: {}}
+	tm.fence.mu.Lock()
+	tm.noteEndedLocked("dc2", gatePod("dc2"), endedTerminated, clk.Now())
+	tm.fence.mu.Unlock()
+	tm.persistAttemptFlag(ctx, tr)
+	tr.writes.Wait()
+	for _, kind := range attemptStoreKinds {
+		got, err := store.ReadAttempts(ctx, kind)
+		if err != nil || len(got) != 1 || !got[0].CandidateEnded {
+			t.Errorf("%s holds %+v (%v), want the end", kind, got, err)
+		}
+	}
+	if !tr.candidateEndStoredLocked() {
+		t.Error("the end is not counted as stored")
+	}
+}
+
+// While the attempts' markers cannot be read, nobody knows whether a pod that
+// ended is a candidate whose end must be stored first.
+func TestLastWriter_NoEndIsAcknowledgedWhileTheMarkersAreUnread(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	tm.fence.mu.Lock()
+	tm.noteEndedLocked("dc2", "b", endedTerminated, clk.Now())
+	tm.fence.mu.Unlock()
+	acked := func() bool {
+		tm.refreshAttemptCandidatePods()
+		tm.fence.mu.Lock()
+		defer tm.fence.mu.Unlock()
+		return tm.endAcknowledgedLocked("dc2", "b")
+	}
+	tm.noteAttemptsUnknown(errors.New("away"))
+	if acked() {
+		t.Error("the end is acknowledged while the markers are unread")
+	}
+	tm.mu.Lock()
+	tm.attempt.restoreErr = nil
+	tm.mu.Unlock()
+	if !acked() {
+		t.Error("the end is not acknowledged once they are read")
+	}
+}
+
+// A view of the attempts' pods that was read earlier replaces no later one.
+func TestRefreshAttemptCandidatePods_KeepsTheLatestView(t *testing.T) {
+	tm, _, _, _ := newGateTopologyManager(t)
+	tm.fence.mu.Lock()
+	tm.fence.attemptCandidatePods, tm.fence.attemptPodsSeq = map[string][]string{"dc2": {"b"}}, 5
+	tm.fence.mu.Unlock()
+	tm.attemptPodsReads.Store(3)
+	tm.refreshAttemptCandidatePods()
+	if got := tm.fence.attemptCandidatePods["dc2"]; !slices.Equal(got, []string{"b"}) {
+		t.Fatalf("an older view replaced the later one: %q", got)
+	}
+	tm.attemptPodsReads.Store(5)
+	tm.refreshAttemptCandidatePods()
+	if len(tm.fence.attemptCandidatePods) != 0 {
+		t.Fatal("a later view was not taken")
+	}
+}
+
+// The mysqld of every pod an attempt's session ran in has stopped: no time
+// bound for the session's end is left to wait for.
+func TestAttemptSessionsEnded_WhenThePodsStopped(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	f := &tm.fence
+	f.attemptCandidates, f.attemptCandidatePods = map[string]bool{"dc1": true}, map[string][]string{"dc1": {"a"}}
+	f.attemptClearsDead, f.attemptSessionListed = map[string]time.Time{"dc1": clk.Now()}, map[string]bool{"dc1": true}
+	if _, ok := tm.attemptSessionsEndedByLocked("dc1", tm.maxTimingLocked()); ok {
+		t.Fatal("setup: a listed session is bounded")
+	}
+	tm.noteEndedLocked("dc1", "a", endedLeaseExpired, clk.Now())
+	if _, ok := tm.attemptSessionsEndedByLocked("dc1", tm.maxTimingLocked()); ok {
+		t.Error("a lease that ran out ends no session")
+	}
+	tm.noteEndedLocked("dc1", "a", endedTerminated, clk.Now())
+	if end, ok := tm.attemptSessionsEndedByLocked("dc1", tm.maxTimingLocked()); !ok || !end.IsZero() {
+		t.Errorf("the session's pod has stopped: end %s, bounded %v", end, ok)
+	}
 }
 
 // A record another process wrote has the runner start the manager again from

@@ -671,6 +671,13 @@ func (r *TopologyManagerRunner) prepareRestoreRepair(ctx context.Context, nn typ
 				return errors.Join(err, fmt.Errorf("repair requires the database restore fence on %s: the server that would be made writable does not have it", site))
 			}
 		}
+		if e, ok := sess.(interface {
+			EventsStopped(ctx context.Context) (bool, error)
+		}); ok {
+			if stopped, err := e.EventsStopped(c); err != nil || !stopped {
+				return errors.Join(err, fmt.Errorf("repair requires the database restore fence on %s: the server that would be made writable still runs scheduled events", site))
+			}
+		}
 		// The application fence and peer checks must precede granting writes to the repair loader.
 		if id.identified {
 			pod := tm.observeSQL(site, id.probe, start, tm.clock.Now())

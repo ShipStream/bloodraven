@@ -139,6 +139,19 @@ func (m unfencedServer) PinSession(ctx context.Context) (mysql.Session, error) {
 	return unfencedSession{s}, err
 }
 
+// eventfulServer is a site whose pinned connection reaches a server that has
+// offline_mode and still runs scheduled events.
+type eventfulServer struct{ *mockMySQL }
+
+type eventfulSession struct{ mysql.Session }
+
+func (eventfulSession) EventsStopped(context.Context) (bool, error) { return false, nil }
+
+func (m eventfulServer) PinSession(ctx context.Context) (mysql.Session, error) {
+	s, err := m.mockMySQL.PinSession(ctx)
+	return eventfulSession{s}, err
+}
+
 // The repair makes the server of its pinned connection writable, so that one
 // must have the restore's fence, whatever pooled reads say.
 func TestRestoreRepairNeedsTheFenceOnTheServerItClears(t *testing.T) {
@@ -154,6 +167,10 @@ func TestRestoreRepairNeedsTheFenceOnTheServerItClears(t *testing.T) {
 	err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), site)
 	if err == nil || !strings.Contains(err.Error(), "does not have it") || !primary.readOnly {
 		t.Fatalf("repair = %v, read-only %v; want it refused", err, primary.readOnly)
+	}
+	tm.getSite(site).mysql = eventfulServer{primary}
+	if err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), site); err == nil || !strings.Contains(err.Error(), "scheduled events") || !primary.readOnly {
+		t.Fatalf("repair = %v, read-only %v; want it refused for the events", err, primary.readOnly)
 	}
 	tm.getSite(site).mysql = primary
 	if err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), site); err != nil || primary.readOnly {

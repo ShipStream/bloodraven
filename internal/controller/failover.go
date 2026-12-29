@@ -804,6 +804,9 @@ type promoteHooks struct {
 	// it, or returns without calling it. The planned failover sends it at
 	// most once per run and process. nil sends it on every attempt.
 	flush func(send func())
+	// granting, when set, is asked right before the clears, after gate, with
+	// the session they run on (HandoffOptions.Granting).
+	granting func(ctx context.Context, sess mysql.Session) error
 	// confirmed, when set, receives the pod of the server the clears made
 	// writable: read on sess right after them (V8), so it names the pod
 	// the promotion reached, never one an earlier observation left. A read
@@ -912,6 +915,11 @@ func (f *FailoverController) promoteVerifiedFrom(ctx context.Context, sess mysql
 	}
 	if h.gate != nil {
 		if err := h.gate(ctx); err != nil {
+			return "", reached, err
+		}
+	}
+	if h.granting != nil {
+		if err := h.granting(ctx, sess); err != nil {
 			return "", reached, err
 		}
 	}

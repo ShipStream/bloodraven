@@ -13,8 +13,8 @@ import (
 
 // N6 (V8, the untested half): a promotion whose own connection cannot read
 // its pod back (the confirmation read fails once the clears landed) must
-// not leave the target's stale writablePod named: recordPromotion clears
-// it, so the answers are site-scoped until a poll reads the pod.
+// not leave the target's stale writablePod named: recordPromotion replaces
+// it by the pod the clears were sent to, which was read right before them.
 
 // unreadablePromotedPod is a handoff candidate whose identity read fails
 // once its server is writable: the promotion's confirmation read names no
@@ -44,7 +44,7 @@ func (s unreadablePromotedSession) ProbeIdentity(ctx context.Context) (mysql.Ide
 	return s.Session.ProbeIdentity(ctx)
 }
 
-func TestHandoff_PromotionWithoutPodReadBackDropsTheStalePod(t *testing.T) {
+func TestHandoff_PromotionWithoutPodReadBackNamesThePodItCleared(t *testing.T) {
 	tm, uc, _, _ := handoffTM(t)
 	tm.mu.Lock()
 	tm.getSite("dc2").writablePod = "mysql-dc2-old" // dc2 was primary before, on its old pod
@@ -57,11 +57,14 @@ func TestHandoff_PromotionWithoutPodReadBackDropsTheStalePod(t *testing.T) {
 	tm.mu.RLock()
 	pod := tm.getSite("dc2").writablePod
 	tm.mu.RUnlock()
-	if pod != "" {
-		t.Fatalf("writablePod of dc2 is %q after a promotion that named no pod, want \"\": the old pod is stale", pod)
+	if pod != "mysql-dc2-new" {
+		t.Fatalf("writablePod of dc2 is %q, want the pod the clears were sent to", pod)
 	}
-	if a := askAs(tm, "dc2", "mysql-dc2-new"); a.ActiveSite != "dc2" || a.ActivePod != "" {
-		t.Fatalf("answer names %q/%q active, want dc2 with no pod (site-scoped)", a.ActiveSite, a.ActivePod)
+	if a := askAs(tm, "dc2", "mysql-dc2-new"); a.ActiveSite != "dc2" || a.ActivePod != "mysql-dc2-new" {
+		t.Fatalf("answer names %q/%q active, want dc2 on mysql-dc2-new", a.ActiveSite, a.ActivePod)
+	}
+	if got := writerSet(tm); got != "dc2:mysql-dc2-new" {
+		t.Fatalf("the last primary's pods are %s, want the promoted one", got)
 	}
 }
 
