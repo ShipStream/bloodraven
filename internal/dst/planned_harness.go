@@ -732,6 +732,25 @@ func (pl *plannedHarness) recordOOB(ctx context.Context, rec controller.Failover
 	return nil
 }
 
+// recordOOBWriter runs the production recorder for the last-writer record w,
+// with rec when there is one; note takes rec's outcome.
+func (pl *plannedHarness) recordOOBWriter(ctx context.Context, rec controller.FailoverRecord, w controller.LastWriterWrite,
+	note func(record func() error) error) (writerErr, recErr error) {
+	recorder := pl.recorder.(controller.LastWriterRecorder)
+	if rec.IsZero() {
+		return recorder.RecordLastWriter(ctx, rec, w)
+	}
+	recErr = note(func() error {
+		var err error
+		writerErr, err = recorder.RecordLastWriter(ctx, rec, w)
+		return err
+	})
+	if recErr == nil {
+		pl.oobRecs = append(pl.oobRecs, rec)
+	}
+	return writerErr, recErr
+}
+
 // storedOOB is the out-of-band record on the object.
 func (pl *plannedHarness) storedOOB() (controller.FailoverRecord, bool) {
 	obj := pl.store.Object()

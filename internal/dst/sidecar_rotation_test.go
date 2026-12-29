@@ -39,6 +39,10 @@ func TestGenerateTrial_SidecarRotationFaultsOnlyAdd(t *testing.T) {
 					cutOff++
 				}
 				continue
+			case OpGhostBoot:
+				// Drawn from a later stream of its own
+				// (TestGenerateTrial_GhostBootsOnlyAdd).
+				continue
 			case OpSidecarRotationHeal:
 				heals++
 				if start == nil || start.K != 1 || op.Site != start.Site || op.At != start.At+start.N || op.At > tr.HealAt {

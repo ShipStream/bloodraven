@@ -16,6 +16,8 @@ import "github.com/shipstream/bloodraven/internal/state"
 //   - every member of the published demotion: its failover is under way,
 //     and a member stays a suspect until it is proven or withdrawn, even
 //     once it reads read-only (a split-brain loser the policy fenced, V7);
+//   - every site a planned failover or a maintenance handoff sent its clears
+//     to without confirming the promotion (fenceGate.unrecorded);
 //   - every site currently Writable;
 //   - every promotable site whose state is Unreachable or Unknown: the
 //     operator cannot tell it is not writable (a promotion it did not
@@ -66,6 +68,7 @@ func (tm *TopologyManager) possibleOldPrimariesLocked(candidate string) []string
 	for i, m := range members {
 		names[i] = m.site
 	}
+	names = append(names, tm.unrecordedGrantSitesLocked(tm.clock.Now())...)
 	tm.fence.mu.Unlock()
 	for _, name := range names {
 		add(name, false)

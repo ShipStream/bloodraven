@@ -109,6 +109,11 @@ type HandoffOptions struct {
 	// none). The handoff re-proves the source's fence on its pinned
 	// session, immediately before the candidate's clears, no earlier.
 	SourceClearsSettledAt func() time.Time
+	// Granting is asked right before the candidate's clears, on the session
+	// they run on: another pod of the candidate's site that may hold writes
+	// refuses them (TopologyManager.targetPodGate). withdraw is called when
+	// read_only was not cleared after all.
+	Granting func(ctx context.Context, sess mysql.Session) (withdraw func(), err error)
 	// ObservePromoted receives the identity of the pod the promotion made
 	// writable, read on the promotion's own connection (V8).
 	ObservePromoted func(probe mysql.IdentityProbe, start, end time.Time)
@@ -375,7 +380,7 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		return reproveSourceFence(gateCtx, src, srcID, fenced)
 	}
 	promotionGtid, stage, err := f.promoteVerifiedWith(ctx, candidate, candidateSite, fenced,
-		promoteHooks{confirmed: opts.ObservePromoted, gate: gate})
+		promoteHooks{confirmed: opts.ObservePromoted, gate: gate, granting: opts.Granting})
 	if err != nil {
 		if stage == promoteStageWriteAttempted {
 			writeAttempted = true

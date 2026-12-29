@@ -69,9 +69,6 @@ func mergeLastPrimary(cur *v1beta1.LastPrimaryPod, snap TopologySnapshot) *v1bet
 	if cur != nil && cur.Site == site && (pod == "" || cur.Pod == pod) && !again {
 		return cur
 	}
-	if pod == "" && cur != nil && cur.Site == site {
-		pod = cur.Pod
-	}
 	at := snap.ObservedAt
 	if at.IsZero() {
 		at = time.Now()
@@ -362,6 +359,14 @@ func (tm *TopologyManager) noteLastPrimaryLocked() {
 	if s := tm.getSite(active); s != nil {
 		pod = s.writablePod
 	}
+	if tm.fenceHolder() == tm {
+		// A manager that was replaced observes for nobody: its successor
+		// holds the set.
+		event := tm.inMemoryFailoverRecordLocked()
+		tm.fence.mu.Lock()
+		tm.observeWriterLocked(active, pod, event, tm.clock.Now())
+		tm.fence.mu.Unlock()
+	}
 	if active != tm.lastPrimarySite {
 		tm.lastPrimarySite, tm.lastPrimaryPod = active, pod
 		tm.lastPrimaryAt = tm.clock.Now()
@@ -383,9 +388,26 @@ func (tm *TopologyManager) noteLastPrimaryLocked() {
 // target until no pod of it could hold a lease (reassertPodCheckLocked,
 // candidatePodCheckLocked). Only when the promotion's own confirmation
 // named the pod: without one the record would pair the target with no pod,
-// or with a stale one, and the next observation moves it instead. Callers
-// hold tm.mu.
-func (tm *TopologyManager) notePromotedPrimaryLocked(p pendingPromotionRecord) {
+// or with a stale one, and the next observation moves it instead. The writer
+// set (last_writer.go) moves in both cases, with an unknown pod in the second;
+// adopted says that another manager of this process recorded the promotion.
+// Callers hold tm.mu.
+func (tm *TopologyManager) notePromotedPrimaryLocked(p pendingPromotionRecord, adopted bool) {
+	event, now, at := p.event, tm.clock.Now(), p.grantedAt
+	if at.IsZero() {
+		at = tm.clock.Now()
+		if adopted {
+			at = p.at
+		}
+	}
+	tm.fence.mu.Lock()
+	switch {
+	case p.writerPod != "":
+		tm.landedWriterLocked(p.target, p.writerPod, event, now)
+	default:
+		tm.grantWriterLocked(p.target, p.targetPod, event, at)
+	}
+	tm.fence.mu.Unlock()
 	if p.targetPod == "" {
 		return
 	}
@@ -395,8 +417,8 @@ func (tm *TopologyManager) notePromotedPrimaryLocked(p pendingPromotionRecord) {
 // repromotionAt is when an emergency failover may promote target before the
 // failover cooldown of lastFailover has ended, and whether it may: the
 // target is the site that failover promoted, it is the group's last
-// primary since, it answers on the very pod that was that primary, and no
-// site is writable. It returns that pod.
+// primary, the pod it answers on is the only one that may hold writes, and
+// no site is writable. It returns that pod.
 // The cooldown keeps the primary from moving back and forth between sites;
 // this moves nothing. It gives back the writes of a primary that turned
 // read-only (its sidecar's lease ran out while the operator was away, or
@@ -405,11 +427,11 @@ func (tm *TopologyManager) notePromotedPrimaryLocked(p pendingPromotionRecord) {
 // every check any other does, the old primary fence gate included.
 //
 // The pod is what makes it safe: granting writes again to the pod that had
-// them adds no writer. A replacement pod may stand beside one that is cut
-// off and still writable, and so may any pod when the operator does not know
-// which one the promotion made writable: both wait the full cooldown out,
-// and candidatePodCheckLocked after it. The promotion checks the pod again
-// on its own connection (FailoverOptions.OnlyPod).
+// them adds no writer, and neither does granting them to its replacement
+// once every pod that had them has ended or run out of its lease
+// (last_writer.go, #423). Otherwise a replacement may stand beside a pod that
+// is cut off and still writable, and waits. The promotion checks the pod
+// again on its own connection (FailoverOptions.OnlyPod).
 //
 // At least failoverRetryBackoff after the last failover and at most
 // maxReassertUndoRetries times in a row, as for a re-assert that was
@@ -426,20 +448,22 @@ func (tm *TopologyManager) repromotionAt(target string, lastFailover time.Time) 
 	if tm.lastActiveSite != "" && tm.lastActiveSite != target {
 		return time.Time{}, "", false
 	}
-	// Status stores both times to the second.
-	if tm.lastPrimarySite != target || tm.lastPrimaryPod == "" ||
-		tm.lastPrimaryAt.Truncate(time.Second).Before(lastFailover.Truncate(time.Second)) {
-		return time.Time{}, "", false
-	}
 	for i := range tm.sites {
 		if tm.sites[i].state == state.StateWritable {
 			return time.Time{}, "", false
 		}
 	}
-	if s := tm.getSite(target); s == nil || s.polledPod != tm.lastPrimaryPod {
+	s := tm.getSite(target)
+	if s == nil || s.polledPod == "" {
 		return time.Time{}, "", false
 	}
-	return lastFailover.Add(failoverRetryBackoff), tm.lastPrimaryPod, true
+	tm.fence.mu.Lock()
+	ended := tm.writersEndedLocked(target, s.polledPod)
+	tm.fence.mu.Unlock()
+	if !ended {
+		return time.Time{}, "", false
+	}
+	return lastFailover.Add(failoverRetryBackoff), s.polledPod, true
 }
 
 // failoverCooldownFrom is the event the anti-flap cooldown of an emergency
@@ -508,10 +532,11 @@ func (r *TopologyManagerRunner) syncFenceFailureRemovals(ctx context.Context, nn
 
 // notePromotedPod records the confirmation read of a lift of site (a
 // promotion or a re-assert): the pod it names becomes the site's
-// writablePod (the ActivePod of later answers) and is SQL-heard.
-func (tm *TopologyManager) notePromotedPod(site string, probe mysql.IdentityProbe, identified bool, start, end time.Time) {
+// writablePod (the ActivePod of later answers) and is SQL-heard. It returns
+// that pod.
+func (tm *TopologyManager) notePromotedPod(site string, probe mysql.IdentityProbe, identified bool, start, end time.Time) string {
 	if !identified {
-		return
+		return ""
 	}
 	pod := tm.observeSQL(site, probe, start, end)
 	tm.mu.Lock()
@@ -519,6 +544,46 @@ func (tm *TopologyManager) notePromotedPod(site string, probe mysql.IdentityProb
 		s.writablePod = pod
 	}
 	tm.mu.Unlock()
+	return pod
+}
+
+// notePromotedPodName notes pod as the one the promotion of site that is
+// recorded next made writable, when no confirmation read named it.
+func (tm *TopologyManager) notePromotedPodName(site, pod string) {
+	tm.mu.Lock()
+	if s := tm.getSite(site); s != nil {
+		s.writablePod = pod
+	}
+	tm.promotedPodNoted = site
+	tm.mu.Unlock()
+}
+
+// notePromotionAcknowledged is notePromotionConfirmed for a promotion whose
+// clears the server host acknowledged at ackAt while the read that confirms
+// them failed: that server is writable, and its pod is the one the answers
+// name and the writer set holds (#415).
+func (tm *TopologyManager) notePromotionAcknowledged(site, host string, ackAt time.Time) {
+	if host == "" {
+		return
+	}
+	tm.notePromotionConfirmed(site, mysql.IdentityProbe{Hostname: host}, ackAt, ackAt)
+}
+
+// promotedPodUnknown reports whether the promotion of site that is pending
+// names no pod although the site's server says which pod it runs in. The
+// answers name no site then (AnswerActiveSite), so the demotion of the old
+// primaries stands until a poll reads the target (settlePromotedPod).
+func (tm *TopologyManager) promotedPodUnknown(site string) bool {
+	tm.mu.RLock()
+	s := tm.getSite(site)
+	unknown := tm.promotedSite == site && s != nil && s.writablePod == ""
+	tm.mu.RUnlock()
+	if !unknown {
+		return false
+	}
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	return h.fence.sqlIdentified[site]
 }
 
 // notePromotionConfirmed is notePromotedPod for a promotion that is
@@ -526,10 +591,11 @@ func (tm *TopologyManager) notePromotedPod(site string, probe mysql.IdentityProb
 // named (V8). The emergency failover, the maintenance handoff and the
 // planned run call it with the read on their promotion's own connection.
 func (tm *TopologyManager) notePromotionConfirmed(site string, probe mysql.IdentityProbe, start, end time.Time) {
-	tm.notePromotedPod(site, probe, true, start, end)
+	pod := tm.notePromotedPod(site, probe, true, start, end)
 	tm.mu.Lock()
 	tm.promotedPodNoted = site
 	tm.mu.Unlock()
+	tm.nameUnrecordedGrant(site, pod)
 }
 
 // noteLegacyGrant labels a promotion the fence gate allowed on the legacy

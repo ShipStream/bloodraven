@@ -362,15 +362,26 @@ func TestPrimaryReassert_ReplacementNotLiftedWhileOldPodUnproven(t *testing.T) {
 			t.Fatalf("the replacement was lifted at tick %d with the old pod unproven", i)
 		}
 	}
-	// The old pod's sidecar fences it at last: the replacement is lifted.
+	// The old pod's sidecar fences it at last. That alone lifts nothing: a
+	// safety net of that pod may clear the fence again (#416).
 	h.clock.Advance(3 * time.Second)
-	h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateFenced, "", false)
+	for i := 0; i < 4; i++ {
+		h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateFenced, "", false)
+		h.demoted()
+		h.tick()
+		if !dc1.isReadOnly() {
+			t.Fatalf("the replacement was lifted at tick %d on a read-only answer of the old pod", i)
+		}
+	}
+	// It stops, and the kubelet starts it no more: the replacement is lifted.
+	h.clock.Advance(3 * time.Second)
+	h.askEnding("dc1", "mysql-dc1-a")
 	for i := 0; i < 6 && dc1.isReadOnly(); i++ {
 		h.demoted()
 		h.tick()
 	}
 	if dc1.isReadOnly() {
-		t.Fatal("the replacement was not lifted once the old pod proved its fence")
+		t.Fatal("the replacement was not lifted once the old pod had ended")
 	}
 }
 

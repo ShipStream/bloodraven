@@ -29,6 +29,12 @@ const (
 	// delete.
 	terminationLingerCap = 30 * time.Second
 
+	// terminationRepeat is how long the sidecar of a pod that was neither
+	// writable at SIGTERM nor the active one repeats that its mysqld
+	// stopped, without an acknowledgement: the operator may hold the pod's
+	// end against a later promotion, and needs it only once.
+	terminationRepeat = 5 * time.Second
+
 	// terminationStopMargin is how much longer than terminationLingerCap
 	// the daemon waits for the monitor before it stops regardless.
 	terminationStopMargin = 2 * time.Second
@@ -52,6 +58,13 @@ type terminationState struct {
 	// wasWritable is whether MySQL may have been writable at SIGTERM: last
 	// seen writable, or a kill was armed.
 	wasWritable bool
+	// wasActive is whether the operator's latest answer that named an
+	// active site named this pod: a later promotion of its site waits for
+	// proof that this pod stopped, so its report is repeated like a
+	// writable one's although MySQL read read-only at SIGTERM.
+	wasActive bool
+	// goneSince is when a scan first found no mysqld since SIGTERM.
+	goneSince time.Time
 	// killTried is set once the termination tried to kill mysqld, and
 	// killed once it did.
 	killTried bool
@@ -87,15 +100,17 @@ type terminationState struct {
 //     killed) with Terminating, which the operator takes as proof that this
 //     pod's mysqld stopped for good. A killed or absent state from before
 //     SIGTERM is not reported as that proof;
-//   - if MySQL may have been writable at SIGTERM, repeats that report every
-//     second until the operator acknowledges it (AckTerminated naming this
-//     pod) or answers without protocol 3. The operator acknowledges it only
-//     once it has published a demotion of this site, so the first reports
-//     usually go unacknowledged while it detects the loss;
+//   - repeats that report every second until the operator acknowledges it
+//     (AckTerminated naming this pod) or answers without protocol 3. The
+//     operator acknowledges it once the Kubernetes API lists the pod as
+//     being deleted and, for a pod a later decision rests on, the end is
+//     stored; before that only once it has published a demotion of this
+//     site;
 //   - ends (TerminationDone) when, with no mysqld running, that
 //     acknowledgement or protocol 2 answer arrives, or, if MySQL was not
-//     writable at SIGTERM (a follower), after one attempt to report it; and
-//     in any case after terminationLingerCap.
+//     writable at SIGTERM and the operator did not name this pod the active
+//     one (a follower), terminationRepeat after mysqld stopped; and in any
+//     case after terminationLingerCap.
 //
 // Without an operator lease (no operator or no site identity) or a killer
 // that can see mysqld's processes, nothing can be proven, and it ends at
@@ -107,7 +122,7 @@ func (f *FencingMonitor) BeginTermination() {
 		f.mu.Unlock()
 		return
 	}
-	f.term = terminationState{active: true, start: now, wasWritable: f.lastSeenWritable || f.killArmed}
+	f.term = terminationState{active: true, start: now, wasWritable: f.lastSeenWritable || f.killArmed, wasActive: f.namedActive}
 	wasWritable := f.term.wasWritable
 	// A kill or absence from before SIGTERM may have been followed by a
 	// restarted mysqld; it is no evidence that mysqld stopped for good.
@@ -232,6 +247,9 @@ func (f *FencingMonitor) terminationStep() bool {
 	f.mu.Lock()
 	wasGone := f.term.gone
 	f.term.gone = gone
+	if gone && !wasGone {
+		f.term.goneSince = now
+	}
 	if !gone {
 		// A mysqld runs (again), or absence cannot be verified: what was
 		// reported or acknowledged before does not stand.
@@ -269,7 +287,7 @@ func (f *FencingMonitor) terminationStep() bool {
 		f.finishTermination(terminationDoneAcknowledged)
 	case t.legacy:
 		f.finishTermination(terminationDoneLegacy)
-	case !t.wasWritable:
+	case !t.wasWritable && !t.wasActive && now.Sub(t.goneSince) >= terminationRepeat:
 		f.finishTermination(terminationDoneNotWritable)
 	default:
 		return false

@@ -242,11 +242,24 @@ type trackedAttempt struct {
 	// retireW is the retired marker's write; a resolution that retires the
 	// attempt again while it runs waits for it instead of sending another.
 	retireW *attemptWrite
-	// flagStored is, per store, the Supersedable value of the prepared
-	// copy it acknowledged (or the restore read): persistAttemptFlag
-	// writes supersedable to every store that holds the prepared marker
-	// with another value.
-	flagStored map[AttemptStoreKind]bool
+	// flagStored is, per store, the flags of the prepared copy it
+	// acknowledged (or the restore read): persistAttemptFlag writes the
+	// flags to every store that holds the prepared marker with others.
+	flagStored map[AttemptStoreKind]attemptFlags
+	// flagUnknown are the stores a write of the prepared marker failed to
+	// with an outcome that is not known, since the last one they
+	// acknowledged: which flags they hold is not known either.
+	flagUnknown map[AttemptStoreKind]bool
+	// preparedInFlight counts, per store, the writes of the prepared marker
+	// that have not answered.
+	preparedInFlight map[AttemptStoreKind]int
+	// otherPod: the latest resolution read the candidate's site on another
+	// pod than the one the attempt's clears went to (Candidate.Hostname),
+	// which it found excluded (attemptCandidateExcluded). A landed attempt
+	// is then recorded with that earlier pod as its writer, and landedPod
+	// is the pod of the candidate the resolution read otherwise.
+	otherPod  bool
+	landedPod string
 	// touched is when this process last used the attempt (reuse window).
 	touched time.Time
 	// unresolvedReason is why its outcome is unproven, "" when it is not
@@ -285,6 +298,44 @@ type trackedAttempt struct {
 	// (attempt_session_stuck.go).
 	sessionListedSince  time.Time
 	sessionStuckDemoted bool
+}
+
+// attemptFlags are the flags of a prepared marker that change after it was
+// written.
+type attemptFlags struct{ supersedable, candidateEnded bool }
+
+func (a EmergencyAttempt) flags() attemptFlags {
+	return attemptFlags{supersedable: a.Supersedable, candidateEnded: a.CandidateEnded}
+}
+
+// candidateEndStoredLocked reports whether every store that holds the
+// prepared marker holds that the candidate's pod has ended. Callers hold
+// t.mu.
+func (t *trackedAttempt) candidateEndStoredLocked() bool {
+	stored := false
+	for _, n := range t.preparedInFlight {
+		if n > 0 {
+			// It may land after the flagged copy, without the flag.
+			return false
+		}
+	}
+	for kind, phase := range t.durable {
+		if phase != AttemptPhasePrepared {
+			continue
+		}
+		if !t.flagStored[kind].candidateEnded || t.flagUnknown[kind] {
+			return false
+		}
+		stored = true
+	}
+	// One that may hold it without the flag is written first
+	// (persistAttemptFlag): a restarted operator would read it there.
+	for kind, phase := range t.mayHold {
+		if phase == AttemptPhasePrepared && (t.durable[kind] != AttemptPhasePrepared || !t.flagStored[kind].candidateEnded) {
+			return false
+		}
+	}
+	return stored
 }
 
 // snapshot returns the marker and its flags.
@@ -779,9 +830,10 @@ func (tm *TopologyManager) noteAttemptDurable(t *trackedAttempt, kind AttemptSto
 		t.durable[kind] = a.Phase
 		if a.Phase == AttemptPhasePrepared {
 			if t.flagStored == nil {
-				t.flagStored = make(map[AttemptStoreKind]bool)
+				t.flagStored = make(map[AttemptStoreKind]attemptFlags)
 			}
-			t.flagStored[kind] = a.Supersedable
+			t.flagStored[kind] = a.flags()
+			delete(t.flagUnknown, kind)
 		}
 	}
 	t.mu.Unlock()
@@ -822,13 +874,18 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 		}
 		if tm.attemptIOInline() {
 			for _, kind := range attemptStoreKinds {
-				if err := store.WriteAttempt(wctx, kind, a); err != nil {
+				t.beginPreparedWrite(kind, a.Phase)
+				err := store.WriteAttempt(wctx, kind, a)
+				if err != nil {
 					fail(kind, err)
-					continue
+				} else {
+					tm.noteAttemptDurable(t, kind, a)
 				}
-				tm.noteAttemptDurable(t, kind, a)
-				finish(nil)
-				return
+				t.endPreparedWrite(kind, a.Phase)
+				if err == nil {
+					finish(nil)
+					return
+				}
 			}
 			finish(attemptWriteErrors(errs))
 			return
@@ -842,6 +899,7 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 		// Lease is released only once no write of this manager can be
 		// sent (joinWork).
 		write := func(kind AttemptStoreKind) {
+			t.beginPreparedWrite(kind, a.Phase)
 			tm.detachedWork.Add(1)
 			go func() {
 				defer tm.detachedWork.Done()
@@ -858,10 +916,12 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 				pending--
 				if r.err == nil {
 					tm.noteAttemptDurable(t, r.kind, a)
+					t.endPreparedWrite(r.kind, a.Phase)
 					finish(nil)
 					continue
 				}
 				fail(r.kind, r.err)
+				t.endPreparedWrite(r.kind, a.Phase)
 				if !fallback {
 					fallback = true
 					pending++
@@ -902,6 +962,35 @@ func attemptWriteRefused(err error) bool {
 		errors.Is(err, errAttemptStoreTerminating)
 }
 
+// beginPreparedWrite and endPreparedWrite count the writes of t's prepared
+// marker to kind that have not answered. No others are sent beside one
+// (persistAttemptFlag): which lands last is not known. The outcome is noted
+// before endPreparedWrite.
+func (t *trackedAttempt) beginPreparedWrite(kind AttemptStoreKind, phase AttemptPhase) {
+	if phase != AttemptPhasePrepared {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.beginPreparedWriteLocked(kind)
+}
+
+func (t *trackedAttempt) beginPreparedWriteLocked(kind AttemptStoreKind) {
+	if t.preparedInFlight == nil {
+		t.preparedInFlight = make(map[AttemptStoreKind]int)
+	}
+	t.preparedInFlight[kind]++
+}
+
+func (t *trackedAttempt) endPreparedWrite(kind AttemptStoreKind, phase AttemptPhase) {
+	if phase != AttemptPhasePrepared {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.preparedInFlight[kind]--
+}
+
 // noteAttemptWriteUnknown records that a write of t in phase to kind
 // failed with err: one whose outcome is unknown may hold the marker in
 // that phase (mayHold).
@@ -915,6 +1004,12 @@ func (tm *TopologyManager) noteAttemptWriteUnknown(t *trackedAttempt, kind Attem
 	}
 	if got, ok := t.mayHold[kind]; !ok || attemptPhaseRank(phase) > attemptPhaseRank(got) {
 		t.mayHold[kind] = phase
+	}
+	if phase == AttemptPhasePrepared {
+		if t.flagUnknown == nil {
+			t.flagUnknown = make(map[AttemptStoreKind]bool)
+		}
+		t.flagUnknown[kind] = true
 	}
 	t.mu.Unlock()
 }
@@ -1019,10 +1114,11 @@ func (tm *TopologyManager) startRetireWrite(ctx context.Context, t *trackedAttem
 	return w
 }
 
-// persistAttemptFlag writes t's supersedable flag to every store that
-// holds its prepared marker with another value, without waiting: the flag
-// in memory is what this process acts on, and the stored one is what a
-// restarted operator or a new leader starts from (RestoreAttempts). The
+// persistAttemptFlag writes t's flags (supersedable, and whether its
+// candidate's pod has ended) to every store that holds its prepared marker
+// with others, without waiting: the flags in memory are what this process
+// acts on, and the stored ones are what a restarted operator or a new
+// leader starts from (RestoreAttempts). The
 // writes are phase writes (writes, phaseWrites), so a retired write and a
 // removal of the attempt wait for them, and a write that fails is sent
 // again after the next resolution. An attempt that has ended, was
@@ -1031,15 +1127,23 @@ func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAtt
 	if tm.attempt.store == nil {
 		return
 	}
+	a, _, _, _ := t.snapshot()
+	h := tm.lockFenceHolder()
+	ended := a.Candidate.Hostname != "" && h.stoppedLocked(a.Candidate.Site, a.Candidate.Hostname)
+	h.fence.mu.Unlock()
 	t.mu.Lock()
-	if t.ended || t.committed || t.retirePending != "" || t.a.Phase != AttemptPhasePrepared {
+	if t.ended || t.committed || t.retirePending != "" || t.a.Phase != AttemptPhasePrepared || t.deleting || t.retiringLocked() {
 		t.mu.Unlock()
 		return
 	}
-	want := t.supersedable
+	want := attemptFlags{supersedable: t.supersedable, candidateEnded: ended}
 	var kinds []AttemptStoreKind
 	for _, kind := range attemptStoreKinds {
-		if t.durable[kind] == AttemptPhasePrepared && t.flagStored[kind] != want {
+		if t.preparedInFlight[kind] > 0 {
+			continue // sent once that one has answered, by a later call
+		}
+		if (t.durable[kind] == AttemptPhasePrepared && (t.flagStored[kind] != want || t.flagUnknown[kind])) ||
+			(want.candidateEnded && t.mayHold[kind] == AttemptPhasePrepared && t.durable[kind] != AttemptPhasePrepared) {
 			kinds = append(kinds, kind)
 		}
 	}
@@ -1047,12 +1151,17 @@ func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAtt
 		t.mu.Unlock()
 		return
 	}
-	t.a.Supersedable = want
-	a := t.a
-	t.mu.Unlock()
-	store := tm.attempt.store
+	t.a.Supersedable, t.a.CandidateEnded = want.supersedable, want.candidateEnded
+	a = t.a
+	// Registered under the lock the check was made under: a retired write or a
+	// removal that starts now waits for these.
 	t.writes.Add(1)
 	t.phaseWrites.Add(1)
+	for _, kind := range kinds {
+		t.beginPreparedWriteLocked(kind)
+	}
+	t.mu.Unlock()
+	store := tm.attempt.store
 	run := func() {
 		defer t.writes.Done()
 		defer t.phaseWrites.Done()
@@ -1062,10 +1171,11 @@ func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAtt
 			if err := store.WriteAttempt(wctx, kind, a); err != nil {
 				tm.noteAttemptWriteUnknown(t, kind, a.Phase, err)
 				tm.logger.Warn("emergency promotion attempt: the marker's supersedable flag not stored; retried after the next resolution",
-					"attempt", a.ID, "store", string(kind), "supersedable", a.Supersedable, "error", err)
-				continue
+					"attempt", a.ID, "store", string(kind), "supersedable", a.Supersedable, "candidateEnded", a.CandidateEnded, "error", err)
+			} else {
+				tm.noteAttemptDurable(t, kind, a)
 			}
-			tm.noteAttemptDurable(t, kind, a)
+			t.endPreparedWrite(kind, a.Phase)
 		}
 	}
 	if tm.attemptIOInline() {
@@ -1076,6 +1186,20 @@ func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAtt
 			defer tm.detachedWork.Done()
 			run()
 		}()
+	}
+}
+
+// retiringLocked reports whether a retired write of t is under way. Callers
+// hold t.mu.
+func (t *trackedAttempt) retiringLocked() bool {
+	if t.retireW == nil {
+		return false
+	}
+	select {
+	case <-t.retireW.done:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -1512,7 +1636,15 @@ func (tm *TopologyManager) commitEmergencyPromotion(ctx context.Context, run *em
 	if !candidateWasWritable {
 		tm.noteLegacyGrant(candidate, grant)
 	}
-	seq := tm.recordPromotionAt(ctx, at, now, candidate, promotionGtid, "")
+	writerPod := ""
+	if run != nil {
+		run.t.mu.Lock()
+		if run.t.otherPod {
+			writerPod = a.Candidate.Hostname
+		}
+		run.t.mu.Unlock()
+	}
+	seq := tm.recordPromotionBy(ctx, at, now, candidate, promotionGtid, "", writerPod)
 	if run != nil {
 		run.t.mu.Lock()
 		run.t.committedSeq = seq
@@ -1538,7 +1670,14 @@ func (tm *TopologyManager) commitEmergencyPromotion(ctx context.Context, run *em
 		metrics.FailoversTotal.WithLabelValues(candidate).Inc()
 	}
 	tm.resetCatchUpRefusals()
-	tm.clearDemotion()
+	if tm.promotedPodUnknown(candidate) {
+		// The answers name no site until a poll reads which pod of the
+		// candidate serves, so only the demotion keeps the old primaries
+		// fenced (settleKeptDemotion).
+		tm.keepDemotionFor(candidate)
+	} else {
+		tm.clearDemotion()
+	}
 	tm.setAttemptUnresolvedGauge()
 	return first
 }
@@ -1592,7 +1731,10 @@ func (tm *TopologyManager) keepForRecordLocked(seq int64) int64 {
 // patch whose record admission strips would otherwise remove the only
 // durable copy of the attempt with it.
 func (tm *TopologyManager) writeFailoverRecord(ctx context.Context, rec FailoverRecord) error {
-	err := tm.failoverState.RecordFailoverState(ctx, rec)
+	// The last-writer record goes in the same write, so no restart finds the
+	// failover without the pod that took its writes (last_writer.go). Its own
+	// failure leaves it dirty for the next poll and holds nothing back here.
+	_, err := tm.writeLastWriter(ctx, rec)
 	if err != nil && !errors.Is(err, errFailoverWatermarkTooLarge) {
 		return err
 	}
@@ -1741,14 +1883,14 @@ func (tm *TopologyManager) RestoreAttempts(ctx context.Context) error {
 		for _, a := range as {
 			t := merged[a.ID]
 			if t == nil {
-				t = &trackedAttempt{a: a, durable: map[AttemptStoreKind]AttemptPhase{}, flagStored: map[AttemptStoreKind]bool{}}
+				t = &trackedAttempt{a: a, durable: map[AttemptStoreKind]AttemptPhase{}, flagStored: map[AttemptStoreKind]attemptFlags{}}
 				merged[a.ID] = t
 			} else if attemptStateNewer(a, t.a) {
 				t.a = a
 			}
 			t.durable[kind] = a.Phase
 			if a.Phase == AttemptPhasePrepared {
-				t.flagStored[kind] = a.Supersedable
+				t.flagStored[kind] = a.flags()
 			}
 		}
 	}
@@ -1774,11 +1916,15 @@ func (tm *TopologyManager) RestoreAttempts(ctx context.Context) error {
 			// the old primaries demoted until the first resolution decides.
 			t.supersedable = true
 			for kind, phase := range t.durable {
-				if phase == AttemptPhasePrepared && !t.flagStored[kind] {
+				if phase == AttemptPhasePrepared && !t.flagStored[kind].supersedable {
 					t.supersedable = false
 				}
 			}
 			t.a.Supersedable = t.supersedable
+			// Its candidate's pod has ended only when every prepared copy
+			// says so, too: a copy without the flag may be the later one, of
+			// a pod that was heard again.
+			t.a.CandidateEnded = t.candidateEndStoredLocked()
 			t.unresolvedReason, t.unresolvedSince = "restored at operator start; not resolved yet", now
 			// The process that sent its clears gave up or lost its
 			// leadership before this one read the marker, and its clears
@@ -1797,11 +1943,27 @@ func (tm *TopologyManager) RestoreAttempts(ctx context.Context) error {
 				"attempt", t.a.ID, "candidate", t.a.Candidate.Site, "reason", "restored at operator start; resolved on the first poll")
 		}
 	}
+	tm.restoreAttemptCandidateEnds(merged, now)
 	// The demotion of the old members stays published while the
 	// candidate may be writable.
 	tm.publishUnresolvedDemotions()
 	tm.setAttemptUnresolvedGauge()
 	return nil
+}
+
+// restoreAttemptCandidateEnds takes up what the restored markers hold about
+// their candidates' pods having ended.
+func (tm *TopologyManager) restoreAttemptCandidateEnds(restored map[string]*trackedAttempt, now time.Time) {
+	h := tm.fenceHolder()
+	for _, t := range restored {
+		// Tracked already, so others write its flags.
+		a, _, _, _ := t.snapshot()
+		if c := a.Candidate; a.Phase == AttemptPhasePrepared && a.CandidateEnded && c.Hostname != "" {
+			h.fence.mu.Lock()
+			h.noteEndedLocked(c.Site, c.Hostname, endedTerminated, now)
+			h.fence.mu.Unlock()
+		}
+	}
 }
 
 // noteAttemptsUnknown records that the markers could not be read.
@@ -2065,6 +2227,20 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	if err != nil {
 		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's identity could not be read: %v", err))
 	}
+	// The candidate's site answers from another pod than the attempt's
+	// clears went to (#415): what this server says of itself is no
+	// evidence about that pod, which may be cut off and still writable. The
+	// attempt stays unresolved, as while the candidate is unreachable, until
+	// that pod is excluded. Then its session is over, nothing is killed on
+	// this server, and the site's data decides as usual.
+	otherPod := a.Candidate.Hostname != "" && cur.Hostname != "" && a.Candidate.Hostname != cur.Hostname
+	if otherPod && !tm.attemptCandidateExcluded(a) {
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's site answers from pod %s, and pod %s, which the promotion's writes went to, is not proven stopped or out of its lease",
+			cur.Hostname, a.Candidate.Hostname))
+	}
+	t.mu.Lock()
+	t.otherPod, t.landedPod = otherPod, ""
+	t.mu.Unlock()
 	// Step 3: a clone replaced the data; nothing that landed survives.
 	if a.Candidate.ServerUUID != "" && cur.ServerUUID != "" && !strings.EqualFold(a.Candidate.ServerUUID, cur.ServerUUID) {
 		return tm.endAttempt(ctx, t, a, AttemptSuperseded, "the candidate runs under another server_uuid (a clone replaced its data)")
@@ -2077,7 +2253,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	// earlier (noteAttemptSessionGone): a listing that failed, or a session
 	// that cannot list, proves nothing.
 	listed, gone := false, true
-	if a.Candidate.ConnID != 0 && !differentBoot && a.Candidate.ConnID != cur.ConnectionID {
+	if a.Candidate.ConnID != 0 && !otherPod && !differentBoot && a.Candidate.ConnID != cur.ConnectionID {
 		var st attemptSessionListing
 		st, err = tm.killAttemptSession(ctx, sess, a.Candidate.ConnID)
 		listed, gone = st == attemptSessionListedState, st == attemptSessionGoneState
@@ -2102,9 +2278,18 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 		tm.noteAttemptSessionGone(t)
 	}
 	// Step 5: the flags and the set, on this session.
+	idStart := tm.clock.Now()
 	id, err := probeSessionIdentity(ctx, sess)
 	if err != nil {
 		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's flags could not be read: %v", err))
+	}
+	if id.identified {
+		pod := tm.observeSQL(a.Candidate.Site, id.probe, idStart, tm.clock.Now())
+		if !otherPod && a.Candidate.Hostname != "" {
+			t.mu.Lock()
+			t.landedPod = pod
+			t.mu.Unlock()
+		}
 	}
 	if !id.probe.ReadOnly {
 		return tm.landedBehind(ctx, t, a, newer, "the candidate is writable", nil)
@@ -2473,6 +2658,13 @@ func (tm *TopologyManager) landed(ctx context.Context, t *trackedAttempt, a Emer
 		oldPrimary = a.Members[0]
 	}
 	tm.resolvedSignal(a, AttemptLanded, why)
+	t.mu.Lock()
+	pod := t.landedPod
+	t.mu.Unlock()
+	if pod != "" {
+		// The pod the clears went to answered: the promotion is its.
+		tm.notePromotedPodName(a.Candidate.Site, pod)
+	}
 	if tm.commitEmergencyPromotion(ctx, &emergencyAttemptRun{t: t}, a.Candidate.Site, watermark,
 		a.CandidateWasWritable, grantOfLegacyPaths(a.LegacyPaths)) && tm.EmergencyFailoverCallback != nil {
 		tm.EmergencyFailoverCallback(ctx, a.Candidate.Site, oldPrimary)

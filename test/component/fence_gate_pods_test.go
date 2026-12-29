@@ -85,6 +85,16 @@ func (h *testHarness) ask(site, pod string, state sidecar.FenceState, token stri
 	})
 }
 
+// askEnding is pod's sidecar reporting on SIGTERM that its mysqld stopped,
+// while the Kubernetes API lists the pod as being deleted.
+func (h *testHarness) askEnding(site, pod string) sidecar.ActiveSiteAnswer {
+	a, _ := h.tm.AnswerActiveSiteFrom(&sidecar.SidecarReport{
+		Site: site, Pod: pod, Protocol: sidecar.FenceProtocol, ReachableForMs: time.Hour.Milliseconds(),
+		Fence: sidecar.FenceReport{State: sidecar.FenceStateAbsent}, Terminating: true,
+	}, controller.AuxRequest{Accepted: true, Listed: []controller.ListedPod{{Name: pod, Site: site, Ending: true}}})
+	return a
+}
+
 // tick advances the fake clock one poll interval and polls.
 func (h *testHarness) tick() {
 	h.clock.Advance(2 * time.Second)

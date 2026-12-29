@@ -276,6 +276,7 @@ func TestEffectiveActiveSite_FailedReadLeavesTheTrackerUnread(t *testing.T) {
 	if got := tm.SidecarActiveSite(nil).ActiveSite; got != "dc1" {
 		t.Fatalf("setup: active site %q, want dc1", got)
 	}
+	tm.notePromotedPodName("dc2", "mysql-dc2-a")
 	tm.recordFailover(context.Background(), tm.clock.Now(), "dc2", "")
 	// The first poll after the promotion reads neither site.
 	failSite(site0)

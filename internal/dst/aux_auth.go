@@ -139,7 +139,25 @@ func (r *trialRunner) auxRequestFor(report *sidecar.SidecarReport) controller.Au
 	}
 	r.aux.cached[report.Pod] = true
 	req.Accepted = true
+	req.Listed = r.listedPods()
 	return req
+}
+
+// listedPods is the group's pods as the operator's informer lists them: every
+// site's current pod, a deleted one until its sidecar stopped reporting, and a
+// ghost, which its lost node keeps terminating.
+func (r *trialRunner) listedPods() []controller.ListedPod {
+	var out []controller.ListedPod
+	for _, site := range r.trial.SiteNames {
+		out = append(out, controller.ListedPod{Name: r.podName(site), Site: site})
+		if g := r.ghosts[site]; g != nil && g.replaced {
+			out = append(out, controller.ListedPod{Name: g.pod, Site: site, Ending: true})
+		}
+	}
+	for _, l := range r.lingering {
+		out = append(out, controller.ListedPod{Name: l.pod, Site: l.site, Ending: true})
+	}
+	return out
 }
 
 // answerAux answers a simulated sidecar's report as the operator's handler

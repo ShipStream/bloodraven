@@ -141,6 +141,24 @@ func (r *authRig) pod(name string) *corev1.Pod {
 
 var authTokenSeq atomic.Int64
 
+// deleting sets pod's deletion timestamp, as the API server does before the
+// kubelet sends its containers SIGTERM; the object stays until they stopped.
+func (r *authRig) deleting(name string) {
+	r.t.Helper()
+	ctx := context.Background()
+	var p corev1.Pod
+	if err := r.pods.Get(ctx, client.ObjectKey{Namespace: authNS, Name: name}, &p); err != nil {
+		r.t.Fatal(err)
+	}
+	p.Finalizers = []string{"test/kubelet"}
+	if err := r.pods.Update(ctx, &p); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := r.pods.Delete(ctx, &p); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
 // mint is a projected token of pod, valid for an hour; valid: the
 // TokenReview API knows it.
 func (r *authRig) mint(pod string, aud []string, valid bool) string {
@@ -195,7 +213,7 @@ func (r *authRig) send(rep *sidecar.SidecarReport, token, remote string) sidecar
 	if res.Listed != nil {
 		req.Listed = make([]controller.ListedPod, len(res.Listed))
 		for i, p := range res.Listed {
-			req.Listed[i] = controller.ListedPod{Name: p.Name, Site: p.Site}
+			req.Listed[i] = controller.ListedPod{Name: p.Name, Site: p.Site, Ending: p.Ending, Terminal: p.Terminal}
 		}
 	}
 	a, ok := r.h.tm.AnswerActiveSiteFrom(rep, req)
@@ -331,6 +349,7 @@ func TestFenceGateAuth_ForgedReportsKeepThePodGoneRTO(t *testing.T) {
 	r.witness()
 	r.ask("dc1", authDC1, sidecar.FenceStateWritable, "", false)
 	r.h.dc1MySQL.setError(errDown)
+	r.deleting(authDC1)
 	start := r.h.clock.Now()
 	acked := false
 	for i := 0; i < 8 && !r.h.dc2Granted(); i++ {
@@ -388,6 +407,7 @@ func TestFenceGateAuth_TokenProvesOnlyItsOwnPod(t *testing.T) {
 	}
 	published := r.h.clock.Now()
 	stolen := r.tokens[authDC1]
+	r.deleting(authDC1)
 	if a := r.send(authReport("dc1", "mysql-lion-dc1-b", sidecar.FenceStateAbsent, token, true), stolen, authAttacker); a.Accepted || a.AckTerminated != "" {
 		t.Fatalf("pod A's token replayed for pod B answered %+v", a)
 	}

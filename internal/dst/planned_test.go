@@ -14,10 +14,12 @@ import (
 // 1..2000. The actors draw from a stream of their own (§15.1, D18); this
 // pins that adding them, or any later actor-stream change, leaves every
 // existing seed's fault schedule byte-identical. A deliberate change to the
-// fault generator updates it knowingly. It last changed when a long held
-// clear's cut was drawn apart from its stall (holdClear's isolate shorter
-// than n in half of them, and cut=sidecarOperator or sidecarStopped in two
-// in three, drawn last in the attempt marker stream); before that, when a
+// fault generator updates it knowingly. It last changed when a ghost's
+// replacement could boot beside it (ghostBoot, a stream of its own); before
+// that, when a long held clear's cut was drawn apart from its stall
+// (holdClear's isolate shorter than n in half of them, and
+// cut=sidecarOperator or sidecarStopped in two in three, drawn last in the
+// attempt marker stream); before that, when a
 // trial with such a long held clear was made to run its settle after the
 // clear's latest release (Polls; the OnlyAdd tests compare the schedule at
 // its unextended length); before that, when an evaluated held clear could
@@ -38,7 +40,7 @@ import (
 // were added. Like the own-loss evidence faults, the binary log rotation
 // faults and the data-directory regress before them, they come from a
 // stream of their own and only add ops, which the OnlyAdd tests pin.
-const scheduleGolden = "a3ec148d25cc669118a955f7ae1edf5bc6e7c08758c49fc9442c1c792f1ef420"
+const scheduleGolden = "76de8afb04e739b12c22d5ade530d073e2b311f0eb9e0c45650f540361fee2b7"
 
 // scheduleGoldenBeforeFlushFaults is the same hash at the commit before the
 // planned-failover actors and the rotation faults existed. The rotation
@@ -57,7 +59,7 @@ func TestGenerateTrial_FlushFaultsOnlyAdd(t *testing.T) {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
-			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
+			if isAuxAuthOp(op) || isAttemptFaultOp(op) || isGhostBootOp(op) {
 				// Authentication faults: a stream of its own, drawn later
 				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
 				// faults: a later stream of their own

@@ -3,6 +3,7 @@ package dst
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,9 +18,9 @@ import (
 //
 // OpTerminatePod deletes Site's pod: its sidecar, still reaching the
 // operator, reports mysqld stopped during its termination (state absent,
-// Terminating), every poll until the operator acknowledges it (only once a
-// demotion of the site is published) or the 30s linger cap passes, once
-// for a follower; the site's MySQL is down until an OpBootReplacement boots
+// Terminating) while the operator's informer lists the pod as being deleted,
+// every poll until the operator acknowledges it or the 30s linger cap passes
+// (5s for a follower); the site's MySQL is down until an OpBootReplacement boots
 // its replacement, which reports under the next pod name.
 // The real sidecar sends that report from its termination linger
 // (sidecar.FencingMonitor.BeginTermination), which needs a mysqld process
@@ -53,6 +54,13 @@ import (
 //     site active, addressed to its pod or to no pod, without demoting it
 //     (relayRenewal): the sidecar's relay renewal, taken at the most it
 //     can extend to (the ghost is assumed not to learn the demotion).
+//
+// OpGhostBoot boots the replacement of a ghost's pod while the ghost still
+// runs (Op.Fenced: fenced): the operator reads the site's MySQL read-only
+// again, holding everything, and the replacement's own sidecar runs. A grant
+// to it while the ghost may still be writable is two writable servers of one
+// site (issues #415 and #416: TwoWritersAtGrant counts the grant's own site,
+// and GhostPodPromoted). It does nothing without a ghost.
 const (
 	OpTerminatePod OpKind = "terminatePod"
 	OpGhostPod     OpKind = "ghostPod"
@@ -60,6 +68,7 @@ const (
 	// deleted: OpRecover under a kind of its own, so the pod faults can be
 	// told apart from the rest of a schedule (TestGenerateTrial_PodFaultsOnlyAdd).
 	OpBootReplacement OpKind = "bootReplacementPod"
+	OpGhostBoot       OpKind = "ghostBoot"
 )
 
 // isPodFaultOp reports whether op is one of the pod faults.
@@ -103,9 +112,38 @@ func podFaults(seed uint64, names []string, warmup, faultWindow, healAt int) []O
 	return ops
 }
 
-// terminationLingerPolls is the sidecar's termination linger cap
-// (30s) in polls.
-const terminationLingerPolls = 30
+// ghostBootStream salts the PRNG stream of the ghosts' replacement boots.
+const ghostBootStream = 0x3c6ef372fe94f82b
+
+// ghostBoots draws, for two in three of a trial's ghosts (ops holds them), the
+// boot of the replacement 0 to 9 polls after the pod was replaced and before
+// the ghost is gone.
+func ghostBoots(seed uint64, ops []Op, healAt int) []Op {
+	rng := rand.New(rand.NewPCG(seed, ghostBootStream))
+	var out []Op
+	for _, g := range ops {
+		if g.Kind != OpGhostPod {
+			continue
+		}
+		boots, after, fenced := rng.IntN(3) > 0, rng.IntN(10), rng.IntN(2) == 0
+		at := g.At + g.K + 1 + after
+		if boots && at < g.At+g.K+g.N && at < healAt {
+			out = append(out, Op{At: at, Kind: OpGhostBoot, Site: g.Site, Fenced: fenced})
+		}
+	}
+	return out
+}
+
+// isGhostBootOp reports whether op is a ghost's replacement boot.
+func isGhostBootOp(op Op) bool { return op.Kind == OpGhostBoot }
+
+// terminationLingerPolls is the sidecar's termination linger cap (30s) in
+// polls, and terminationRepeatPolls how long a follower's sidecar repeats its
+// report (sidecar.terminationRepeat).
+const (
+	terminationLingerPolls = 30
+	terminationRepeatPolls = 5
+)
 
 // lingeringPod is a deleted pod whose sidecar keeps reporting that its
 // mysqld stopped until the operator acknowledges it or the cap passes.
@@ -116,7 +154,7 @@ type lingeringPod struct {
 
 // terminatePod applies OpTerminatePod at poll. The sidecar of a pod whose
 // MySQL was writable keeps reporting its termination every poll (its 1s
-// watch) until acknowledged; a follower's reports once.
+// watch) until acknowledged; a follower's stops after terminationRepeatPolls.
 func (r *trialRunner) terminatePod(op Op, poll int) {
 	if r.cluster.PodDown(op.Site) {
 		return
@@ -128,10 +166,11 @@ func (r *trialRunner) terminatePod(op Op, poll int) {
 	r.cluster.NoteEvent(op.Site, EvPodTerminated, pod, "")
 	l := &lingeringPod{site: op.Site, pod: pod, until: poll + terminationLingerPolls}
 	if !writable {
-		l.until = poll + 1
+		l.until = poll + terminationRepeatPolls
 	}
-	if acked := r.reportTermination(l); !acked && writable {
-		r.lingering = append(r.lingering, l)
+	r.lingering = append(r.lingering, l)
+	if r.reportTermination(l) {
+		r.lingering = slices.DeleteFunc(r.lingering, func(o *lingeringPod) bool { return o == l })
 	}
 }
 
@@ -163,15 +202,12 @@ func (r *trialRunner) reportTermination(l *lingeringPod) bool {
 // tickTerminations sends the lingering pods' reports for poll p and drops
 // the ones acknowledged or past the cap.
 func (r *trialRunner) tickTerminations(p int) {
-	kept := r.lingering[:0]
-	for _, l := range r.lingering {
+	for _, l := range slices.Clone(r.lingering) {
 		r.notePodActivity(l.site, p)
 		if p >= l.until || r.reportTermination(l) {
-			continue
+			r.lingering = slices.DeleteFunc(r.lingering, func(o *lingeringPod) bool { return o == l })
 		}
-		kept = append(kept, l)
 	}
-	r.lingering = kept
 }
 
 // startGhost applies OpGhostPod at poll. Only a writable primary leaves a
@@ -265,6 +301,15 @@ func (r *trialRunner) driveGhosts(p int) {
 	}
 }
 
+// bootGhostReplacement applies OpGhostBoot: the replacement of site's ghost
+// boots, and its own sidecar speaks for it from now on.
+func (r *trialRunner) bootGhostReplacement(op Op) {
+	if g := r.ghosts[op.Site]; g != nil && g.replaced && !g.booted {
+		g.booted = true
+		r.cluster.Recover(op.Site, op.Fenced, false)
+	}
+}
+
 // tickGhosts sends the replacement pods' requests: the first learns the
 // demotion's token, later ones report the fence confirmed after it. A
 // RelayRenewed ghost's sidecar takes its peers' views, which may renew its
@@ -280,7 +325,7 @@ func (r *trialRunner) tickGhosts() {
 	}
 	for _, site := range r.trial.SiteNames {
 		g := r.ghosts[site]
-		if g == nil || !g.replaced {
+		if g == nil || !g.replaced || g.booted {
 			continue
 		}
 		report := &sidecar.SidecarReport{
@@ -363,6 +408,10 @@ func (r *trialRunner) ghostRelays(site string) []sidecar.PeerFenceReport {
 			continue
 		}
 		if g.relayRenewed {
+			if g.booted {
+				// The peers' own pings reach it (tickSidecars).
+				continue
+			}
 			state := sidecar.FenceStateReadOnly
 			if g.token != "" {
 				state = sidecar.FenceStateFenced
@@ -381,8 +430,9 @@ func (r *trialRunner) ghostRelays(site string) []sidecar.PeerFenceReport {
 	return out
 }
 
-// checkGhosts is invariant GhostPodPromoted for poll p: no other site is
-// granted writes while a ghost may still be writable. Every grant is
+// checkGhosts is invariant GhostPodPromoted for poll p: no other pod, of
+// another site or the ghost's replacement, is granted writes while a ghost may
+// still be writable. Every grant is
 // judged, after an operator restart too: a restarted process that knows no
 // failover history still gates the lost primary (issue #394 item 1).
 func (r *trialRunner) checkGhosts(p int, events []Event) {
@@ -393,7 +443,7 @@ func (r *trialRunner) checkGhosts(p int, events []Event) {
 		}
 		end := g.leaseEnd(r.cfg.SidecarFence)
 		for _, e := range events {
-			if e.Kind != EvSetRO || e.Site == site || !strings.Contains(e.Detail, "on=false") || (e.Actor != "" && e.Actor != ActorTM) {
+			if e.Kind != EvSetRO || !strings.Contains(e.Detail, "on=false") || (e.Actor != "" && e.Actor != ActorTM) {
 				continue
 			}
 			if !r.clk.Now().Before(end) {
@@ -430,6 +480,8 @@ type ghostPod struct {
 	relayRenewed bool
 	replaceAt    int
 	replaced     bool
+	// booted: the replacement's MySQL runs beside the ghost (OpGhostBoot).
+	booted bool
 }
 
 // leaseEnd is when the old pod's lease and the sidecar's fence budget have

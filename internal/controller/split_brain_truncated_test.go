@@ -51,8 +51,14 @@ func TestEmergencyFailover_SplitBrainWinnerPromotedWithTruncatedHostnames(t *tes
 	if !mockWritable(site1) {
 		t.Fatal("the winner dc2 is not writable")
 	}
-	if a := tm.SidecarActiveSite(nil); a.ActiveSite != "dc2" || (a.ActivePod != "" && a.ActivePod != untellablePod("dc2")) {
-		t.Fatalf("answer names %q/%q active, want dc2 on its own pod (or none)", a.ActiveSite, a.ActivePod)
+	if a := tm.SidecarActiveSite(nil); a.ActiveSite != "" {
+		t.Fatalf("answer names %q/%q active right after a promotion whose pod could not be named", a.ActiveSite, a.ActivePod)
+	}
+	pollN(tm, 1)
+	// A poll reads it writable and cannot say on which pod either: naming
+	// the site alone would let its other pods clear their fences.
+	if a := tm.SidecarActiveSite(nil); a.ActiveSite != "" && a.ActivePod != untellablePod("dc2") {
+		t.Fatalf("answer names %q/%q active, want dc2 on its own pod or no site", a.ActiveSite, a.ActivePod)
 	}
 }
 

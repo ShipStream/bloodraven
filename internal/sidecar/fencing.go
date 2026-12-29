@@ -320,7 +320,10 @@ type FencingMonitor struct {
 	operatorAnswered   bool
 	operatorActiveSite string
 	operatorActivePod  string
-	operatorDemotes    []Demotion
+	// namedActive: the operator's latest answer that named an active site
+	// named this pod (terminationState.wasActive). Guarded by mu.
+	namedActive     bool
+	operatorDemotes []Demotion
 	// operatorAccepted: this tick's answer accepted the report it replies
 	// to (ActiveSiteAnswer.ReportAccepted). The deferred safety net clears
 	// the fence only on such an answer: the operator accounts for a clear
@@ -1401,6 +1404,11 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	f.operatorAnswered = true
 	f.operatorActiveSite = answer.ActiveSite
 	f.operatorActivePod = answer.ActivePod
+	if answer.ActiveSite != "" {
+		f.mu.Lock()
+		f.namedActive = f.pod != "" && answer.ActiveSite == f.mySite && answer.ActivePod == f.pod
+		f.mu.Unlock()
+	}
 	f.operatorDemotes = answer.Demotes
 	f.operatorAccepted = answer.ReportAccepted()
 	f.operatorAnswerSeq, f.operatorAnswerAt = sent.seq, now
@@ -2616,8 +2624,15 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 			// have delivered a demotion of this site, or the watchdog fenced,
 			// since this tick's answer. Either one must not be undone.
 			f.mu.Lock()
-			demoted := f.demoteKnown
+			demoted, terminating := f.demoteKnown, f.term.active
 			f.mu.Unlock()
+			if terminating {
+				// mysqld is about to stop: its replacement waits for this
+				// pod's end, and nothing is gained by writes until then.
+				f.writeMu.Unlock()
+				f.logger.Info("safety net: this pod is terminating, staying fenced", "site", f.mySite)
+				return true
+			}
 			selfFenced := f.fenced.Load()
 			// The same for a newer view naming another pod of this site.
 			if snap := f.topology.Snapshot(); snap.ActiveSite == f.mySite && !PodMatches(snap.ActivePod, f.pod) {
@@ -2657,6 +2672,12 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 			// Recorded before the write lock is released, so a fence the
 			// watchdog writes next is not overwritten by this observation.
 			f.observeMySQL(false)
+			f.mu.Lock()
+			if f.term.active {
+				// SIGTERM arrived while the clear ran.
+				f.term.wasWritable = true
+			}
+			f.mu.Unlock()
 			f.writeMu.Unlock()
 		}
 		f.setSafetyNetPending(false)

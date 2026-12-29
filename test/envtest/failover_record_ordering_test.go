@@ -410,3 +410,62 @@ func TestEnvtest_FailoverRecordOrderingAfterUpgradeFromV170(t *testing.T) {
 		t.Fatalf("%d watermark ConfigMaps, want the unreferenced one kept: no write deletes one", n)
 	}
 }
+
+// The last-writer record against a real API server: it lands with the failover
+// record of a promotion, a re-assert replaces it alone, and a process whose
+// copy is stale does not put its own back while its failover is still
+// recorded.
+func TestEnvtest_LastWriterRecord(t *testing.T) {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "last-writer-"}}
+	if err := k8sClient.Create(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	fg := newTestFG(ns.Name)
+	if err := k8sClient.Create(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	nn := types.NamespacedName{Namespace: ns.Name, Name: fg.Name}
+	rec, ok := controller.NewAnnotationFailoverStateRecorder(k8sClient, k8sClient, nn).(controller.LastWriterRecorder)
+	if !ok {
+		t.Fatal("the annotation recorder stores no last-writer record")
+	}
+	at := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	promotion := func(seq int64) controller.FailoverRecord {
+		return controller.FailoverRecord{LastFailover: at.Add(time.Duration(seq) * time.Minute), LastFailoverTarget: "dc2",
+			PromotionGtidExecuted: envLargeGTIDSet(3, int(seq)), Sequence: seq}
+	}
+	for _, tc := range []struct {
+		name       string
+		rec        controller.FailoverRecord
+		write      controller.LastWriterWrite
+		refused    bool
+		wantWriter string
+		wantRec    controller.FailoverRecord
+	}{
+		{name: "a promotion", rec: promotion(1), write: controller.LastWriterWrite{Value: "w1"}, wantWriter: "w1", wantRec: promotion(1)},
+		{name: "a re-assert", write: controller.LastWriterWrite{Value: "w2", Accept: []string{"w1"}}, wantWriter: "w2", wantRec: promotion(1)},
+		{name: "a stale re-assert", write: controller.LastWriterWrite{Value: "w3", Accept: []string{"w1"}}, refused: true,
+			wantWriter: "w2", wantRec: promotion(1)},
+		{name: "a promotion of a stale process", rec: promotion(2), write: controller.LastWriterWrite{Value: "w3", Accept: []string{"w1"}}, refused: true,
+			wantWriter: "w2", wantRec: promotion(2)},
+	} {
+		werr, rerr := rec.RecordLastWriter(ctx, tc.rec, tc.write)
+		if rerr != nil {
+			t.Fatalf("%s: failover record: %v", tc.name, rerr)
+		}
+		if (werr != nil) != tc.refused {
+			t.Fatalf("%s: last-writer record: %v, want refused=%t", tc.name, werr, tc.refused)
+		}
+		var stored v1beta1.MysqlFailoverGroup
+		if err := k8sClient.Get(ctx, nn, &stored); err != nil {
+			t.Fatal(err)
+		}
+		got, err := controller.FailoverRecordFromAnnotations(stored.Annotations)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := stored.Annotations[v1beta1.LastWriterAnnotation]; w != tc.wantWriter || got != tc.wantRec {
+			t.Fatalf("%s: stored %q with failover %d to %q, want %q with %d", tc.name, w, got.Sequence, got.LastFailoverTarget, tc.wantWriter, tc.wantRec.Sequence)
+		}
+	}
+}

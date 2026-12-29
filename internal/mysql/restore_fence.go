@@ -195,8 +195,12 @@ func globalPrivileges(grant string) []string {
 }
 
 func (m *checker) GetOfflineMode(ctx context.Context) (bool, error) {
+	return readOfflineMode(ctx, m.db)
+}
+
+func readOfflineMode(ctx context.Context, q sqlRunner) (bool, error) {
 	var on bool
-	if err := m.db.QueryRowContext(ctx, "SELECT @@GLOBAL.offline_mode").Scan(&on); err != nil {
+	if err := q.QueryRowContext(ctx, "SELECT @@GLOBAL.offline_mode").Scan(&on); err != nil {
 		return false, fmt.Errorf("read offline_mode: %w", err)
 	}
 	return on, nil

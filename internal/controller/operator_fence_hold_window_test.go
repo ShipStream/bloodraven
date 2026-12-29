@@ -197,6 +197,7 @@ func TestEffectiveActiveSite_PendingPromotionOutranksOnlyUnreadTrackers(t *testi
 	dc2.mu.Lock()
 	dc2.readOnly, dc2.superReadOnly = false, false
 	dc2.mu.Unlock()
+	tm.notePromotedPodName("dc2", "mysql-dc2-a")
 	tm.recordFailover(context.Background(), tm.clock.Now(), "dc2", "")
 	if got := tm.SidecarActiveSite(nil).ActiveSite; got != "dc2" {
 		t.Fatalf("right after the promotion of dc2 the answers name %q, want dc2: dc1's Writable tracker predates the promotion", got)

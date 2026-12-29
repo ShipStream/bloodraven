@@ -638,8 +638,16 @@ func (r *TopologyManagerRunner) prepareRestoreRepair(ctx context.Context, nn typ
 		return fmt.Errorf("unknown repair site %s", site)
 	}
 	return withMySQLSafetyTimeout(ctx, func(c context.Context) error {
-		ro, err := s.mysql.CheckReadOnly(c)
-		if err != nil || !ro {
+		// One connection carries the identification and the clears: the pod
+		// the checks are about is the pod made writable.
+		sess, err := s.mysql.PinSession(c)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = sess.Close() }()
+		start := tm.clock.Now()
+		id, err := probeSessionIdentity(c, sess)
+		if err != nil || id.probe.Writable() {
 			return err
 		}
 		writable, unknown := tm.WritablePeers(c, site)
@@ -653,10 +661,33 @@ func (r *TopologyManagerRunner) prepareRestoreRepair(ctx context.Context, nn typ
 		if !ready {
 			return fmt.Errorf("repair requires the database restore fence on %s", site)
 		}
+		// The fence above was read on a pooled connection, which may be
+		// another pod's than the one made writable: offline_mode does not
+		// outlive a mysqld, so the pinned server says whether it has it.
+		if o, ok := sess.(interface {
+			GetOfflineMode(ctx context.Context) (bool, error)
+		}); ok {
+			if offline, err := o.GetOfflineMode(c); err != nil || !offline {
+				return errors.Join(err, fmt.Errorf("repair requires the database restore fence on %s: the server that would be made writable does not have it", site))
+			}
+		}
+		if e, ok := sess.(interface {
+			EventsStopped(ctx context.Context) (bool, error)
+		}); ok {
+			if stopped, err := e.EventsStopped(c); err != nil || !stopped {
+				return errors.Join(err, fmt.Errorf("repair requires the database restore fence on %s: the server that would be made writable still runs scheduled events", site))
+			}
+		}
 		// The application fence and peer checks must precede granting writes to the repair loader.
-		if err := s.mysql.SetSuperReadOnly(c, false); err != nil {
+		if id.identified {
+			pod := tm.observeSQL(site, id.probe, start, tm.clock.Now())
+			if err := tm.writerAdmits(c, site, pod); err != nil {
+				return fmt.Errorf("repair of %s: %w", site, err)
+			}
+		}
+		if err := sess.SetSuperReadOnly(c, false); err != nil {
 			return err
 		}
-		return s.mysql.SetReadOnly(c, false)
+		return sess.SetReadOnly(c, false)
 	})
 }

@@ -77,12 +77,16 @@ type FailoverOptions struct {
 	// no write is granted and an *OldPrimaryFenceUnprovenError is returned.
 	// See old_primary_fence.go.
 	OldPrimaryFenceGate func(selfPod string) fenceProof
+	// CandidatePodGate is the part of that verdict about the candidate's own
+	// site, asked instead of OldPrimaryFenceGate when there is no member.
+	CandidatePodGate func(selfPod string) fenceProof
 	// CandidatePod is the candidate's own pod as the decision knew it (a
-	// split-brain winner's writable pod), for the gate's checks before the
-	// promotion identified the candidate itself; "" when not known.
+	// split-brain winner's writable pod, or the pod the last poll read), for
+	// the gate's checks before the promotion identified the candidate itself;
+	// "" when not known.
 	CandidatePod string
-	// OnlyPod is the only pod the promotion may make writable (a promotion
-	// before the failover cooldown ended, repromotionAt); "" is any.
+	// OnlyPod is the only pod the promotion may make writable: the one the
+	// decision was made for; "" is any.
 	OnlyPod string
 	// ObserveOldPrimary receives each identity read of a member on its
 	// pinned session: the fence gate's SQL census.
@@ -150,6 +154,9 @@ type OldPrimaryFenceUnprovenError struct {
 }
 
 func (e *OldPrimaryFenceUnprovenError) Error() string {
+	if e.OldPrimarySite == "" {
+		return "emergency failover held back: " + e.Reason
+	}
 	return fmt.Sprintf("emergency failover held back: the old primary %s is not proven fenced: %s", e.OldPrimarySite, e.Reason)
 }
 

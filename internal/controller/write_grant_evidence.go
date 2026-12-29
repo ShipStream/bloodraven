@@ -91,6 +91,11 @@ func (tm *TopologyManager) writableElsewhere(grant string, except ...string) []s
 		return !p.writableSeen.IsZero() && !p.writableSeen.Before(from) && !p.writableSeen.Before(p.notWritableSeen)
 	}
 	tm.fence.mu.Lock()
+	if next := tm.heir.Load(); next != nil && next != tm {
+		// The gate moved on meanwhile, and its evidence with it.
+		tm.fence.mu.Unlock()
+		return tm.writableElsewhere(grant, except...)
+	}
 	for site, pods := range tm.fence.pods {
 		if skip(site) {
 			continue
@@ -127,8 +132,7 @@ func (tm *TopologyManager) writableElsewhere(grant string, except ...string) []s
 // probe answered read_only=OFF at at (writableElsewhere). It records on the
 // manager that holds the gate (fenceHolder).
 func (tm *TopologyManager) noteFlagsWritable(site string, at time.Time) {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	if h.fence.flagsWritable == nil {
 		h.fence.flagsWritable = make(map[string]time.Time)
