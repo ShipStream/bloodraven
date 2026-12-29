@@ -1128,8 +1128,7 @@ func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAtt
 		return
 	}
 	a, _, _, _ := t.snapshot()
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	ended := a.Candidate.Hostname != "" && h.stoppedLocked(a.Candidate.Site, a.Candidate.Hostname)
 	h.fence.mu.Unlock()
 	t.mu.Lock()

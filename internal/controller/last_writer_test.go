@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -1015,9 +1016,12 @@ func testEndAfterThePoll(t *testing.T, named bool) {
 		tm.fence.mu.Lock()
 		tm.noteUnrecordedGrantLocked("dc2", "", clk.Now())
 		tm.fence.mu.Unlock()
-		tm.mu.Lock()
-		tm.getSite("dc2").writablePod, tm.promotedPodNoted = pod, "dc2"
-		tm.mu.Unlock()
+		tm.notePromotionConfirmed("dc2", mysql.IdentityProbe{Hostname: pod}, clk.Now(), clk.Now())
+		tm.fence.mu.Lock()
+		if g := tm.fence.unrecorded["dc2"]; g.pod != pod {
+			t.Errorf("the grant is of %q after its confirmation named %q", g.pod, pod)
+		}
+		tm.fence.mu.Unlock()
 	}
 	clk.Advance(time.Second)
 	tm.fence.mu.Lock()
@@ -1031,6 +1035,45 @@ func testEndAfterThePoll(t *testing.T, named bool) {
 	tm.recordPromotion(context.Background(), clk.Now(), "dc2", "", "dc1")
 	if got, want := writerSet(tm), "dc2:"+pod+"!"; got != want {
 		t.Errorf("the last primary's pods are %s, want %s", got, want)
+	}
+}
+
+// A check that waits for the gate while a spec edit hands it to a new manager
+// reads the new one: the old gate is empty then, and would let another site in
+// beside a pod that may still be writable.
+func TestGateReadsFollowAHandover(t *testing.T) {
+	for name, check := range map[string]func(*TopologyManager) error{
+		"other pod of the target": func(tm *TopologyManager) error { return tm.otherGrantOutstanding("dc2", "b2") },
+		"writable elsewhere": func(tm *TopologyManager) error {
+			if out := tm.writableElsewhere("dc1"); len(out) > 0 {
+				return fmt.Errorf("%q", out)
+			}
+			return nil
+		},
+		"grant of a re-assert": func(tm *TopologyManager) error {
+			_, err := tm.writerAhead(context.Background(), "dc1", gatePod("dc1"), "")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tm, _, _, _ := newGateTopologyManager(t)
+			next, _, _, clk := newGateTopologyManager(t)
+			next.fence.mu.Lock()
+			next.fence.writer = lastWriter{site: "dc2", pods: []string{"b1"}}
+			next.fence.flagsWritable = map[string]time.Time{"dc2": clk.Now()}
+			next.fence.mu.Unlock()
+			// takeFenceGate, held before its last step.
+			tm.fence.mu.Lock()
+			tm.fence.writer = lastWriter{}
+			done := make(chan error, 1)
+			go func() { done <- check(tm) }()
+			time.Sleep(50 * time.Millisecond)
+			tm.heir.Store(next)
+			tm.fence.mu.Unlock()
+			if err := <-done; err == nil {
+				t.Error("the check answers from the gate that was handed over")
+			}
+		})
 	}
 }
 

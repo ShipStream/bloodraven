@@ -191,8 +191,7 @@ func (tm *TopologyManager) settleAttemptHolds() {
 		}
 		t.mu.Unlock()
 	}
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	for site, cur := range h.fence.holds {
 		if strings.HasPrefix(cur.owner, holdOwnerAttempt) && !keep[cur.owner] {

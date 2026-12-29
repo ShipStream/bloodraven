@@ -579,8 +579,7 @@ func (tm *TopologyManager) promotedPodUnknown(site string) bool {
 	if !unknown {
 		return false
 	}
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	return h.fence.sqlIdentified[site]
 }
@@ -593,7 +592,12 @@ func (tm *TopologyManager) notePromotionConfirmed(site string, probe mysql.Ident
 	tm.notePromotedPod(site, probe, true, start, end)
 	tm.mu.Lock()
 	tm.promotedPodNoted = site
+	pod := ""
+	if s := tm.getSite(site); s != nil {
+		pod = s.writablePod
+	}
 	tm.mu.Unlock()
+	tm.nameUnrecordedGrant(site, pod)
 }
 
 // noteLegacyGrant labels a promotion the fence gate allowed on the legacy

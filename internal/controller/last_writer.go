@@ -545,8 +545,7 @@ func (tm *TopologyManager) unrecordedGrantSitesLocked(now time.Time) []string {
 // pod's. own says that the promotion is the one that noted the grant (a planned
 // failover or a handoff): then it is so although the pod stopped since.
 func (tm *TopologyManager) unrecordedGrantOf(site string, own bool) (pod string, at time.Time) {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	g := h.fence.unrecorded[site]
 	if _, may := h.unrecordedGrantLocked(site, h.clock.Now()); !may && !own {
@@ -567,11 +566,22 @@ func (tm *TopologyManager) noteUnrecordedGrantLocked(site, pod string, now time.
 	tm.noteGrantContactLocked(site, pod, now)
 }
 
+// nameUnrecordedGrant takes the pod that the confirmation of site's promotion
+// named, on the session its clears went to, for the grant that could not name
+// it. The grant keeps its time: an end of the pod since then stands.
+func (tm *TopologyManager) nameUnrecordedGrant(site, pod string) {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	if g, ok := h.fence.unrecorded[site]; ok && g.pod == "" && pod != "" {
+		g.pod = pod
+		h.fence.unrecorded[site] = g
+	}
+}
+
 // forgetOtherUnrecordedGrants ends the notes of every site but granted, which
 // was given the writes after each of their pods was excluded or read fenced.
 func (tm *TopologyManager) forgetOtherUnrecordedGrants(granted string) {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	maps.DeleteFunc(h.fence.unrecorded, func(site string, _ unrecordedGrant) bool { return site != granted })
 }
@@ -623,8 +633,7 @@ func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess 
 	}
 	now := tm.clock.Now()
 	pod := tm.observeSQL(site, id.probe, start, now)
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	if v := h.writersExcludedLocked(site, pod, "", "", now); !v.ok {
 		return nil, fmt.Errorf("%q answers from pod %q, and %s, which may be writable, is not proven stopped or out of its lease",
@@ -633,8 +642,7 @@ func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess 
 	prev, had := h.fence.unrecorded[site]
 	h.noteUnrecordedGrantLocked(site, pod, now)
 	return func() {
-		h := tm.fenceHolder()
-		h.fence.mu.Lock()
+		h := tm.lockFenceHolder()
 		defer h.fence.mu.Unlock()
 		if g, ok := h.fence.unrecorded[site]; !ok || g.pod != pod || !g.at.Equal(now) {
 			return
@@ -652,8 +660,7 @@ func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess 
 // that a poll saw writable since, may still hold them: the target answers
 // read-only from that pod, or the pod is excluded.
 func (tm *TopologyManager) targetGrantSettled(ctx context.Context, tgt *siteTracker) error {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	may := h.siteMayWriteLocked(tgt.name, h.clock.Now())
 	h.fence.mu.Unlock()
 	if !may {
@@ -1206,6 +1213,10 @@ func (tm *TopologyManager) writerAhead(ctx context.Context, site, pod, podCheck 
 	h.mu.RUnlock()
 	now := h.clock.Now()
 	h.fence.mu.Lock()
+	if next := h.heir.Load(); next != nil && next != h {
+		h.fence.mu.Unlock()
+		return false, errors.New("the topology manager is being replaced")
+	}
 	prev := h.fence.writer
 	prevGrant, hadGrant := h.fence.unrecorded[site]
 	prevEnd, hadEnd := h.fence.ended[podKey{site, pod}]
@@ -1284,8 +1295,7 @@ func (tm *TopologyManager) writerAdmits(ctx context.Context, site, pod string) e
 // not made otherwise: a restart before its record is written would let another
 // pod in beside it.
 func (tm *TopologyManager) storedEndCleared(ctx context.Context, site, pod string) error {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	stored := h.fence.writer.mayBeStoredEnded(site, pod)
 	if stored {
 		h.voidEndedLocked(site, pod, "it is about to be granted writes")
@@ -1502,8 +1512,7 @@ func (tm *TopologyManager) restoreLastWriter(annotations map[string]string, uid 
 // LastWriterForSim is the writer set: its site, its pods in name order, and
 // which of them have ended.
 func (tm *TopologyManager) LastWriterForSim() (site string, pods []string, ended map[string]bool) {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	pods = slices.Clone(h.fence.writer.pods)
 	sort.Strings(pods)

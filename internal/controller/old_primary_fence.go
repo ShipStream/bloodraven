@@ -1365,8 +1365,7 @@ func (tm *TopologyManager) reopenMemberLocked(m *demotionMember, seen time.Time)
 // answered writable, write_grant_evidence.go); recorded on the emptied
 // gate of the replaced manager it would reach nobody.
 func (tm *TopologyManager) observeSQL(site string, probe mysql.IdentityProbe, start, end time.Time) string {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	return h.observeSQLLocked(site, probe, start, end)
 }
@@ -3376,8 +3375,7 @@ func (tm *TopologyManager) peerPodsNotWritableLocked(site, readPod string, now t
 // planned failover or a handoff sent its clears to (fenceGate.unrecorded). No
 // other site is granted any then.
 func (tm *TopologyManager) otherGrantOutstanding(site, pod string) error {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	if v := h.writersExcludedLocked(site, pod, "", "", h.clock.Now()); !v.ok {
 		return fmt.Errorf("site %s reads read-only on pod %q, and another pod of it, which may be writable, is not proven stopped or out of its lease (%s)",
@@ -3789,8 +3787,7 @@ type LegacyEvidence struct {
 // until the group settles: the gate needs it even while the record in
 // status cannot be written.
 func (tm *TopologyManager) NoteLegacyEvidence(ev LegacyEvidence) {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	switch {
 	case ev.Evidence:

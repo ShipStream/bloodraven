@@ -168,6 +168,20 @@ func (tm *TopologyManager) fenceHolder() *TopologyManager {
 	return h
 }
 
+// lockFenceHolder is fenceHolder with its fence.mu held. A gate that moves on
+// between the two is empty (takeFenceGate) and would say that nothing holds
+// writes: the successor is asked then.
+func (tm *TopologyManager) lockFenceHolder() *TopologyManager {
+	for {
+		h := tm.fenceHolder()
+		h.fence.mu.Lock()
+		if next := h.heir.Load(); next == nil || next == h {
+			return h
+		}
+		h.fence.mu.Unlock()
+	}
+}
+
 // beginOperatorFenceHold is the maintenance handoff's hook: it holds
 // source's fence from the moment the handoff's fence of it succeeded.
 func (tm *TopologyManager) beginOperatorFenceHold(source string) {
@@ -182,8 +196,8 @@ func (tm *TopologyManager) beginOperatorFenceHoldFor(source, owner string) {
 	h.mu.Lock()
 	h.promotedPodNoted = ""
 	h.mu.Unlock()
+	h = tm.lockFenceHolder()
 	now := h.clock.Now()
-	h.fence.mu.Lock()
 	defer h.fence.mu.Unlock()
 	if h.fence.holds == nil {
 		h.fence.holds = make(map[string]*fenceHold)
@@ -212,8 +226,7 @@ func (tm *TopologyManager) endOperatorFenceHold(source string) {
 // endOperatorFenceHoldFor ends owner's hold on source (any owner's when
 // owner is "").
 func (tm *TopologyManager) endOperatorFenceHoldFor(source, owner, why string) {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	if cur := h.fence.holds[source]; cur != nil && (owner == "" || cur.owner == owner) {
 		h.endHoldLocked(source, why)
@@ -224,8 +237,7 @@ func (tm *TopologyManager) endOperatorFenceHoldFor(source, owner, why string) {
 // operation that returned with the source fenced on purpose: it stands
 // until the topology settles.
 func (tm *TopologyManager) leaveOperatorFenceHold(source, owner string) {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	if cur := h.fence.holds[source]; cur != nil && cur.owner == owner {
 		cur.running = false
@@ -234,8 +246,7 @@ func (tm *TopologyManager) leaveOperatorFenceHold(source, owner string) {
 
 // endOwnerHolds ends every hold owner holds.
 func (tm *TopologyManager) endOwnerHolds(owner, why string) {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	for site, cur := range h.fence.holds {
 		if cur.owner == owner {
@@ -246,8 +257,7 @@ func (tm *TopologyManager) endOwnerHolds(owner, why string) {
 
 // leaveOwnerHolds is leaveOperatorFenceHold for every hold owner holds.
 func (tm *TopologyManager) leaveOwnerHolds(owner string) {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	for _, cur := range h.fence.holds {
 		if cur.owner == owner {
@@ -262,8 +272,7 @@ func (tm *TopologyManager) leaveOwnerHolds(owner string) {
 // expiry, which keeps it until a poll observes another site active, a
 // withdrawal before a lift, or a poll after the expiry (settleHolds).
 func (tm *TopologyManager) recordPromotionHolds(now time.Time, target, fencedSource string) {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	h.endHoldLocked(target, "a promotion of the site was recorded")
 	if cur := h.fence.holds[fencedSource]; cur != nil && fencedSource != target {
@@ -343,8 +352,7 @@ func (tm *TopologyManager) holdsLocked(active string) []string {
 
 // heldSite reports whether the operator holds site's fence.
 func (tm *TopologyManager) heldSite(site string) bool {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	_, ok := h.fence.holds[site]
 	return ok
@@ -407,8 +415,7 @@ func (tm *TopologyManager) noteSafetyNetAnswerLocked(site string, settled time.T
 // (Sol-2). The zero time when no such answer was served. Answers served
 // while site is held demote it, so they let nothing clear.
 func (tm *TopologyManager) sourceClearsSettledAt(site string) time.Time {
-	h := tm.fenceHolder()
-	h.fence.mu.Lock()
+	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	return h.fence.safetyNetAnswered[site]
 }
