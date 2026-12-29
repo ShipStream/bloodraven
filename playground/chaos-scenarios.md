@@ -1587,6 +1587,8 @@ A freeze that landed just after a poll's probe had been answered still cost up t
 
 **History**: The poll loop's backoff used to be shared, sized by the worst site's failure count. A reader or DR site that stayed down slowed probing of every site to a 30s cap. Measured: 24s to promote with a hung reader, and 65.6s with the reader scaled to 0 for 90s. Backoff is now per site; the same measurements are 11s and 6.0s. A due probe of the hung reader can still add its 4s timeout to one of the three polls that count the primary's failure. That is kept on purpose: a reader that comes back writable must be seen, and fenced, before the promotion. The scenario reports its loss-to-promotion time as a measurement.
 
+After #432 the lost primary's pod was gone 1.2s after its `mysqld` stopped, instead of about 4s. A probe opened before Kubernetes stopped routing to it hung for 4s, and 24 of 80 runs missed the 15s (4 of 80 before). A probe of a pod known to have ended now gets 2s while its loss is counted.
+
 **Still open**: During a hung site's first `failureThreshold` polls, before it is declared unreachable, every poll still waits for its probe timeout. A primary lost in that window is detected more slowly (~15s instead of ~6s). Fixing that means decoupling poll completion from the slowest probe.
 
 ### 59. Killed Clone {#59-killed-clone}

@@ -29,6 +29,17 @@ import (
 
 const mysqlSafetyProbeTimeout = 5 * time.Second
 
+const (
+	// siteProbeTimeout bounds a poll's probe of one site.
+	siteProbeTimeout = 5 * time.Second
+
+	// endedPodProbeTimeout bounds it while the pod that answered the site's
+	// last probe has ended. Kubernetes can route the Service to that pod's
+	// address for a moment after its network is gone, and a connection
+	// opened then hangs until the timeout, which every poll waits for.
+	endedPodProbeTimeout = 2 * time.Second
+)
+
 func withMySQLSafetyTimeout(ctx context.Context, probe func(context.Context) error) error {
 	probeCtx, cancel := context.WithTimeout(ctx, mysqlSafetyProbeTimeout)
 	defer cancel()
@@ -2872,6 +2883,32 @@ type pollOptions struct {
 	retryNow bool
 }
 
+// siteProbeTimeout is how long a poll waits for site's probe. A site already
+// declared unreachable has no failover waiting for its probes, and keeps the
+// full time for a replacement that is slow to answer. So does a site whose
+// replacement has been heard of (its sidecar starts beside mysqld): cut
+// short, its late first answer would count as the site's loss.
+func (tm *TopologyManager) siteProbeTimeout(site *siteTracker) time.Duration {
+	tm.mu.RLock()
+	pod, unreachable := site.polledPod, site.state == state.StateUnreachable
+	tm.mu.RUnlock()
+	if pod == "" || unreachable {
+		return siteProbeTimeout
+	}
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	end, ok := tm.fence.ended[podKey{site.name, pod}]
+	if !ok || end.reason == endedLeaseExpired {
+		return siteProbeTimeout
+	}
+	for name, c := range tm.fence.pods[site.name] {
+		if name != pod && c.heard.After(end.at) && !tm.stoppedLocked(site.name, name) {
+			return siteProbeTimeout
+		}
+	}
+	return endedPodProbeTimeout
+}
+
 // pollWith is one poll cycle with opts.
 func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	backoff := opts.backoff
@@ -2905,7 +2942,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 
 	pollSite := func(site *siteTracker) pollResult {
 		start := tm.clock.Now()
-		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		pollCtx, cancel := context.WithTimeout(ctx, tm.siteProbeTimeout(site))
 		defer cancel()
 		// The identity probe reads read_only, super_read_only and the pod
 		// (@@hostname) in one statement: the fence gate's SQL census, and
