@@ -7972,7 +7972,9 @@ func (tm *TopologyManager) checkRecoveryWithConvergence(ctx context.Context, sit
 		return false
 	}
 
-	// Scan non-active sites for one that looks like an old primary.
+	// Scan non-active sites for one that looks like an old primary. A site
+	// skipped as fresh may still have ended its recovery state.
+	anyChanged := false
 	for i := range tm.sites {
 		if i == activeIdx {
 			continue
@@ -8028,7 +8030,7 @@ func (tm *TopologyManager) checkRecoveryWithConvergence(ctx context.Context, sit
 		if !admitted {
 			tm.pauseRecoveryDrains()
 			tm.noteRecoveryDeferred(true)
-			return false
+			return anyChanged
 		}
 		tm.mu.RLock()
 		decidedEpoch := tm.authorityEpoch
@@ -8047,11 +8049,12 @@ func (tm *TopologyManager) checkRecoveryWithConvergence(ctx context.Context, sit
 			}
 			tm.rewriteOldPrimary(ctx, i, activeIdx, decidedEpoch)
 		}
+		anyChanged = anyChanged || changed
 		if acted {
-			return changed
+			return anyChanged
 		}
 	}
-	return false
+	return anyChanged
 }
 
 // checkPrimaryReassert detects and heals the "promoted primary got
@@ -8750,11 +8753,49 @@ func (tm *TopologyManager) stampRecoveryBackoff(name string) {
 	tm.recovery[name] = &siteRecovery{retryAfter: tm.clock.Now().Add(recoveryRetryDelay)}
 }
 
+// endRecoveryOfFreshSite drops what recovery recorded about site, which came
+// back with a fresh data directory, and paces the next look at it. A
+// recovery state left standing would describe data that is gone, and
+// auto-clone skips a site under recovery. It is dropped only when the site
+// says that it holds no user schemas: an empty GTID set alone is also what
+// RESET BINARY LOGS AND GTIDS leaves on a diverged site. Returns whether the
+// reported state changed.
+func (tm *TopologyManager) endRecoveryOfFreshSite(ctx context.Context, site *siteTracker) bool {
+	tm.mu.RLock()
+	rec := tm.recovery[site.name]
+	recorded := rec != nil
+	reported := recorded && rec.state != ""
+	tm.mu.RUnlock()
+	if !recorded {
+		return false
+	}
+	if reported {
+		checker, ok := site.mysql.(userSchemaChecker)
+		if !ok {
+			return false
+		}
+		if hasSchemas, err := checker.HasUserSchemas(ctx); err != nil || hasSchemas {
+			return false
+		}
+	}
+	tm.mu.Lock()
+	// The drain marker goes too: a site cloned later and fenced again as an
+	// old primary is fenced and drained again.
+	tm.recovery[site.name] = &siteRecovery{retryAfter: tm.clock.Now().Add(recoveryRetryDelay)}
+	tm.mu.Unlock()
+	if reported {
+		metrics.DivergentTransactions.WithLabelValues(site.name).Set(0)
+		tm.logger.Info("recovery state cleared (the site is fresh, left to auto-clone)", "site", site.name)
+	}
+	return reported
+}
+
 // sharesHistory reports whether gtid carries any GTID UUID the new primary
 // also has — i.e. whether the site ever participated in this cluster's
 // transaction history. A probe failure answers "shares" so an unreachable or
 // slow new primary can never demote a returning old primary to a fresh-datadir
-// verdict; recovery's own bounded comparison is the safe place to decide.
+// verdict; recovery's own bounded comparison is the safe place to decide, and
+// looks at the site again before it records a divergence.
 func (tm *TopologyManager) sharesHistory(ctx context.Context, gtid mysql.GTIDSet, newPrimary *siteTracker) bool {
 	var raw string
 	err := tm.pollRead(ctx, newPrimary, func(probeCtx context.Context) error {
@@ -8836,7 +8877,7 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 		}
 	}
 	if empty {
-		return false, false, false
+		return tm.endRecoveryOfFreshSite(ctx, oldPrimary), false, false
 	}
 
 	tm.mu.RLock()
@@ -8975,6 +9016,27 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 		// The caller persists RecoveryInProgress and then runs the rewrite
 		// (rewriteOldPrimary) as its own admitted section.
 		return true, true, true
+	}
+
+	// The look for a fresh datadir above answers "not fresh" when one of its
+	// reads failed. A site whose history is foreign to the new primary is
+	// looked at again, on the sets just compared, before its own setup
+	// transactions are recorded as a divergence: nothing clears that block
+	// of a site that is then recognised as empty, and auto-clone skips it.
+	if !oldGtid.HasCommonUUIDs(newGtid) {
+		if checker, ok := oldPrimary.mysql.(userSchemaChecker); ok {
+			hasSchemas, err := checker.HasUserSchemas(ctx)
+			if err != nil {
+				tm.logger.Error("recovery: could not tell whether the site is fresh; comparing again later",
+					"site", oldPrimary.name, "error", err)
+				tm.stampRecoveryBackoff(oldPrimary.name)
+				return false, true, false
+			}
+			if !hasSchemas {
+				// acted: the fence and the drain spent this poll's recovery.
+				return tm.endRecoveryOfFreshSite(ctx, oldPrimary), true, false
+			}
+		}
 	}
 
 	divergent := oldGtid.Subtract(newGtid)
