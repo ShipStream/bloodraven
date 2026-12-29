@@ -1054,6 +1054,9 @@ func TestGateReadsFollowAHandover(t *testing.T) {
 			_, err := tm.writerAhead(context.Background(), "dc1", gatePod("dc1"), "")
 			return err
 		},
+		"grant of a restore's repair": func(tm *TopologyManager) error {
+			return tm.writerAdmits(context.Background(), "dc2", "b2")
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tm, _, _, _ := newGateTopologyManager(t)
@@ -1063,6 +1066,7 @@ func TestGateReadsFollowAHandover(t *testing.T) {
 			next.fence.flagsWritable = map[string]time.Time{"dc2": clk.Now()}
 			next.fence.mu.Unlock()
 			// takeFenceGate, held before its last step.
+			tm.lastPrimarySite, tm.lastPrimaryPod = "dc2", "b2"
 			tm.fence.mu.Lock()
 			tm.fence.writer = lastWriter{}
 			done := make(chan error, 1)
@@ -1074,6 +1078,26 @@ func TestGateReadsFollowAHandover(t *testing.T) {
 				t.Error("the check answers from the gate that was handed over")
 			}
 		})
+	}
+}
+
+// The successor is found only once the gate is there: until then its own says
+// nothing of what the predecessor knew.
+func TestTakeFenceGate_NothingReadsTheSuccessorEarly(t *testing.T) {
+	prev, _, _, _ := newGateTopologyManager(t)
+	next, _, _, _ := newGateTopologyManager(t)
+	prev.fence.writer = lastWriter{site: "dc2", pods: []string{"b1"}}
+	next.fence.mu.Lock()
+	done := make(chan struct{})
+	go func() { next.takeFenceGate(prev); close(done) }()
+	time.Sleep(50 * time.Millisecond)
+	if prev.fenceHolder() != prev {
+		t.Error("the successor is named before it has the gate")
+	}
+	next.fence.mu.Unlock()
+	<-done
+	if err := prev.otherGrantOutstanding("dc2", "b2"); err == nil {
+		t.Error("the predecessor's writer set did not go over")
 	}
 }
 

@@ -3019,10 +3019,11 @@ func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 	// checks this under prev.fence.mu): its gate is this manager's now. An
 	// operation still running on prev (an ordered update's handoff) reaches
 	// the gate's holds here (fenceHolder).
-	prev.stopped.Store(true)
-	prev.heir.Store(tm)
+	// Whoever finds this manager through heir waits until the gate is here.
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
+	prev.stopped.Store(true)
+	prev.heir.Store(tm)
 	g, p := &tm.fence, &prev.fence
 	g.createdAt = p.createdAt
 	g.contacts, p.contacts = p.contacts, nil

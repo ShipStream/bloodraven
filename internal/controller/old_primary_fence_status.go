@@ -532,10 +532,11 @@ func (r *TopologyManagerRunner) syncFenceFailureRemovals(ctx context.Context, nn
 
 // notePromotedPod records the confirmation read of a lift of site (a
 // promotion or a re-assert): the pod it names becomes the site's
-// writablePod (the ActivePod of later answers) and is SQL-heard.
-func (tm *TopologyManager) notePromotedPod(site string, probe mysql.IdentityProbe, identified bool, start, end time.Time) {
+// writablePod (the ActivePod of later answers) and is SQL-heard. It returns
+// that pod.
+func (tm *TopologyManager) notePromotedPod(site string, probe mysql.IdentityProbe, identified bool, start, end time.Time) string {
 	if !identified {
-		return
+		return ""
 	}
 	pod := tm.observeSQL(site, probe, start, end)
 	tm.mu.Lock()
@@ -543,6 +544,7 @@ func (tm *TopologyManager) notePromotedPod(site string, probe mysql.IdentityProb
 		s.writablePod = pod
 	}
 	tm.mu.Unlock()
+	return pod
 }
 
 // notePromotedPodName notes pod as the one the promotion of site that is
@@ -589,13 +591,9 @@ func (tm *TopologyManager) promotedPodUnknown(site string) bool {
 // named (V8). The emergency failover, the maintenance handoff and the
 // planned run call it with the read on their promotion's own connection.
 func (tm *TopologyManager) notePromotionConfirmed(site string, probe mysql.IdentityProbe, start, end time.Time) {
-	tm.notePromotedPod(site, probe, true, start, end)
+	pod := tm.notePromotedPod(site, probe, true, start, end)
 	tm.mu.Lock()
 	tm.promotedPodNoted = site
-	pod := ""
-	if s := tm.getSite(site); s != nil {
-		pod = s.writablePod
-	}
 	tm.mu.Unlock()
 	tm.nameUnrecordedGrant(site, pod)
 }

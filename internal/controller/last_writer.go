@@ -213,6 +213,10 @@ type LastWriterRecorder interface {
 // process's: writing this one's would put an older set back.
 var errLastWriterForeign = errors.New("the stored last-writer record was written by another process")
 
+// errTopologyManagerReplaced refuses a grant whose check read a gate that was
+// handed to a new manager meanwhile.
+var errTopologyManagerReplaced = errors.New("the topology manager is being replaced")
+
 // accepts reports whether w may replace the stored value cur.
 func (w LastWriterWrite) accepts(cur string, exists bool) bool {
 	return !exists || slices.Contains(w.Accept, cur)
@@ -1215,7 +1219,7 @@ func (tm *TopologyManager) writerAhead(ctx context.Context, site, pod, podCheck 
 	h.fence.mu.Lock()
 	if next := h.heir.Load(); next != nil && next != h {
 		h.fence.mu.Unlock()
-		return false, errors.New("the topology manager is being replaced")
+		return false, errTopologyManagerReplaced
 	}
 	prev := h.fence.writer
 	prevGrant, hadGrant := h.fence.unrecorded[site]
@@ -1279,6 +1283,10 @@ func (tm *TopologyManager) writerAdmits(ctx context.Context, site, pod string) e
 		lastSite, lastPod := h.lastPrimarySite, h.lastPrimaryPod
 		h.mu.RUnlock()
 		h.fence.mu.Lock()
+		if next := h.heir.Load(); next != nil && next != h {
+			h.fence.mu.Unlock()
+			return errTopologyManagerReplaced
+		}
 		v := h.writersExcludedLocked(site, pod, lastSite, lastPod, h.clock.Now())
 		h.fence.mu.Unlock()
 		if !v.ok {
