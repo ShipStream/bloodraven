@@ -32,6 +32,9 @@ type Session interface {
 	CheckSuperReadOnly(ctx context.Context) (bool, error)
 	// ShowReplicaStatus returns nil, nil when no channel is configured.
 	ShowReplicaStatus(ctx context.Context) (*ReplicaStatus, error)
+	// HasUserSchemas reports whether the server holds any schema of its own
+	// besides the system ones.
+	HasUserSchemas(ctx context.Context) (bool, error)
 	// ReadGTIDSnapshot reads @@server_uuid and gtid_executed in one query.
 	ReadGTIDSnapshot(ctx context.Context) (GTIDSnapshot, error)
 	StartReplica(ctx context.Context) error
@@ -109,6 +112,10 @@ func (s *connSession) ShowReplicaStatus(ctx context.Context) (*ReplicaStatus, er
 	return showReplicaStatus(ctx, s.conn)
 }
 
+func (s *connSession) HasUserSchemas(ctx context.Context) (bool, error) {
+	return hasUserSchemas(ctx, s.conn)
+}
+
 func (s *connSession) ShowReplicationChannels(ctx context.Context) (*ReplicaStatus, bool, error) {
 	own, replay, err := replicationChannels(ctx, s.conn)
 	return parseReplicaStatus(own), replay, err
@@ -167,6 +174,14 @@ func (s checkerSession) CheckReadOnly(ctx context.Context) (bool, error) {
 }
 func (s checkerSession) ShowReplicaStatus(ctx context.Context) (*ReplicaStatus, error) {
 	return s.c.ShowReplicaStatus(ctx)
+}
+func (s checkerSession) HasUserSchemas(ctx context.Context) (bool, error) {
+	if c, ok := s.c.(interface {
+		HasUserSchemas(context.Context) (bool, error)
+	}); ok {
+		return c.HasUserSchemas(ctx)
+	}
+	return false, ErrSessionUnsupported
 }
 func (s checkerSession) StartReplica(ctx context.Context) error { return s.c.StartReplica(ctx) }
 func (s checkerSession) ChangeReplicationSource(ctx context.Context, opts ReplicationSourceOpts) error {

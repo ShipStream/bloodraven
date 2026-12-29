@@ -145,6 +145,14 @@ func (s *simSession) ShowReplicaStatus(ctx context.Context) (*mysql.ReplicaStatu
 	return v, s.note(err)
 }
 
+func (s *simSession) HasUserSchemas(ctx context.Context) (bool, error) {
+	if err := s.open(); err != nil {
+		return false, err
+	}
+	v, err := s.m.HasUserSchemas(ctx)
+	return v, s.note(err)
+}
+
 func (s *simSession) ReadGTIDSnapshot(ctx context.Context) (mysql.GTIDSnapshot, error) {
 	if err := s.open(); err != nil {
 		return mysql.GTIDSnapshot{}, err

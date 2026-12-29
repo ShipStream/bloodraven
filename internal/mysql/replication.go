@@ -257,8 +257,12 @@ func (m *checker) GetGtidExecuted(ctx context.Context) (string, error) {
 }
 
 func (m *checker) HasUserSchemas(ctx context.Context) (bool, error) {
+	return hasUserSchemas(ctx, m.db)
+}
+
+func hasUserSchemas(ctx context.Context, db sqlRunner) (bool, error) {
 	var exists int
-	err := m.db.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		SELECT EXISTS(
 			SELECT 1
 			FROM information_schema.schemata

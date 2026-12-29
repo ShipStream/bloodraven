@@ -7249,19 +7249,8 @@ func (tm *TopologyManager) seedFreshDeploy(ctx context.Context) string {
 		tm.logger.Error("fresh-deploy bootstrap: seed authority could not be confirmed", "site", seed)
 		return ""
 	}
-	// The seed's sidecar may have fenced it on startup. The operator is the
-	// authority that lifts that fence, as it does for a promoted candidate.
-	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
-		if err := seedSite.mysql.SetSuperReadOnly(probeCtx, false); err != nil {
-			return err
-		}
-		return seedSite.mysql.SetReadOnly(probeCtx, false)
-	}); err != nil {
-		tm.logger.Error("fresh-deploy bootstrap: could not make the seed writable", "site", seed, "error", err)
-		return ""
-	}
-	if err := tm.confirmWritable(ctx, seedSite); err != nil {
-		tm.logger.Error("fresh-deploy bootstrap: seed authority could not be confirmed", "site", seed, "error", err)
+	pod, ok := tm.liftSeed(ctx, seedSite)
+	if !ok {
 		return ""
 	}
 	// Publish the seed as the active site now, not after RecoveryThreshold
@@ -7280,8 +7269,78 @@ func (tm *TopologyManager) seedFreshDeploy(ctx context.Context) string {
 	tm.deploymentAuthorityLocked(seed)
 	tm.promotedSite = seed
 	tm.promotedAt = tm.clock.Now()
+	seedSite.writablePod = pod
+	// An operator that restarts before a poll observed the seed writable
+	// still knows which site had the writes, and lifts it from a fence.
+	tm.lastPrimarySite, tm.lastPrimaryPod, tm.lastPrimaryAt = seed, pod, tm.promotedAt
 	tm.mu.Unlock()
+	// The other sites' demotions end only now that the answers name the
+	// seed: a failed lift leaves them fenced.
+	for _, site := range tm.demotionPendingSites() {
+		tm.withdrawDemotion(site, "the group is new and "+seed+" is its first primary")
+	}
 	return seed
+}
+
+// liftSeed makes the seed of a new group writable on one connection and
+// returns the pod that connection reached ("" when the server cannot be
+// identified). Every other site was fenced before.
+func (tm *TopologyManager) liftSeed(ctx context.Context, seed *siteTracker) (pod string, ok bool) {
+	failed := func(msg string, err error) (string, bool) {
+		tm.logger.Error("fresh-deploy bootstrap: "+msg, "site", seed.name, "error", err)
+		return "", false
+	}
+	var sess mysql.Session
+	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		var err error
+		sess, err = seed.mysql.PinSession(probeCtx)
+		return err
+	}); err != nil {
+		return failed("could not make the seed writable", err)
+	}
+	defer func() { _ = sess.Close() }()
+	start := tm.clock.Now()
+	id, err := probeSessionIdentity(ctx, sess)
+	if err != nil {
+		return failed("could not make the seed writable", err)
+	}
+	if id.identified {
+		pod = tm.observeSQL(seed.name, id.probe, start, tm.clock.Now())
+		tm.fence.mu.Lock()
+		only, writable := tm.peerPodsNotWritableLocked(seed.name, pod, tm.clock.Now())
+		tm.fence.mu.Unlock()
+		if !only {
+			return failed("could not make the seed writable", fmt.Errorf("pods %s of the site answer writable", strings.Join(writable, ", ")))
+		}
+	}
+	// A site that answered late was taken for a lost primary, and its
+	// demotion is still published. The failover it belongs to ends here:
+	// every site is empty and every other one is fenced. Left standing, the
+	// demotion, or a hold of the seed's fence, would have the seed's own
+	// sidecar fence it again (#425).
+	tm.withdrawDemotion(seed.name, "the group is new and "+seed.name+" is its first primary")
+	// The seed's sidecar may have fenced it on startup. The operator is the
+	// authority that lifts that fence, as it does for a promoted candidate.
+	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		if err := sess.SetSuperReadOnly(probeCtx, false); err != nil {
+			return err
+		}
+		return sess.SetReadOnly(probeCtx, false)
+	}); err != nil {
+		return failed("could not make the seed writable", err)
+	}
+	start = tm.clock.Now()
+	confirmed, err := probeSessionIdentity(ctx, sess)
+	if err == nil && !confirmed.probe.Writable() {
+		err = fmt.Errorf("site %q still read_only after it was seeded", seed.name)
+	}
+	if err != nil {
+		return failed("seed authority could not be confirmed", err)
+	}
+	if confirmed.identified {
+		pod = tm.observeSQL(seed.name, confirmed.probe, start, tm.clock.Now())
+	}
+	return pod, true
 }
 
 // setReclonePendingLocked sets (site "" clears) the pending reclone
@@ -8119,8 +8178,8 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	}
 	target, authority := tm.lastFailoverTarget, "lastFailoverTarget"
 	named := true
-	restoreSeed := false
-	if target == "" && tm.autoBootstrapSuppressed && tm.initRestoreSeed != "" {
+	restoring, restoreSeed := tm.autoBootstrapSuppressed, false
+	if target == "" && restoring && tm.initRestoreSeed != "" {
 		target, authority, restoreSeed = tm.initRestoreSeed, "initFromBackupRestoreSeed", true
 	}
 	if target == "" {
@@ -8257,7 +8316,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	// A restore seed is the source the empty peers will be cloned from,
 	// never a replica: one with replication configured is not the seed
 	// this authority describes.
-	if restoreSeed && !tm.restoreSeedPeerFresh(ctx, targetSite, false) {
+	if restoreSeed && !tm.neverReplicated(ctx, targetSite) {
 		tm.logger.Warn("primary re-assert refused: the initFromBackup restore seed has replication configured",
 			"site", target)
 		return false
@@ -8342,10 +8401,10 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		// still reads ReadOnly until RecoveryThreshold polls observe it.
 		// Re-asserting the target then would make a second writable site,
 		// so check the peer's live state too.
-		// Each peer is read on a pinned session: its read-only answer and
-		// its set describe one server, and every other pod of the peer the
+		// Each peer is read on a pinned session: its read-only answer, its
+		// set and whether it is fresh describe one server, and every other pod of the peer the
 		// operator heard must not answer writable either.
-		peerReadOnly, peerGtidStr, rerr, gerr := tm.readReassertPeer(ctx, s)
+		peerReadOnly, peerGtidStr, peerFresh, rerr, gerr := tm.readReassertPeer(ctx, s)
 		if rerr != nil || !peerReadOnly {
 			tm.logger.Debug("primary re-assert deferred: peer is not confirmed read-only",
 				"site", s.name, "error", rerr)
@@ -8360,6 +8419,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			tm.logger.Warn("primary re-assert: failed to parse peer GTID_EXECUTED", "site", s.name, "error", gerr)
 			return false
 		}
+		peerFullGtid := peerGtid
 		// What the peer holds under a server_uuid of the target that no
 		// clone has superseded (liveServerUUIDs) and the target lacks, the
 		// target lost: it came back without part of its own history (an
@@ -8416,7 +8476,18 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			// that follows the restore overwrites anyway. Such a peer
 			// holds nothing the seed must contain. Anything more (user
 			// schemas, replication history) still needs a human.
-			if restoreSeed && tm.restoreSeedPeerFresh(ctx, s, true) {
+			//
+			// The same is true of a peer no clone has reached yet beside any
+			// other target, by the rule auto-clone overwrites it by
+			// (detectEmptySite): no channel, no user schemas and no
+			// transaction under a server_uuid the target knows. Without a
+			// writable donor it is never cloned, so holding its setup
+			// against the target would keep the group read-only for good.
+			// A restore whose seed is not recorded is left alone: nothing
+			// says the target is the server the restore loads.
+			if (restoreSeed || !restoring && !peerFullGtid.HasCommonUUIDs(targetGtid)) && peerFresh {
+				tm.logger.Info("primary re-assert: the peer is fresh; its own setup transactions are not held against the target",
+					"site", target, "peer", s.name)
 				continue
 			}
 			tm.logger.Warn("primary re-assert refused: peer has transactions the target lacks — divergence needs human review",
@@ -8591,36 +8662,17 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	return true
 }
 
-// restoreSeedPeerFresh reports whether site has never had replication
-// configured and, when requireNoSchemas is set, holds no user schemas: the
-// state every site of a new group boots in and that an unfinished
-// initFromBackup restore keeps its seed's peers in. It fails safe (false)
-// when a probe fails or the checker cannot report user schemas.
-func (tm *TopologyManager) restoreSeedPeerFresh(ctx context.Context, site *siteTracker, requireNoSchemas bool) bool {
+// neverReplicated reports whether site has no replication channel, as every
+// site of a new group boots and as an unfinished initFromBackup restore keeps
+// its seed. It fails safe (false) when the probe fails.
+func (tm *TopologyManager) neverReplicated(ctx context.Context, site *siteTracker) bool {
 	var rs *mysql.ReplicaStatus
-	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+	err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		var probeErr error
 		rs, probeErr = site.mysql.ShowReplicaStatus(probeCtx)
 		return probeErr
-	}); err != nil || rs != nil {
-		return false
-	}
-	if !requireNoSchemas {
-		return true
-	}
-	checker, ok := site.mysql.(userSchemaChecker)
-	if !ok {
-		return false
-	}
-	var hasSchemas bool
-	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
-		var probeErr error
-		hasSchemas, probeErr = checker.HasUserSchemas(probeCtx)
-		return probeErr
-	}); err != nil {
-		return false
-	}
-	return !hasSchemas
+	})
+	return err == nil && rs == nil
 }
 
 // superReadOnlyChecker is implemented by checkers that can read
