@@ -113,14 +113,13 @@ func podNotFound(name string, uid types.UID, gone bool, err error) bool {
 	return d != nil && d.Name == name && d.Group == "" && d.Kind == "pods" && (d.UID == "" || d.UID == uid)
 }
 
-// A short SQL hostname can be the only record of a witness between
-// informer lists. Never infer absence from a possibly truncated name
-// or one the census also attributes to another pod or site.
+// Census keys are full pod names. sqlPodLocked rejects an unmatched
+// 63-character SQL prefix before it can create a contact.
 func (tm *TopologyManager) witnessNameClearLocked(k podKey) bool {
 	if v := tm.fence.podLookups[k]; v.listed || v.conflict {
 		return false
 	}
-	if len(k.pod) >= maxPodHostnameLen || len(validation.IsDNS1123Subdomain(k.pod)) != 0 {
+	if len(validation.IsDNS1123Subdomain(k.pod)) != 0 {
 		return false
 	}
 	return tm.uniquePodNameLocked(k)
@@ -128,13 +127,13 @@ func (tm *TopologyManager) witnessNameClearLocked(k podKey) bool {
 
 func (tm *TopologyManager) uniquePodNameLocked(k podKey) bool {
 	for other := range tm.fence.podLookups {
-		if other != k && podHostname(other.pod) == k.pod {
+		if other != k && (other.pod == k.pod || podHostname(other.pod) == k.pod) {
 			return false
 		}
 	}
 	for site, pods := range tm.fence.pods {
 		for name := range pods {
-			if (site != k.site || name != k.pod) && podHostname(name) == k.pod {
+			if (site != k.site || name != k.pod) && (name == k.pod || podHostname(name) == k.pod) {
 				return false
 			}
 		}
@@ -300,18 +299,16 @@ func (tm *TopologyManager) lookupGoneWitnessPods(ctx context.Context) {
 		tm.fence.podLookups[k] = v
 		tm.fence.mu.Unlock()
 		uid, gone, err := tm.podGone(c, k.pod)
-		if c.Err() != nil {
-			continue
-		}
-		absent := uid == "" && podNotFound(k.pod, v.uid, gone, err)
+		absent := c.Err() == nil && uid == "" && podNotFound(k.pod, v.uid, gone, err)
 		tm.fence.mu.Lock()
 		p := tm.fence.pods[k.site][k.pod]
-		if uid != "" && tm.fence.podLookups[k] == v {
-			// A replacement can appear and disappear between informer
-			// snapshots. A later NotFound cannot distinguish the two.
-			v.conflict = v.disagrees(uid)
-			v.getUID = uid
-			tm.fence.podLookups[k] = v
+		if current, ok := tm.fence.podLookups[k]; uid != "" && ok {
+			// Even a stale GET can disprove the current UID binding.
+			// Preserve any concurrent listing and invalidate both uses.
+			current.conflict = current.conflict || current.disagrees(uid)
+			current.getUID = uid
+			current.gone, current.token = time.Time{}, ""
+			tm.fence.podLookups[k] = current
 			if p != nil {
 				p.goneAt = time.Time{}
 			}

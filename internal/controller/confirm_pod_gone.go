@@ -372,7 +372,9 @@ func (tm *TopologyManager) decidePodGoneLocked(raw string, req confirmPodGoneReq
 			}
 			later(at)
 			r := proof.pods[req.Survivor]
+			c := tm.fence.pods[req.Site][req.Survivor]
 			if !view.fenced || !view.seen.After(at) || r.writable || !r.probeStart.After(at) ||
+				c == nil || !c.fencedProbeStart.Equal(r.probeStart) ||
 				tm.fenceFailedLocked(podKey{req.Site, req.Survivor}) || tm.writableSinceLocked(req.Site, view.seen) {
 				return podGoneWaiting, fmt.Sprintf("waiting for a fresh read of survivor %s with both read-only flags on", req.Survivor)
 			}

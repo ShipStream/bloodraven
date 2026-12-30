@@ -207,6 +207,9 @@ type podContact struct {
 	// runningAt is the latest lower bound of an observation that says
 	// mysqld runs (anything but killed or absent, a SQL answer included).
 	runningAt time.Time
+	// Start of the last identified SQL read, only if it saw both
+	// read_only and super_read_only on in that single statement.
+	fencedProbeStart time.Time
 	// readBackToken and readBackSeen are a legacy pinned SQL read-back of
 	// the pod (super_read_only=1, after the member's added + margin) under
 	// the member whose token it is: a proof only while LegacyPossible.
@@ -1458,6 +1461,10 @@ func (tm *TopologyManager) observeSQLLocked(site string, probe mysql.IdentityPro
 	}
 	if start.After(p.runningAt) {
 		p.runningAt = start
+	}
+	p.fencedProbeStart = time.Time{}
+	if probe.ReadOnly && probe.SuperReadOnly {
+		p.fencedProbeStart = start
 	}
 	if e, ok := tm.fence.ended[podKey{site, host}]; ok && start.After(e.at) {
 		tm.voidEndedLocked(site, host, "its MySQL answered the operator")

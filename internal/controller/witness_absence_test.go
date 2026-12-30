@@ -83,14 +83,14 @@ func TestVerifyMissingWitnessUID(t *testing.T) {
 // dropped for the API call. A late listing cancels even a completed GET.
 func TestGoneWitnessNameRecheck(t *testing.T) {
 	for _, tc := range []string{
-		"absent", "truncated", "conflicting UID", "listed without UID",
+		"absent", "exact 63", "truncated sibling", "conflicting UID", "listed without UID",
 		"listed during GET", "heard during GET", "listed after GET",
 		"GET error", "wrong name", "present then gone", "other site",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			tm, _, _, clk := newGateTopologyManager(t)
 			name := "mysql-dc1-silent"
-			if tc == "truncated" {
+			if tc == "exact 63" || tc == "truncated sibling" {
 				name = strings.Repeat("x", maxPodHostnameLen)
 			}
 			k := podKey{"dc1", name}
@@ -101,14 +101,17 @@ func TestGoneWitnessNameRecheck(t *testing.T) {
 			list := func(pod ListedPod) { tm.NoteLegacyEvidence(LegacyEvidence{Listed: []ListedPod{pod}}) }
 			pod := ListedPod{Site: k.site, Name: name}
 			switch tc {
+			case "exact 63", "truncated sibling":
+				pod.UID = "first"
+				list(pod)
+				if tc == "truncated sibling" {
+					list(ListedPod{Site: k.site, Name: name + "-more", UID: "sibling"})
+				}
+				tm.NoteLegacyEvidence(LegacyEvidence{Listed: []ListedPod{}})
 			case "conflicting UID":
 				pod.UID = "first"
 				list(pod)
 				pod.UID = "second"
-				list(pod)
-				tm.NoteLegacyEvidence(LegacyEvidence{Listed: []ListedPod{}})
-			case "truncated":
-				pod.UID = "first"
 				list(pod)
 				tm.NoteLegacyEvidence(LegacyEvidence{Listed: []ListedPod{}})
 			case "listed without UID":
@@ -150,7 +153,7 @@ func TestGoneWitnessNameRecheck(t *testing.T) {
 				clk.Advance(time.Minute)
 				tm.lookupGoneWitnessPods(context.Background())
 			}
-			want := tc == "absent" || tc == "present then gone"
+			want := tc == "absent" || tc == "present then gone" || tc == "exact 63"
 			if got := !p.goneAt.IsZero(); got != want {
 				t.Fatalf("goneAt=%v calls=%d, want gone=%t", p.goneAt, calls, want)
 			}
