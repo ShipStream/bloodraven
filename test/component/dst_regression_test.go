@@ -725,7 +725,7 @@ func TestDSTPF_ConfirmedRunReleasesBeforePublishing(t *testing.T) {
 func TestDSTPF_RetiredManagerHandoffReachesReplacement(t *testing.T) {
 	h := newPFHarness(t, pfOpts{updater: true, cooldown: 10 * time.Minute})
 	b := h.startHandoffBlockedInFence(t)
-	h.stateDenied = true // the out-of-band store is down for the whole window
+	h.stateDenied.Store(true) // the out-of-band store is down for the whole window
 	old := h.tm
 	old.RetireForSim()
 	h.tm = h.newManager()

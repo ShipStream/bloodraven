@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/state"
 )
@@ -30,8 +32,9 @@ import (
 // other writer's fence).
 //
 // SQL evidence of a writable pod stands until that pod reads read-only,
-// permanently ends, or the gate proves the site fenced. In addition,
-// the fence gate's window W* covers the following observations:
+// permanently ends, or the gate proves the site fenced. A rotation's
+// fence restore reads no pod name and needs the covering site proof.
+// The fence gate's window W* also covers these observations:
 //
 //   - its tracker is Writable, or its latest successful probe answered
 //     writable;
@@ -41,7 +44,7 @@ import (
 //   - the same holds for its no-pod evidence (fenceGate.noPod: reports
 //     and relays that name no pod, and pods past maxPodsPerSite);
 //   - a read of its flags outside the poll's probe (the follower fence
-//     audit, a rotation's fence restore, the key rotation's check)
+//     audit or the key rotation's check)
 //     answered read_only=OFF, and no probe of the site answered since
 //     (fenceGate.flagsWritable).
 //
@@ -111,6 +114,18 @@ type releaseProof struct {
 	// Unknown hosts need not be the same server across two SQL reads.
 	// Only a covering site verdict can retire this observation.
 	anonymousWritable time.Time
+	// A possibly truncated SQL hostname can be assigned retrospectively
+	// only if a single listed incarnation brackets every such read.
+	anonymousHost string
+	anonymousUID  types.UID
+}
+
+func (p releaseProof) unknownRelease() bool {
+	return !p.anonymousWritable.IsZero() || p.compactedWritable
+}
+
+func (p *releaseProof) clearAnonymous() {
+	p.anonymousWritable, p.anonymousHost, p.anonymousUID = time.Time{}, "", ""
 }
 
 type releasePod struct {
@@ -213,13 +228,13 @@ func (tm *TopologyManager) publishReleaseProbe(site string, id mysql.IdentityPro
 	if identified {
 		pod = h.observeSQLLocked(site, id, start, end)
 	}
-	h.noteReleaseProbeLocked(site, pod, start, !id.ReadOnly)
+	h.noteReleaseProbeLocked(site, pod, start, !id.ReadOnly, id.Hostname)
 	return pod
 }
 
 // All evidence below is protected by fence.mu. Use the start of each
 // read, even if a slow sibling delayed publication of the whole poll.
-func (tm *TopologyManager) noteReleaseProbeLocked(site, pod string, start time.Time, writable bool) {
+func (tm *TopologyManager) noteReleaseProbeLocked(site, pod string, start time.Time, writable bool, raw ...string) {
 	p := tm.fence.releaseProofs[site]
 	p.reached = true
 	p.everWriter = p.everWriter || writable
@@ -228,6 +243,22 @@ func (tm *TopologyManager) noteReleaseProbeLocked(site, pod string, start time.T
 	}
 	if pod == "" {
 		if writable && !start.Before(p.provenAt) {
+			host := ""
+			if len(raw) > 0 && len(raw[0]) == maxPodHostnameLen {
+				host = raw[0]
+			}
+			k := podKey{site, host}
+			var uid types.UID
+			if v := tm.fence.podLookups[k]; host != "" && v.listed && !v.conflict && v.seen.Before(start) && tm.uniquePodNameLocked(k) {
+				uid = v.uid
+			}
+			if p.anonymousWritable.IsZero() {
+				p.anonymousHost, p.anonymousUID = host, uid
+			} else if host != p.anonymousHost {
+				p.anonymousHost, p.anonymousUID = "", ""
+			} else if uid != p.anonymousUID {
+				p.anonymousUID = ""
+			}
 			p.anonymousWritable = laterClearTime(p.anonymousWritable, start)
 			// Include flags-only pins in the untellable population too.
 			if tm.fence.identityUnavailable == nil {
@@ -273,7 +304,7 @@ func (tm *TopologyManager) noteReleaseProofLocked(site string, at time.Time, gon
 	p.provenAt, p.mysqldGone = at, gone
 	if !at.IsZero() {
 		if !at.Before(p.anonymousWritable) {
-			p.anonymousWritable = time.Time{}
+			p.clearAnonymous()
 		}
 		if !at.Before(p.compactedUntil) {
 			p.compactedUntil, p.compactedWritable = time.Time{}, false

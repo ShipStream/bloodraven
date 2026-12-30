@@ -524,6 +524,8 @@ type fenceGate struct {
 	// The UID binding and rate limit for authoritative pod lookups.
 	podLookups   map[podKey]podLookupState
 	gonePoll     time.Time
+	gonePollSeq  uint64
+	goneDeadline time.Time
 	goneRequests int
 	// holds are the sites whose fence a maintenance handoff or a planned
 	// run holds (operator_fence_hold.go): members of the demotion set the
@@ -542,8 +544,8 @@ type fenceGate struct {
 	updateFloorLogged bool
 	reassertBarrier   *reassertBarrier
 	// flagsWritable is, per site, the latest read of a follower's flags
-	// outside the poll's probe (the follower fence audit, a rotation's
-	// fence restore, the key rotation's check) that answered
+	// outside the poll's probe (the follower fence audit and the
+	// key rotation's check) that answered
 	// read_only=OFF: evidence for the write grants (writableElsewhere)
 	// until a later probe of the site answers.
 	flagsWritable map[string]time.Time
@@ -1415,7 +1417,7 @@ func (tm *TopologyManager) observeSQL(site string, probe mysql.IdentityProbe, st
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	pod := h.observeSQLLocked(site, probe, start, end)
-	h.noteReleaseProbeLocked(site, pod, start, !probe.ReadOnly)
+	h.noteReleaseProbeLocked(site, pod, start, !probe.ReadOnly, probe.Hostname)
 	return pod
 }
 
@@ -1606,7 +1608,7 @@ func (tm *TopologyManager) recordLegacyReadBack(site string, probe mysql.Identit
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
 	host := tm.observeSQLLocked(site, probe, start, end)
-	tm.noteReleaseProbeLocked(site, host, start, !probe.ReadOnly)
+	tm.noteReleaseProbeLocked(site, host, start, !probe.ReadOnly, probe.Hostname)
 	m := tm.fence.intent.member(site)
 	if host == "" || m == nil || !probe.SuperReadOnly {
 		return
@@ -2067,7 +2069,7 @@ func (tm *TopologyManager) fencedByLocked(x string, e, from time.Time) witnessBo
 	for _, w := range b.sites {
 		var fp time.Time
 		vouches, any := true, false
-		consider := func(p *podContact) {
+		consider := func(name string, p *podContact) {
 			if p.own != nil {
 				if p.own.heard.After(b.lastHeard) {
 					b.lastHeard = p.own.heard
@@ -2087,7 +2089,7 @@ func (tm *TopologyManager) fencedByLocked(x string, e, from time.Time) witnessBo
 			// until then, though, and nothing it reported bounds that: its
 			// attestations run out by goneAt + TTL*, and it vouches from
 			// there (Sol-5).
-			if p.goneAt.After(p.heard) {
+			if p.goneAt.After(p.heard) && tm.witnessNameClearLocked(podKey{w, name}) {
 				any = true
 				f := e
 				if a := p.goneAt.Add(ttl); a.After(f) {
@@ -2119,11 +2121,11 @@ func (tm *TopologyManager) fencedByLocked(x string, e, from time.Time) witnessBo
 			// A pod that has ended answers no ping, and one confirmed gone
 			// was not heard for the window: its attestations ran out.
 			if !p.heard.Before(from) && !tm.stoppedLocked(w, name) {
-				consider(p)
+				consider(name, p)
 			}
 		}
 		if p := tm.fence.noPod[w]; p != nil && p.own != nil && !p.heard.Before(from) {
-			consider(p)
+			consider("", p)
 		}
 		if !any || !vouches {
 			continue
@@ -2563,7 +2565,7 @@ func (tm *TopologyManager) awaitOldPrimaryFence(ctx context.Context, members []s
 	return true, nil
 }
 
-// SetPodGoneLookup installs the uncached GET for a previously listed pod.
+// SetPodGoneLookup installs the uncached GET for a pod of the group.
 // Return the API status so we can check the identity on NotFound, or
 // (true, nil) for an authoritative absence in the simulation. Call before Run.
 func (tm *TopologyManager) SetPodGoneLookup(lookup func(ctx context.Context, pod string) (gone bool, err error)) {

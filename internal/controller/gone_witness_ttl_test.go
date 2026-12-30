@@ -24,8 +24,6 @@ func TestFenceGate_GoneWitnessPodVouchesOnlyAfterItsAttestationsRunOut(t *testin
 		ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}})
 	sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
 	var deletedAt time.Time
-	tm.NoteLegacyEvidence(LegacyEvidence{Listed: []ListedPod{{Site: "dc2", Name: "mysql-dc2-cutoff", UID: "witness-uid"}}})
-	tm.NoteLegacyEvidence(LegacyEvidence{Listed: []ListedPod{}})
 	tm.SetPodGoneLookup(func(_ context.Context, pod string) (bool, error) {
 		return pod == "mysql-dc2-cutoff" && !deletedAt.IsZero() && !clk.Now().Before(deletedAt), nil
 	})

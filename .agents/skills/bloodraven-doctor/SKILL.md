@@ -414,6 +414,10 @@ A stopping operator pod releases its leader Lease once its leader-only work has 
 - **Probe** (read-only): `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.idAssignment}'`; `kubectl get events -n <ns> --field-selector reason=FailedCreate`; `kubectl api-resources --api-group=security.openshift.io` (non-empty on OpenShift).
 - **Action**: see [playbook 57](./references/troubleshooting_playbooks.md#57-pods-are-not-created-on-openshift-unable-to-validate-against-any-security-context-constraint). Do not grant `anyuid` or `privileged` to the namespace's ServiceAccounts as a fix.
 
+### Unidentified writer blocking a re-assertion
+
+For `unidentified writer needs site proof`, check the authenticated witnesses and the site's fence failures first. A 63-character SQL hostname observed before the first pod listing could belong to a different incarnation. A silent witness known only by its short hostname can be checked by name, but the legacy writer deadline requires a listed UID. If no site proof can be obtained, use playbook 62. The `--unknown-pod` confirmation requires independent proof that every other server of that site stopped permanently, a named fenced survivor and explicit approval. A mistake can leave two writable servers.
+
 ## Phase 4: Standard Diagnostic Report Format
 
 When reporting findings to the operator, structure your analysis as follows:

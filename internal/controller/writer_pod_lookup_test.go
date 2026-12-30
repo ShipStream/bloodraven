@@ -94,6 +94,9 @@ func TestWriterProof_LegacyGone(t *testing.T) {
 			calls := 0
 			tm.SetPodGoneLookup(func(_ context.Context, name string) (bool, error) {
 				if name != old {
+					if tc == "no witness" && name == gatePod("dc1") {
+						return false, nil
+					}
 					t.Fatalf("unexpected lookup of %s", name)
 				}
 				calls++

@@ -189,7 +189,7 @@ func (h *pfHarness) useSourceSessions(app *testutil.FakeAppSessions) {
 		newMockTainter(), platform.NewHub(h.logger), h.dns, h.logger, h.clk)
 	tm.SetSleepForTest(func(time.Duration) {})
 	obj := h.store.Object()
-	rec := controller.NewAnnotationFailoverStateRecorderWithClock(dst.NewPlannedStoreClient(h.store, func() bool { return h.stateDenied }), nil, h.nn, h.clk)
+	rec := controller.NewAnnotationFailoverStateRecorderWithClock(dst.NewPlannedStoreClient(h.store, h.stateDenied.Load), nil, h.nn, h.clk)
 	tm.RestoreFailoverStateForSim(obj, rec)
 	tm.RestorePlannedFailoverStateForSim(obj)
 	tm.StatusCallback = func(snap controller.TopologySnapshot) {

@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -296,7 +297,7 @@ type pfHarness struct {
 
 	src, tgt, third *mockMySQL
 	dns             *mockDNS
-	stateDenied     bool // the out-of-band store outage
+	stateDenied     atomic.Bool // also read by asynchronous last-writer flushes
 
 	store  *dst.PlannedStore
 	reg    *pfRegistry
@@ -381,7 +382,7 @@ func (h *pfHarness) newManager() *controller.TopologyManager {
 	tm.SetFenceGateCoverageForTest(h.clk.Now().Add(-time.Hour))
 	tm.SetSleepForTest(func(time.Duration) {})
 	obj := h.store.Object()
-	rec := controller.NewAnnotationFailoverStateRecorderWithClock(dst.NewPlannedStoreClient(h.store, func() bool { return h.stateDenied }), nil, h.nn, h.clk)
+	rec := controller.NewAnnotationFailoverStateRecorderWithClock(dst.NewPlannedStoreClient(h.store, h.stateDenied.Load), nil, h.nn, h.clk)
 	tm.RestoreFailoverStateForSim(obj, rec)
 	tm.RestorePlannedFailoverStateForSim(obj)
 	tm.StatusCallback = func(snap controller.TopologySnapshot) {

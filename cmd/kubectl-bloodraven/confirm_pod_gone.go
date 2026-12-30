@@ -142,7 +142,7 @@ func confirmPodGone(ctx context.Context, cl client.Client, stdout io.Writer, ns,
 	if o.pod != "" && !shown[o.pod] {
 		fmt.Fprintf(stdout, "  %s: not in the Kubernetes API (that alone does not prove that its mysqld stopped)\n", o.pod)
 	}
-	const onlyTarget = "The operator accepts it only as the target of a promotion whose outcome is open."
+	const onlyTarget = "The operator checks for an unresolved promotion or an unidentified writer blocking a release."
 	failed := fg.Status.FenceGate != nil && slices.ContainsFunc(fg.Status.FenceGate.UnresolvedFenceFailures,
 		func(f v1beta1.PodFenceFailure) bool { return f.Site == o.site && f.Pod == o.pod })
 	switch {

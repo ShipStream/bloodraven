@@ -3018,10 +3018,12 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			continue
 		}
 		site := tm.sites[i].name
+		var host string
 		if r.identity != nil {
+			host = r.identity.Hostname
 			identifiedPods[i] = h.observeSQLLocked(site, *r.identity, r.start, r.end)
 		}
-		h.noteReleaseProbeLocked(site, identifiedPods[i], r.start, !r.readOnly)
+		h.noteReleaseProbeLocked(site, identifiedPods[i], r.start, !r.readOnly, host)
 	}
 	h.fence.mu.Unlock()
 	h.mu.RUnlock()

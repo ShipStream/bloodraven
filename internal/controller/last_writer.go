@@ -771,9 +771,6 @@ func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess 
 	}
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
-	if !id.identified && h.fence.holds[site] == nil {
-		return withdraw, nil
-	}
 	if v := h.writersExcludedLocked(site, pod, "", "", now); !v.ok {
 		return nil, fmt.Errorf("%q answers from pod %q, and %s, which may be writable, is not proven stopped or out of its lease",
 			site, pod, strings.Join(writerOpenText(v.open), ", "))
@@ -1200,6 +1197,16 @@ func (tm *TopologyManager) writerDirtyLocked() bool {
 	}
 	want := tm.writerContentLocked(w.event)
 	if w.stored == "" {
+		// An unknown-pod confirmation is tied to the record generation
+		// even when only an anonymous release observation needs it.
+		for site, p := range tm.fence.releaseProofs {
+			// A writable poll of the serving primary is not a reason
+			// to write an extra record. If it becomes the peer holding
+			// up recovery, its evidence hold requests the generation.
+			if p.unknownRelease() && (site != w.site || tm.fence.holds[site] != nil) {
+				return true
+			}
+		}
 		for _, g := range tm.fence.unrecorded {
 			if g.pod == "" && !g.out {
 				// A confirmation about it names the record's generation
@@ -1588,7 +1595,7 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 	for k, l := range lookups {
 		// Identity crosses the gap. Neither a lookup result nor a
 		// publication token is valid for a new proof.
-		lookups[k] = podLookupState{uid: l.uid, conflict: l.conflict, listed: l.listed, seen: l.seen}
+		lookups[k] = podLookupState{uid: l.uid, getUID: l.getUID, conflict: l.conflict, listed: l.listed, seen: l.seen}
 	}
 	var sources []string
 	for site, hold := range prev.fence.holds {
