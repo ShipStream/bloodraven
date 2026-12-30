@@ -7472,11 +7472,15 @@ func (tm *TopologyManager) liftSeed(ctx context.Context, seed *siteTracker) (pod
 	// every site is empty and every other one is fenced. Left standing, the
 	// demotion, or a hold of the seed's fence, would have the seed's own
 	// sidecar fence it again (#425).
-	tm.withdrawDemotion(seed.name, "the group is new and "+seed.name+" is its first primary")
+	withdraw, err := tm.admitDirectLift(seed.name, pod, "the group is new and "+seed.name+" is its first primary")
+	if err != nil {
+		return failed("could not make the seed writable", err)
+	}
 	// The seed's sidecar may have fenced it on startup. The operator is the
 	// authority that lifts that fence, as it does for a promoted candidate.
 	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		if err := sess.SetSuperReadOnly(probeCtx, false); err != nil {
+			withdraw()
 			return err
 		}
 		return sess.SetReadOnly(probeCtx, false)

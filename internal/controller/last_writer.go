@@ -610,9 +610,10 @@ func valueSaysEnded(raw, site, pod string) bool {
 	return err == nil && j.ended(site, pod)
 }
 
-// unrecordedGrant is the pod a planned failover or a maintenance handoff sent
-// its clears to ("" when it could not be named), and when. out says that the
-// pod was excluded since: it holds no writes, and the grant is kept for the
+// unrecordedGrant identifies a pod admitted for a planned promotion,
+// handoff, initial seed or restore repair ("" when it could not be named).
+// The seed and repair also write the last-writer set ahead of the grant.
+// out says that the pod was excluded since: it holds no writes, and the grant is kept for the
 // record of its promotion only. taken says that a poll observed the site
 // writable since, and the writer set speaks of the pod.
 type unrecordedGrant struct {
@@ -777,9 +778,33 @@ func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess 
 		return nil, fmt.Errorf("%q answers from pod %q, and %s, which may be writable, is not proven stopped or out of its lease",
 			site, pod, strings.Join(writerOpenText(v.open), ", "))
 	}
-	prev, had := h.fence.unrecorded[site]
-	h.noteUnrecordedGrantLocked(site, pod, now)
-	h.endHoldLocked(site, "the target was admitted for promotion")
+	return h.admitTargetLocked(site, pod, now, "the target was admitted for promotion"), nil
+}
+
+// The seed and repair already passed their own peer, identity and
+// writer checks. Use the same in-flight exclusion as a forward promotion
+// until the polls observe the writer. Withdrawing a demotion alone leaves
+// a window for the proof driver to publish it again during the clears.
+func (tm *TopologyManager) admitDirectLift(site, pod, why string) (func(), error) {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	if h != tm || h.stopped.Load() {
+		return nil, errTopologyManagerReplaced
+	}
+	h.withdrawDemotionLocked(site, why)
+	if !h.fenceGateEnabled() {
+		h.endHoldLocked(site, why)
+		return func() {}, nil
+	}
+	return h.admitTargetLocked(site, pod, h.clock.Now(), why), nil
+}
+
+// The hold withdrawal and the admission must be visible to the proof
+// driver in the same snapshot. Callers hold the current gate's fence.mu.
+func (tm *TopologyManager) admitTargetLocked(site, pod string, now time.Time, why string) func() {
+	prev, had := tm.fence.unrecorded[site]
+	tm.noteUnrecordedGrantLocked(site, pod, now)
+	tm.endHoldLocked(site, why)
 	return func() {
 		h := tm.lockGrantHolder()
 		defer h.mu.RUnlock()
@@ -795,7 +820,7 @@ func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess 
 		// The intervening answers could grant a lease. Start a new
 		// publication for any outstanding evidence, never reuse the old one.
 		h.reconcileProofsLocked(h.clock.Now())
-	}, nil
+	}
 }
 
 // targetGrantSettled reports, before a rolled-back planned failover gives the

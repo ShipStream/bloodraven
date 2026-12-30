@@ -316,7 +316,7 @@ func (tm *TopologyManager) settleHolds() []writerProofWork {
 	}
 	now := tm.clock.Now()
 	jobs := tm.reconcileProofsLocked(now)
-	tm.holdsLocked(tm.activeSiteLocked())
+	tm.holdsLocked(tm.activeSiteLocked(), tm.effectiveActiveSiteLocked())
 	for site, cur := range tm.fence.holds {
 		if cur.owner == holdOwnerPromotion && now.After(cur.promotionExpires) {
 			tm.releaseHoldLocked(site, "the promotion that held it lapsed before a poll observed it")
@@ -334,24 +334,25 @@ func (tm *TopologyManager) endHoldLocked(site, why string) {
 	tm.logger.Info("operator fence hold ended", "site", site, "reason", why)
 }
 
-// holdsLocked returns the standing holds in site order, after ending those
-// whose site another site has replaced as the active one. active is the
-// site the polls observe as the unique writable primary (activeSiteLocked),
-// not one a pending promotion only names: that one ends no hold before a
-// poll has read the sites since. An attempt's hold (holdOwnerAttempt) is
+// holdsLocked separates a published grant from a tracker observation.
+// An evidence-only demotion must end as soon as its own site is named,
+// even before a poll observes the lift. An operation's hold of a different
+// site still needs the poll to observe the writer. An attempt's hold is
 // not ended here: it stands for a session the resolution read alive, which
 // another site's writes say nothing of, and settleAttemptHolds alone ends
 // it. Callers hold tm.fence.mu.
-func (tm *TopologyManager) holdsLocked(active string) []string {
+func (tm *TopologyManager) holdsLocked(observed, named string) []string {
 	if len(tm.fence.holds) == 0 {
 		return nil
 	}
 	sites := make([]string, 0, len(tm.fence.holds))
 	for site, cur := range tm.fence.holds {
-		if cur.owner == "" && active == site {
-			tm.endHoldLocked(site, "the source is active again")
-		} else if cur.owner != "" && active != "" && active != site && !strings.HasPrefix(cur.owner, holdOwnerAttempt) {
+		if cur.owner != "" && observed != "" && observed != site && !strings.HasPrefix(cur.owner, holdOwnerAttempt) {
 			tm.releaseHoldLocked(site, "another site is the active site")
+		}
+		// Releasing the operation may have left only its evidence.
+		if cur.owner == "" && named == site {
+			tm.endHoldLocked(site, "the source is active again")
 		}
 		if tm.fence.holds[site] == nil {
 			continue

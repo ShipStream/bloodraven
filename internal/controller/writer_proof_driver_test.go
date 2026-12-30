@@ -13,6 +13,68 @@ import (
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
+func TestProofDriver_FloorAloneWaitsWithoutDemotion(t *testing.T) {
+	for _, listed := range []bool{false, true} {
+		tm, _, peer, clk := newGateTopologyManager(t)
+		tm.fence.createdAt = clk.Now()
+		tm.sites[0].state = state.StateWritable
+		tm.sites[1].state = state.StateReadOnly
+		if listed {
+			listClearPods(tm, ListedPod{Site: "dc2", Name: peer.hostname})
+		}
+		ro := mysql.IdentityProbe{Hostname: peer.hostname, ReadOnly: true, SuperReadOnly: true}
+		tm.observeSQL("dc2", ro, clk.Now(), clk.Now())
+		tm.settleHolds()
+		if tm.heldSite("dc2") || !tm.releaseCheck("dc1", time.Time{}).blocked() {
+			t.Fatalf("listed=%t: startup wait should block a release without demoting the peer", listed)
+		}
+		clk.Advance(tm.maxSafetyNetClearBound())
+		tm.settleHolds()
+		if !tm.heldSite("dc2") {
+			t.Fatal("missing post-floor proof did not start a demotion")
+		}
+		listClearPods(tm, ListedPod{Site: "dc2", Name: peer.hostname})
+		tm.observeSQL("dc2", ro, clk.Now(), clk.Now())
+		tm.settleHolds()
+		if tm.heldSite("dc2") || tm.releaseCheck("dc1", time.Time{}).blocked() {
+			t.Fatal("listed peer's fresh read did not settle the floor")
+		}
+	}
+}
+
+func TestProofDriver_ColdWritableStillDemoted(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	tm.fence.createdAt = clk.Now()
+	tm.sites[0].state = state.StateWritable
+	tm.observeSQL("dc2", mysql.IdentityProbe{Hostname: "mysql-dc2-old"}, clk.Now(), clk.Now())
+	tm.settleHolds()
+	if !tm.heldSite("dc2") || !slices.Contains(tm.releaseCheck("dc1", time.Time{}).Writable, "dc2") {
+		t.Fatal("restart wait hid a standing writable observation")
+	}
+}
+
+func TestProofDriver_NamedWriterKeepsItsEvidence(t *testing.T) {
+	tm, _, _, _ := fencedPrimaryAfterOutage(t, "dc1")
+	clk := tm.clock.(*clock.FakeClock)
+	answerReassertPeer(t, tm, "armed")
+	tm.settleHolds()
+	original, ok := tm.SidecarActiveSite(nil).DemotionOf("dc2")
+	if !ok || original == "" {
+		t.Fatal("setup: pending peer was not demoted")
+	}
+	clk.Advance(time.Second)
+	tm.nameReassertTarget("dc2", gatePod("dc2"))
+	a := startupAsk(tm, "dc2", gatePod("dc2"))
+	if !safetyNetClears(a, "dc2", gatePod("dc2")) || tm.heldSite("dc2") {
+		t.Fatalf("named target still demoted: %+v", a)
+	}
+	tm.unnameReassertTarget("dc2")
+	tm.settleHolds()
+	if next, ok := tm.SidecarActiveSite(nil).DemotionOf("dc2"); !ok || next == original || !tm.releaseCheck("dc1", time.Time{}).blocked() {
+		t.Fatal("a naming gap reused a token or lost an addressed wait")
+	}
+}
+
 // A writable pin can outlive its server, the promotion, and the only
 // operation that ever addressed that pod. Only the two current pods report.
 func TestCouncil5NoPrimary(t *testing.T) {

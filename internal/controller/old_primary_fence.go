@@ -787,18 +787,14 @@ func (tm *TopologyManager) resetTokenProofsLocked(site string) {
 // publication ends when no member is left. A hold of the site's fence
 // (operator_fence_hold.go) ends with it: the site is about to be written.
 func (tm *TopologyManager) withdrawDemotion(site, why string) {
-	tm.fence.mu.Lock()
-	tm.withdrawDemotionLocked(site, why)
-	tm.fence.mu.Unlock()
-	if h := tm.fenceHolder(); h != tm {
-		h.fence.mu.Lock()
-		h.endHoldLocked(site, why)
-		h.fence.mu.Unlock()
-	} else {
-		tm.fence.mu.Lock()
-		tm.endHoldLocked(site, why)
-		tm.fence.mu.Unlock()
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	// A retired operation may release its inherited hold, but cannot
+	// cancel an emergency publication on its successor.
+	if h == tm {
+		h.withdrawDemotionLocked(site, why)
 	}
+	h.endHoldLocked(site, why)
 }
 
 func (tm *TopologyManager) withdrawDemotionLocked(site, why string) {
@@ -1100,7 +1096,7 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 	// The sites whose fence the operator holds are members too, under the
 	// hold's token (operator_fence_hold.go): their sidecars neither renew
 	// a lease nor clear the fence through a safety net while it stands.
-	for _, site := range tm.holdsLocked(observed) {
+	for _, site := range tm.holdsLocked(observed, answerActive) {
 		if !slices.ContainsFunc(members, func(m *demotionMember) bool { return m.site == site }) {
 			answer.Demotes = append(answer.Demotes, sidecar.Demotion{Site: site, Token: tm.fence.holds[site].token})
 		}

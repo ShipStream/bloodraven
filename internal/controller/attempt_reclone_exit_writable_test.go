@@ -9,6 +9,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -17,13 +18,22 @@ import (
 // last recorded failover target, dc2 the candidate being recloned. When
 // dc1's confirming read fails, dc2 must not get dc3's data instead of dc1's.
 func TestRecloneDonor_NoReadOnlyDonorBesideAWritableSite(t *testing.T) {
+	t.Run("identified writer", func(t *testing.T) { checkRecloneWriterProof(t, gatePod("dc1")) })
+	t.Run("unidentified writer", func(t *testing.T) { checkRecloneWriterProof(t, "") })
+}
+
+func checkRecloneWriterProof(t *testing.T, original string) {
+	t.Helper()
 	ctx := context.Background()
 	cfg := testTopologyConfig()
+	if original == "" {
+		cfg.SidecarFence = gateTiming
+	}
 	third := cfg.Sites[1]
 	third.Name, third.Host = "dc3", "mysql-dc3"
 	cfg.Sites = append(cfg.Sites, third)
 	cfg.Sites[0].Host, cfg.Sites[1].Host = "mysql-dc1", "mysql-dc2"
-	dc1, dc2, dc3 := &mockMySQL{}, &mockMySQL{readOnly: true, superReadOnly: true}, &mockMySQL{readOnly: true, superReadOnly: true}
+	dc1, dc2, dc3 := &mockMySQL{hostname: original}, &mockMySQL{readOnly: true, superReadOnly: true}, &mockMySQL{readOnly: true, superReadOnly: true}
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
 	tm := NewTopologyManagerWithClock(cfg, []mysql.Checker{dc1, dc2, dc3}, NewFailoverController(testLogger()), nil, nil,
 		BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), clk)
@@ -50,14 +60,40 @@ func TestRecloneDonor_NoReadOnlyDonorBesideAWritableSite(t *testing.T) {
 		t.Fatal("the last check before the clone accepts a read-only donor while dc1 is writable")
 	}
 
-	// dc1 is fenced: the exit has its read-only donor again.
+	// A read-only flag with no identity cannot establish which server
+	// was fenced, even if the original SQL answer was also anonymous.
+	clk.Advance(time.Second)
 	dc1.mu.Lock()
+	dc1.hostname = ""
 	dc1.err, dc1.readOnly, dc1.superReadOnly = nil, true, true
 	dc1.mu.Unlock()
 	tm.mu.Lock()
 	tm.failoverCooldown, tm.lastReassert = time.Hour, clk.Now() // no re-assert in these polls
 	tm.mu.Unlock()
 	pollN(tm, 3)
+	if donor, err := tm.recloneDonor(ctx, "dc2", true); err == nil || donor != nil || tm.readOnlyDonorObjection("dc2", "dc3") == "" {
+		t.Fatal("anonymous read-only probe retired the writable donor objection")
+	}
+	clk.Advance(time.Second)
+	dc1.mu.Lock()
+	dc1.hostname = gatePod("dc1")
+	dc1.mu.Unlock()
+	pollN(tm, 3)
+	if original == "" {
+		if tm.readOnlyDonorObjection("dc2", "dc3") == "" {
+			t.Fatal("a named read retired an anonymous writer")
+		}
+		// Only a non-legacy site proof covers an unidentified writer.
+		for range 90 {
+			clk.Advance(time.Second)
+			sidecarAsks(tm, "dc3", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateFenced})
+			sidecarAsks(tm, "dc1", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateFenced})
+			pollN(tm, 1)
+			if tm.readOnlyDonorObjection("dc2", "dc3") == "" {
+				break
+			}
+		}
+	}
 	donor, err = tm.recloneDonor(ctx, "dc2", true)
 	if err != nil || donor.name != "dc3" {
 		t.Fatalf("donor %v (%v) with no writable site, want dc3", donor, err)

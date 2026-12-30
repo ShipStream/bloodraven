@@ -18,6 +18,7 @@ type writerProofWork struct {
 	// safety-net clear failed to land.
 	clearBound time.Time
 	pin        bool
+	publish    bool
 }
 
 // Both the recovery poll and checkPrimaryReassert select authority
@@ -58,6 +59,7 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 	protected := map[string]bool{
 		authority:                 true,
 		tm.promotedSite:           true,
+		tm.promotionAwaitingPoll:  true,
 		tm.fence.intent.candidate: true,
 	}
 	if b := tm.fence.reassertBarrier; b != nil {
@@ -84,6 +86,10 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 		}
 		w := work[e.site]
 		w.site = e.site
+		// The startup clock alone must not demote a read-only standby
+		// (#425). Keep its full bound on any independently required
+		// proof. A missing read or listing becomes actionable at the floor.
+		w.publish = w.publish || e.kind != floorWait || !now.Before(e.after)
 		w.after = laterClearTime(w.after, e.after)
 		if e.kind == clearWait || e.kind == floorWait {
 			w.clearBound = laterClearTime(w.clearBound, e.after)
@@ -100,7 +106,7 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 	for i := range tm.sites {
 		s := &tm.sites[i]
 		w, ok := work[s.name]
-		if !ok || protected[s.name] {
+		if !ok || !w.publish || protected[s.name] {
 			continue
 		}
 		if authority == "" && tm.fence.holds[s.name] == nil {
@@ -112,7 +118,10 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 			// Emergency demotions already drive their member verdicts.
 			continue
 		}
-		w.pin = w.pin && s.state == state.StateReadOnly && !now.Before(w.after)
+		// Only follow an identified poll with a pin. A flags-only
+		// observation has no pod to verify. Its addressed wait stays
+		// open for a later identifying read or a covering site proof.
+		w.pin = w.pin && s.state == state.StateReadOnly && !s.probeFailed && s.polledPod != "" && !now.Before(w.after)
 		jobs = append(jobs, w)
 	}
 	return jobs

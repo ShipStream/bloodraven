@@ -679,13 +679,19 @@ func (r *TopologyManagerRunner) prepareRestoreRepair(ctx context.Context, nn typ
 			}
 		}
 		// The application fence and peer checks must precede granting writes to the repair loader.
+		var pod string
 		if id.identified {
-			pod := tm.observeSQL(site, id.probe, start, tm.clock.Now())
+			pod = tm.observeSQL(site, id.probe, start, tm.clock.Now())
 			if err := tm.writerAdmits(c, site, pod); err != nil {
 				return fmt.Errorf("repair of %s: %w", site, err)
 			}
 		}
+		withdraw, err := tm.admitDirectLift(site, pod, "the target was admitted for restore repair")
+		if err != nil {
+			return err
+		}
 		if err := sess.SetSuperReadOnly(c, false); err != nil {
+			withdraw()
 			return err
 		}
 		return sess.SetReadOnly(c, false)
