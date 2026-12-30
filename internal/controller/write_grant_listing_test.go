@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
@@ -184,8 +185,14 @@ func TestGrantConfirmAnonymousRelease(t *testing.T) {
 			tm.restoreGrantLocked(lastWriterGrantJSON{Site: "dc2", Pod: pod, At: clk.Now(), ClearsAcknowledgedForUID: "original"}, clk.Now())
 			tm.noteReleaseProbeLocked("dc2", "", clk.Now(), true)
 			clk.Advance(3 * time.Minute)
-			tm.noteReleaseProbeLocked("dc2", survivor, clk.Now(), false)
 			req := confirmPodGoneRequest{Site: "dc2", Survivor: survivor}
+			tm.observeSQL("dc2", mysql.IdentityProbe{Hostname: survivor, ReadOnly: true}, clk.Now(), clk.Now())
+			half := podGoneView{polled: survivor, seen: clk.Now(), fenced: true}
+			if st, _ := tm.decidePodGoneLocked("request", req, half, true); st != podGoneWaiting {
+				t.Fatal("a read with only read_only on confirmed the survivor's fence")
+			}
+			clk.Advance(time.Second)
+			tm.observeSQL("dc2", mysql.IdentityProbe{Hostname: survivor, ReadOnly: true, SuperReadOnly: true}, clk.Now(), clk.Now())
 			view := podGoneView{polled: survivor, seen: clk.Now()}
 			if st, _ := tm.decidePodGoneLocked("request", req, view, true); st != podGoneWaiting {
 				t.Fatal("a grant bypassed the survivor's fence check")
