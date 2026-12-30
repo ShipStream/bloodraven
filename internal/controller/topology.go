@@ -1422,9 +1422,13 @@ type TopologyManager struct {
 	onCrossSiteRetry func(CrossSiteRetryReason)
 	// simYield, when set (DST only), yields at internal promotion and
 	// follower-mutation points outside all locks. Nil in production.
-	simYield                func(point string)
-	keyringPromotionSkipped []string
-	keyringPromotionRefused []string
+	simYield func(point string)
+	// Test-only synchronization points. Both run with mu held for
+	// reading and fence.mu held. Neither may call back into the manager.
+	afterAnswerSelectionForTest func()
+	afterReleaseReadForTest     func()
+	keyringPromotionSkipped     []string
+	keyringPromotionRefused     []string
 
 	// handoffFencedSource names the source of a maintenance handoff until
 	// the first poll that started after it consumes it
@@ -1774,8 +1778,8 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 			SourceClearsSettledAt: tm.forwardClearsSettledAt,
 			Granting:              tm.targetPodGate,
 			ObservePromoted:       tm.notePromotionConfirmed,
-			WritableElsewhere: func(source string) string {
-				return tm.writableElsewhereText(source)
+			ReleaseCheck: func(source string) ReleaseBlockers {
+				return tm.releaseCheck(source, time.Time{})
 			},
 		})
 	}
@@ -2963,10 +2967,10 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			// The same probe, with the fence the follower fence audit
 			// needs in the same round trip.
 			ro, sro, err := flags.CheckReadOnlyFlags(pollCtx)
-			return pollResult{readOnly: ro, superReadOnly: sro, superReadOnlyKnown: err == nil, err: err, duration: tm.clock.Since(start)}
+			return pollResult{readOnly: ro, superReadOnly: sro, superReadOnlyKnown: err == nil, err: err, duration: tm.clock.Since(start), start: start}
 		}
 		ro, err := site.mysql.CheckReadOnly(pollCtx)
-		return pollResult{readOnly: ro, err: err, duration: tm.clock.Since(start)}
+		return pollResult{readOnly: ro, err: err, duration: tm.clock.Since(start), start: start}
 	}
 
 	// Poll every site that is due, in parallel. A site in probe backoff
@@ -3101,6 +3105,9 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// on it to tell an unreachable or read-only site that answered
 	// writable.
 	answerChanged := false
+	// Publish probe starts with the matching answers. A slow sibling
+	// can put the batch end (lastSeen) well past a clear deadline.
+	tm.fence.mu.Lock()
 	for i := range tm.sites {
 		overdueBefore := tm.classificationOverdueLocked(&tm.sites[i])
 		if !results[i].deferred {
@@ -3110,6 +3117,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			if tm.sites[i].lastSeen.IsZero() || tm.sites[i].lastAnswerWritable == results[i].readOnly {
 				answerChanged = true
 			}
+			tm.noteReleaseProbeLocked(tm.sites[i].name, results[i].start, !results[i].readOnly)
 			tm.sites[i].lastSeen = now
 			tm.sites[i].lastAnswerWritable = !results[i].readOnly
 		}
@@ -3132,6 +3140,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 				"site", tm.sites[i].name, "probes", tm.sites[i].probes)
 		}
 	}
+	tm.fence.mu.Unlock()
 	tm.mu.Unlock()
 
 	// Emergency promotion attempts whose outcome this process does not know
@@ -4780,9 +4789,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				BeforeOldPrimaryRelease: func(site string) {
 					tm.withdrawDemotion(site, "the failover was refused and the old primary keeps its writes")
 				},
-				WritableElsewhere: func(site string, fenced []string) string {
-					return tm.writableElsewhereText(site, fenced...)
-				},
+				ReleaseCheck: tm.releaseCheck,
 			}, hooks)
 		if err != nil {
 			// A refusal before the clears removes the marker, unless the
@@ -6115,6 +6122,22 @@ func (tm *TopologyManager) recordHandoffPromotion(ctx context.Context, source, t
 	}
 }
 
+// Avoid the pod lookups and deployment reservation on every poll of a
+// cold manager. The claim still checks the floor at admission.
+func (tm *TopologyManager) deferUpdateForSafetyNet(active string) bool {
+	h := tm.lockFenceHolder()
+	until := h.clearFloorLocked()
+	wait := h.clock.Now().Before(until)
+	logWait := wait && !h.fence.updateFloorLogged
+	h.fence.updateFloorLogged = wait
+	h.fence.mu.Unlock()
+	if logWait {
+		tm.logger.Info("ordered update deferred: safety-net clears may still land after operator start",
+			"active", active, "until", until.UTC().Format(time.RFC3339Nano))
+	}
+	return wait
+}
+
 func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	if tm.updater == nil || tm.ApplyUpdate == nil {
 		return false
@@ -6154,6 +6177,9 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	}
 	if tm.clock.Now().Before(stallRetryAt) || tm.clock.Now().Before(keyringRetryAt) || tm.clock.Now().Before(cloneRetryAt) ||
 		tm.clock.Now().Before(refusedRetryAt) {
+		return false
+	}
+	if tm.deferUpdateForSafetyNet(activeName) {
 		return false
 	}
 	drifted := make(map[string]bool, len(driftSites))
@@ -8440,6 +8466,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	if waiting {
 		return false
 	}
+	tm.clearReassertDeferrals(target)
 
 	// Planned failover (F2): a source a planned run left fenced is lifted
 	// only while it is the server that run's fence intent names. An observed
@@ -8773,11 +8800,13 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		if err := tm.reproveReassertPeer(ctx, peer, targetGtid); err != nil {
 			tm.logger.Info("primary re-assert deferred: a peer's fence is not proven right before the lift",
 				"site", target, "peer", peer.site, "error", err)
+			tm.endReassertBarrier(barrier)
 			tm.deferReassertLift(ctx, tsess, target, targetID, nil)
 			return true
 		}
 	}
 	if others := tm.writableElsewhere(target); len(others) > 0 {
+		tm.endReassertBarrier(barrier)
 		tm.deferReassertLift(ctx, tsess, target, targetID, others)
 		return true
 	}

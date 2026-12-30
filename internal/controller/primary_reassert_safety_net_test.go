@@ -17,12 +17,18 @@ func TestPrimaryReassert_RestartedOperatorWaits(t *testing.T) {
 		t.Run(map[bool]string{true: "inherited", false: "cold"}[inherited], func(t *testing.T) {
 			tm, src, _, logs := fencedPrimaryAfterOutage(t, "dc1")
 			clk := tm.clock.(*clock.FakeClock)
-			tm.fence.createdAt = clk.Now()
+			start := clk.Now()
+			tm.fence.createdAt = start
 			if inherited {
 				prev, _, _, _ := fencedPrimaryAfterOutage(t, "dc1")
 				tm.InheritFenceGateForSim(prev)
+				pollN(tm, 3)
+				if !clk.Now().Equal(start) || !mockWritable(src) {
+					t.Fatalf("warm handover added a wait: %s", logs)
+				}
+				return
 			}
-			until := tm.fence.createdAt.Add(max(tm.safetyNetClearBound(), tm.deferredSafetyNetClearBound()))
+			until := start.Add(max(tm.safetyNetClearBound(), tm.deferredSafetyNetClearBound()))
 			for clk.Now().Before(until) {
 				pollN(tm, 1)
 				if mockWritable(src) {
@@ -234,12 +240,100 @@ func TestPrimaryReassert_HandlerAccountsAtGrant(t *testing.T) {
 	<-c.selected
 	clk.Advance(3 * time.Second)
 	close(c.resume)
-	// A tracker change and the grant check contend with the handler.
-	tm.mu.Lock()
-	tm.promotedSite = ""
-	tm.mu.Unlock()
-	observed := tm.sourceClearsSettledAt("dc2")
-	if a := <-done; !a.Accepted || a.ActiveSite != "dc2" || observed.Before(clk.Now().Add(tm.safetyNetClearBound())) {
-		t.Fatalf("answer %+v, grant check saw deadline %s, want %s", a, observed, clk.Now().Add(tm.safetyNetClearBound()))
+	a := <-done
+	if observed := tm.sourceClearsSettledAt("dc2"); !a.Accepted || a.ActiveSite != "dc2" || !observed.Equal(clk.Now().Add(tm.safetyNetClearBound())) {
+		t.Fatalf("answer %+v, grant deadline %s, want %s", a, observed, clk.Now().Add(tm.safetyNetClearBound()))
+	}
+}
+
+// Stop between acquiring fence.mu and releasing tm.mu. If those two
+// operations are reversed, the competing grant can pass in the gap.
+func TestPrimaryReassert_HandlerSerializesGrant(t *testing.T) {
+	tm, _, _, _ := newGateTopologyManager(t)
+	tm.sites[1].state, tm.sites[1].writablePod = state.StateWritable, gatePod("dc2")
+	selected, resume := make(chan struct{}), make(chan struct{})
+	tm.afterAnswerSelectionForTest = func() { close(selected); <-resume }
+	answered := make(chan sidecar.ActiveSiteAnswer, 1)
+	go func() { answered <- startupAsk(tm, "dc2", gatePod("dc2")) }()
+	<-selected
+
+	// Try the same lock order as the grant before allowing accounting
+	// to finish. A lock gap makes this succeed deterministically.
+	tm.mu.RLock()
+	gap := tm.fence.mu.TryLock()
+	if gap {
+		tm.fence.mu.Unlock()
+	}
+	tm.mu.RUnlock()
+	checked := make(chan []string, 1)
+	go func() {
+		tm.mu.Lock()
+		tm.sites[1].state = state.StateReadOnly
+		tm.mu.Unlock()
+		checked <- tm.safetyNetClearsPending("dc1")
+	}()
+	if gap {
+		pending := <-checked
+		close(resume)
+		a := <-answered
+		t.Fatalf("unaccounted naming: grant saw pending=%v before answer %+v", pending, a)
+	}
+	close(resume)
+	a, pending := <-answered, <-checked
+	if !a.Accepted || a.ActiveSite != "dc2" || len(pending) != 1 || pending[0] != "dc2" {
+		t.Fatalf("answer %+v, pending=%v", a, pending)
+	}
+}
+
+func TestPrimaryReassert_LogsEachClearDeferral(t *testing.T) {
+	tm, src, peer, logs := fencedPrimaryAfterOutage(t, "dc1")
+	clk := tm.clock.(*clock.FakeClock)
+	peer.superReadOnly = true
+	for i := 1; i <= 2; i++ {
+		answerReassertPeer(t, tm, "armed")
+		pollN(tm, 3)
+		if got := strings.Count(logs.String(), "primary re-assert deferred: a safety-net clear of a peer's fence may still land"); got != i {
+			t.Fatalf("incident %d: got %d INFO deferrals", i, got)
+		}
+		clk.Advance(tm.deferredSafetyNetClearBound())
+		pollN(tm, 1)
+		if !mockWritable(src) {
+			t.Fatalf("incident %d: target still fenced", i)
+		}
+		src.readOnly, src.superReadOnly = true, true
+	}
+}
+
+func TestPrimaryReassert_ReleasesBarrierBeforeUndoWait(t *testing.T) {
+	for _, path := range []string{"reproof", "observation"} {
+		t.Run(path, func(t *testing.T) {
+			tm, src, peer, _ := fencedPrimaryAfterOutage(t, "dc1")
+			peer.superReadOnly = true
+			tm.simYield = func(point string) {
+				if point != YieldPromotionMidForSim+":dc1" {
+					return
+				}
+				startupAsk(tm, "dc1", gatePod("dc1"))
+				if path == "reproof" {
+					peer.superReadOnly = false
+				} else {
+					sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateWritable})
+				}
+			}
+			var during sidecar.ActiveSiteAnswer
+			tm.sleep = func(d time.Duration) {
+				tm.mu.Lock()
+				tm.sites[1].state, tm.sites[1].writablePod = state.StateWritable, gatePod("dc2")
+				tm.mu.Unlock()
+				during = tm.SidecarActiveSite(nil)
+				tm.clock.(*clock.FakeClock).Advance(d)
+			}
+			for i := 0; i < 4 && tm.lastReassert.IsZero(); i++ {
+				pollN(tm, 1)
+			}
+			if during.ActiveSite != "dc2" || during.ActivePod != gatePod("dc2") || !src.superReadOnly {
+				t.Fatalf("during undo wait: answer=%+v target SRO=%t", during, src.superReadOnly)
+			}
+		})
 	}
 }

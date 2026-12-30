@@ -184,9 +184,9 @@ func TestReleaseMember_LeftFencedBesideAWritableSite(t *testing.T) {
 	withdrawn := false
 	opts := FailoverOptions{
 		BeforeOldPrimaryRelease: func(string) { withdrawn = true },
-		WritableElsewhere: func(site string, fenced []string) string {
+		ReleaseCheck: func(site string, _ time.Time, fenced ...string) ReleaseBlockers {
 			asked = append([]string{site}, fenced...)
-			return "dc3"
+			return ReleaseBlockers{Writable: []string{"dc3"}}
 		},
 	}
 	cause := errors.New("refused")
@@ -204,7 +204,7 @@ func TestReleaseMember_LeftFencedBesideAWritableSite(t *testing.T) {
 		!strings.Contains(logs.String(), "sites=dc3") || !strings.Contains(logs.String(), "oldPrimary=dc1") {
 		t.Fatalf("log:\n%s", logs.String())
 	}
-	opts.WritableElsewhere = func(string, []string) string { return "" }
+	opts.ReleaseCheck = func(string, time.Time, ...string) ReleaseBlockers { return ReleaseBlockers{} }
 	if err := fc.releaseMember(context.Background(), "dc2", m, mysql.GTIDSet{}, cause, opts, nil); err != cause {
 		t.Fatalf("err = %v, want the cause (released)", err)
 	}

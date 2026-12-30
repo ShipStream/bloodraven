@@ -104,13 +104,11 @@ type FailoverOptions struct {
 	// BeforeOldPrimaryRelease runs before a refused failover gives a
 	// member its writes back, once the release found the server it fenced.
 	BeforeOldPrimaryRelease func(site string)
-	// WritableElsewhere names other sites last observed writable or with
-	// pending safety-net clears, comma-separated. The fenced members are
-	// exempt only from stale observations. A refused failover's release asks it
-	// right before it gives a member its writes back: a release is a write
-	// grant, and one beside a site the operator saw writable leaves the
-	// member fenced.
-	WritableElsewhere func(site string, fenced []string) string
+	// ReleaseCheck checks a refused failover's release against the
+	// current observations and the start of this attempt's proof.
+	// Already fenced members are exempt only from stale observations.
+	ReleaseCheck func(site string, started time.Time, fenced ...string) ReleaseBlockers
+	releaseStart time.Time
 	// OldPrimaryGone: the fence gate already proved, before this attempt,
 	// that no mysqld of the old primary's site runs (every pod terminated,
 	// killed or absent). Nothing is sent to the old primary: no probe,
@@ -1043,9 +1041,11 @@ func (f *FailoverController) releaseMember(ctx context.Context, candidateSite st
 	if opts.BeforeOldPrimaryRelease != nil {
 		before = func() { opts.BeforeOldPrimaryRelease(m.Site) }
 	}
-	var blockedBy func(context.Context) string
-	if opts.WritableElsewhere != nil {
-		blockedBy = func(context.Context) string { return opts.WritableElsewhere(m.Site, fencedSites) }
+	var blockedBy func(context.Context) ReleaseBlockers
+	if opts.ReleaseCheck != nil {
+		blockedBy = func(context.Context) ReleaseBlockers {
+			return opts.ReleaseCheck(m.Site, opts.releaseStart, fencedSites...)
+		}
 	}
 	return f.releaseFenceUnless(ctx, handoffRollbackTimeout, emergencyFenceRelease, candidateSite, m.Site, m.Checker, m.id, held, cause, before, blockedBy)
 }

@@ -531,7 +531,11 @@ type fenceGate struct {
 	// peerClearsUntil also covers unmarked and unaccepted answers naming
 	// an active site. Only grants that rely on a peer staying fenced use it.
 	peerClearsUntil map[string]time.Time
-	reassertBarrier *reassertBarrier
+	// releaseProofs belongs to the gate so a spec edit keeps proof of a
+	// site which has since become unreachable.
+	releaseProofs     map[string]releaseProof
+	updateFloorLogged bool
+	reassertBarrier   *reassertBarrier
 	// flagsWritable is, per site, the latest read of a follower's flags
 	// outside the poll's probe (the follower fence audit, a rotation's
 	// fence restore, the key rotation's check) that answered
@@ -1060,6 +1064,9 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 	// A grant based on a newer tracker view must see this answer's
 	// deadline. Keep the read lock until accounting owns the gate.
 	tm.fence.mu.Lock()
+	if tm.afterAnswerSelectionForTest != nil {
+		tm.afterAnswerSelectionForTest()
+	}
 	tm.mu.RUnlock()
 	now = tm.clock.Now() // grant time, distinct from the report's arrival
 	if tm.stopped.Load() {
@@ -1140,7 +1147,8 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 			if tm.fence.peerClearsUntil == nil {
 				tm.fence.peerClearsUntil = make(map[string]time.Time)
 			}
-			if until := now.Add(tm.deferredSafetyNetClearBound()); until.After(tm.fence.peerClearsUntil[answerActive]) {
+			tm.noteClearPodLocked(answerActive, activePod)
+			if until := now.Add(tm.maxSafetyNetClearBound()); until.After(tm.fence.peerClearsUntil[answerActive]) {
 				tm.fence.peerClearsUntil[answerActive] = until
 			}
 		}
@@ -1372,6 +1380,7 @@ func (tm *TopologyManager) reopenMemberLocked(m *demotionMember, seen time.Time)
 	tm.logger.Warn("emergency failover: a pod of a proven old primary answers writable; its fence is not proven any more",
 		"oldPrimary", m.site, "observedAt", seen)
 	m.proof, m.provenAt = nil, time.Time{}
+	tm.forgetReleaseProofLocked(m.site)
 	delete(tm.fence.provenLogged, m.site)
 }
 
@@ -2164,6 +2173,7 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 		tm.logger.Warn("emergency failover: the attempt candidate's session is listed after KILL; its latched fence proof is dropped",
 			"oldPrimary", site, "proof", m.proof.reason)
 		m.proof, m.provenAt = nil, time.Time{}
+		tm.forgetReleaseProofLocked(site)
 		delete(tm.fence.provenLogged, site)
 	}
 	if m.proof != nil {
@@ -2218,6 +2228,11 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 		p.proven = true
 		cp := p
 		m.proof, m.provenAt = &cp, now
+		// A latched verdict keeps its original time. The legacy deadline
+		// deliberately permits promotion without proving the old fence.
+		if p.path != legacyPathDeadline {
+			tm.noteReleaseProofLocked(site, now)
+		}
 		return p
 	}
 
@@ -3080,6 +3095,8 @@ func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 	g.holds, p.holds = p.holds, nil
 	g.safetyNetAnswered, p.safetyNetAnswered = p.safetyNetAnswered, nil
 	g.peerClearsUntil, p.peerClearsUntil = p.peerClearsUntil, nil
+	g.releaseProofs, p.releaseProofs = p.releaseProofs, nil
+	g.updateFloorLogged = p.updateFloorLogged
 	g.reassertBarrier, p.reassertBarrier = p.reassertBarrier, nil
 	g.flagsWritable, p.flagsWritable = p.flagsWritable, nil
 	g.waitLogged, p.waitLogged = p.waitLogged, nil

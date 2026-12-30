@@ -420,10 +420,14 @@ func (tm *TopologyManager) sourceClearsSettledAt(site string) time.Time {
 	return h.fence.safetyNetAnswered[site]
 }
 
+func (tm *TopologyManager) maxSafetyNetClearBound() time.Duration {
+	return max(tm.safetyNetClearBound(), tm.deferredSafetyNetClearBound())
+}
+
 // A new process has no record of the preceding leader's last answers.
 // An in-process handover keeps both the coverage start and the answers.
 func (tm *TopologyManager) clearFloorLocked() time.Time {
-	return tm.fence.createdAt.Add(max(tm.safetyNetClearBound(), tm.deferredSafetyNetClearBound()))
+	return tm.fence.createdAt.Add(tm.maxSafetyNetClearBound())
 }
 
 func (tm *TopologyManager) safetyNetClearFloor() time.Time {

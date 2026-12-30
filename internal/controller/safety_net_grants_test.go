@@ -107,6 +107,9 @@ func TestReleaseGrantsWaitForPendingSafetyNetClears(t *testing.T) {
 			}
 			if phase == "settled" {
 				tm.sites[1].lastSeen = clk.Now()
+				tm.fence.mu.Lock()
+				tm.noteReleaseProbeLocked("dc2", clk.Now(), false)
+				tm.fence.mu.Unlock()
 			}
 			return phase == "settled"
 		}
@@ -142,7 +145,7 @@ func TestReleaseGrantsWaitForPendingSafetyNetClears(t *testing.T) {
 			want := prepare(t, tm, clk)
 			src.readOnly, src.superReadOnly = true, true
 			m := &fencedOldPrimary{OldPrimary: OldPrimary{Site: "dc1", Checker: src}, wasWritable: true, fenced: true, id: sessionIdentity{probe: mysql.IdentityProbe{ReadOnly: true, SuperReadOnly: true, Hostname: src.hostname}, identified: true, sroKnown: true}}
-			opts := FailoverOptions{WritableElsewhere: func(site string, fenced []string) string { return tm.writableElsewhereText(site, fenced...) }}
+			opts := FailoverOptions{ReleaseCheck: tm.releaseCheck}
 			cause := errors.New("refused")
 			err := tm.failover.releaseMember(context.Background(), "dc3", m, mysql.GTIDSet{}, cause, opts, []string{"dc1", "dc2"})
 			if mockWritable(src) != want || (err == cause) != want {
