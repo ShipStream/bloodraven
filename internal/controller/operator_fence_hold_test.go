@@ -327,8 +327,10 @@ func TestFenceGate_HoldIsNoEmergencyPublication(t *testing.T) {
 
 // N5: a hold ends once another site is the active site.
 func TestFenceGate_HoldEndsWhenAnotherSiteIsActive(t *testing.T) {
-	tm, dc1, dc2, _ := newGateTopologyManager(t)
+	tm, dc1, dc2, clk := newGateTopologyManager(t)
 	pollN(tm, 3)
+	// The read-only proof must be later than the last writable answer.
+	clk.Advance(time.Second)
 	tm.beginOperatorFenceHold("dc1")
 	dc1.mu.Lock()
 	dc1.readOnly, dc1.superReadOnly = true, true

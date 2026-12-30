@@ -1572,7 +1572,7 @@ func TestDSTRegression_ReassertAfterNamedPeerReplacement(t *testing.T) {
 // source is later demoted for a successful planned failover, and the new
 // primary returns fenced. Preserve the proof under the source hold.
 func TestDSTRegression_PromotionHoldCoversReplacedWriter(t *testing.T) {
-	for _, timing := range []string{"early witness", "late witness", "recent replacement"} {
+	for _, timing := range []string{"early witness", "late witness", "recent replacement", "observed before record"} {
 		t.Run(timing, func(t *testing.T) { promotionHoldRecovery(t, timing) })
 	}
 }
@@ -1590,7 +1590,7 @@ func promotionHoldRecovery(t *testing.T, timing string) {
 		t.Fatalf("setup: active=%q", got)
 	}
 	h.src.hostname = "mysql-dc1-new"
-	if timing != "recent replacement" {
+	if timing != "recent replacement" && timing != "observed before record" {
 		h.clk.Advance(2 * time.Minute)
 	}
 	h.tick()
@@ -1599,8 +1599,21 @@ func promotionHoldRecovery(t *testing.T, timing string) {
 	}
 	h.request("dc2")
 	confirmed := false
+	observedFirst := false
 	for range 60 {
 		h.pass()
+		if timing == "observed before record" && !h.tgt.isReadOnly() && !observedFirst {
+			if !h.src.isReadOnly() {
+				t.Fatal("target granted beside source")
+			}
+			// Confirmation and recording run on different engine passes.
+			h.tick()
+			h.tick()
+			observedFirst = h.tm.Status().ActiveSite == "dc2"
+			if !observedFirst {
+				t.Fatal("setup: target not observed before record")
+			}
+		}
 		if h.src.isSuperReadOnly() {
 			var a sidecar.ActiveSiteAnswer
 			if timing == "late witness" {
@@ -1618,7 +1631,7 @@ func promotionHoldRecovery(t *testing.T, timing string) {
 			break
 		}
 	}
-	if !confirmed || h.tgt.isReadOnly() || !h.src.isReadOnly() {
+	if !confirmed || h.tgt.isReadOnly() || !h.src.isReadOnly() || timing == "observed before record" && !observedFirst {
 		t.Fatalf("setup: no confirmed source hold and promotion: %+v", h.pf())
 	}
 	if err := h.tgt.SetSuperReadOnly(context.Background(), true); err != nil {

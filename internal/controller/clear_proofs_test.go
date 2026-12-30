@@ -160,7 +160,12 @@ func TestCouncil434NewListingDuringLift(t *testing.T) {
 			hook := &reassertLiftCounter{liftHookMock: &liftHookMock{mockMySQL: src, onLift: func() {
 				fired = true
 				if kind == "new listing" {
-					tm.AnswerActiveSiteFrom(&sidecar.SidecarReport{Site: "dc2", Pod: peer.hostname, Protocol: sidecar.FenceProtocol, Fence: sidecar.FenceReport{State: sidecar.FenceStateFenced}}, AuxRequest{Accepted: true, Listed: []ListedPod{{Site: "dc2", Name: peer.hostname}, {Site: "dc2", Name: old}}})
+					// The target's own startup request brings the new listing.
+					// Even a later undo cannot take an actionable answer back.
+					a, _ := tm.AnswerActiveSiteFrom(&sidecar.SidecarReport{Site: "dc1", Pod: gatePod("dc1"), Protocol: sidecar.FenceProtocol}, AuxRequest{Accepted: true, Listed: []ListedPod{{Site: "dc1", Name: gatePod("dc1")}, {Site: "dc2", Name: peer.hostname}, {Site: "dc2", Name: old}}})
+					if !a.Accepted || a.ActiveSite != "" || a.ActivePod != "" {
+						t.Fatalf("startup request received an early grant: %+v", a)
+					}
 				} else {
 					askAs(tm, "dc2", old)
 				}
@@ -468,7 +473,9 @@ func TestCouncil434PromotionHoldProof(t *testing.T) {
 			if !slices.Contains(tm.releaseCheck("dc1", time.Time{}).Writable, "dc2") {
 				t.Fatal("a replacement alone retired a writable SQL read")
 			}
-			tm.endOperatorFenceHoldFor("dc2", holdOwnerPromotion, "promotion observed")
+			// Settlement belongs to the poll, independent of the operation.
+			tm.sites[0].state = state.StateWritable
+			tm.driveProofs(context.Background())
 			if blocked := tm.releaseCheck("dc1", time.Time{}).blocked(); blocked != (kind != "proved") {
 				t.Fatalf("release blocked=%t after %s hold", blocked, kind)
 			}

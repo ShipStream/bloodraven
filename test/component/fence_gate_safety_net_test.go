@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
@@ -64,6 +65,43 @@ func TestFenceGateSidecars_DeferredSafetyNetAnswerIsRecorded(t *testing.T) {
 type blockedPeerClear struct {
 	g                *sidecarGate
 	started, release chan struct{}
+}
+
+// A restarted target's actual deferred safety net checks the operator
+// between statements. A different writer then invalidates the final proof.
+func TestFenceGateSidecars_NoClearBeforeReassertProof(t *testing.T) {
+	g := newSidecarGate(t)
+	g.clock.Advance(time.Minute)
+	ctx := context.Background()
+	g.tm.SetLastFailoverTarget("dc1")
+	if err := g.dc1MySQL.SetSuperReadOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.dc1.db.raiseSuperReadOnly(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.dc2MySQL.SetSuperReadOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	fired := false
+	g.tm.SetSimYieldForSim(func(point string) {
+		if fired || point != controller.YieldPromotionMidForSim+":dc1" {
+			return
+		}
+		fired = true
+		g.tm.SidecarActiveSite(&sidecar.SidecarReport{Site: "dc2", Pod: "mysql-dc2-other", Protocol: sidecar.FenceProtocol, Fence: sidecar.FenceReport{State: sidecar.FenceStateWritable}})
+		g.dc1.fm.WithSafetyNet(g.dc1.db).ArmSafetyNet()
+		g.dc1.fm.Check(ctx)
+		if ro, err := g.dc1.db.IsReadOnly(ctx); err != nil || !ro || !g.dc1MySQL.isReadOnly() {
+			t.Fatalf("target cleared beside reporting peer: readOnly=%t err=%v", ro, err)
+		}
+	})
+	for i := 0; i < 40 && !fired; i++ {
+		g.tick()
+	}
+	if !fired || !g.dc1MySQL.isSuperReadOnly() || !g.dc1MySQL.isReadOnly() {
+		t.Fatalf("expected final refusal and undo, fired=%t", fired)
+	}
 }
 
 func (b *blockedPeerClear) ClearSuperReadOnly(ctx context.Context) error {

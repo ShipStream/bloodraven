@@ -245,9 +245,8 @@ func TestPF_NameFencedSourceRefusedOverALaterObservedPrimary(t *testing.T) {
 
 // The re-assert's check right before read_only=OFF finds dc2 writable:
 // dc2's sidecar reports it so between the super_read_only clear and the
-// lift. In that naming window an answer also let dc1's restarted sidecar
-// start a safety-net clear of dc1's fence. The deferral takes a hold on
-// dc1 before it withdraws the naming (no later answer lets a clear start),
+// lift. A prior answer let dc1's restarted sidecar start a safety-net
+// clear of dc1's fence. The deferral takes a hold on dc1,
 // waits out the clear that may still land, proves super_read_only=1 on its
 // pinned session again (setting it again: the clear landed), and is
 // retried after the retry backoff, not the whole cooldown: nothing was
@@ -256,6 +255,11 @@ func TestPrimaryReassert_LateDeferralHoldsReprovesAndRetries(t *testing.T) {
 	tm, site0, _, logs := fencedPrimaryAfterOutage(t, "dc1")
 	clk := tm.clock.(interface{ Advance(time.Duration) })
 	tm.failoverCooldown = 10 * time.Minute
+	tm.nameReassertTarget("dc1", gatePod("dc1"))
+	if !safetyNetClears(startupAsk(tm, "dc1", gatePod("dc1")), "dc1", gatePod("dc1")) {
+		t.Fatal("setup: no earlier clear authorized")
+	}
+	tm.unnameReassertTarget("dc1")
 	var startup sidecar.ActiveSiteAnswer
 	deferred, waited := false, false
 	var duringWait sidecar.ActiveSiteAnswer
@@ -264,8 +268,7 @@ func TestPrimaryReassert_LateDeferralHoldsReprovesAndRetries(t *testing.T) {
 			return
 		}
 		deferred = true
-		// dc1's sidecar restarted: its startup request, answered while the
-		// re-assert names dc1.
+		// No new clear may start during the peer proof.
 		startup = sidecarAsks(tm, "dc1", time.Hour, sidecar.FenceReport{})
 		sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateWritable})
 	}
@@ -288,8 +291,8 @@ func TestPrimaryReassert_LateDeferralHoldsReprovesAndRetries(t *testing.T) {
 	if !deferred {
 		t.Fatalf("setup: the re-assert never reached its lift\n%s", logs.String())
 	}
-	if !safetyNetClears(startup, "dc1", gatePod("dc1")) {
-		t.Fatalf("setup: the startup answer in the naming window lets no safety net clear: %+v", startup)
+	if safetyNetClears(startup, "dc1", gatePod("dc1")) {
+		t.Fatalf("startup answer granted before the last proof: %+v", startup)
 	}
 	if mockWritable(site0) {
 		t.Fatal("dc1 was lifted beside a writable dc2")

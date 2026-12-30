@@ -124,7 +124,8 @@ func TestCouncil4Pin(t *testing.T) {
 					other.readOnly, other.superReadOnly = true, true
 				}
 				pollN(tm, 3)
-				if mockWritable(src) != (route == "same pod") {
+				// With flags alone neither route proves the original identity.
+				if mockWritable(src) != (route == "same pod" && other.hostname != "") {
 					t.Fatalf("dc1 writable=%t after retry via %s", mockWritable(src), route)
 				}
 			})
@@ -176,19 +177,27 @@ func TestCouncil4LateUnit(t *testing.T) {
 			case "new primary":
 				tm.recordPromotionHolds(clk.Now(), "dc2", "")
 			}
+			if kind == "withdrawn" || kind == "new primary" {
+				if _, ok := tm.SidecarActiveSite(nil).DemotionOf("dc2"); ok {
+					t.Fatal("obsolete demotion survived withdrawal or promotion")
+				}
+				if !slices.Contains(tm.releaseCheck("dc1", time.Time{}).Writable, "dc2") {
+					t.Fatal("withdrawal alone erased a writable observation")
+				}
+				// A later poll can start a fresh proof if promotion never
+				// happens. TestCouncil5AdmissionWithdrawsDemotion covers it.
+				return
+			}
 			for range 200 {
 				clk.Advance(2 * time.Second)
 				if kind != "no witness" {
 					sidecarAsks(tm, "dc1", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateWritable})
 				}
 				if next, demoted := tm.SidecarActiveSite(nil).DemotionOf("dc2"); demoted {
-					if kind == "withdrawn" || kind == "new primary" {
-						t.Fatal("obsolete demotion survived withdrawal or promotion")
-					}
 					if next != token {
 						t.Fatal("continuous source demotion changed token")
 					}
-				} else if kind != "withdrawn" && kind != "new primary" && tm.fence.releaseProofs["dc2"].provenAt.IsZero() {
+				} else if tm.fence.releaseProofs["dc2"].provenAt.IsZero() {
 					t.Fatal("demotion disappeared before the proof")
 				}
 				report()

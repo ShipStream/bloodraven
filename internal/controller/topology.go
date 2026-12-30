@@ -3221,10 +3221,9 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	if adoptedUnrecorded != "" {
 		tm.noteUnrecordedAdoption(adoptedUnrecorded, adoptedRecordedTarget)
 	}
-	// The holds this observation settles (operator_fence_hold.go): another
-	// site observed active, or a promotion that holds a fenced source and
-	// lapsed unobserved.
-	tm.settleHolds()
+	// Independent of state transitions and of the operation that first
+	// saw a possible writer, including when no primary is writable.
+	tm.driveProofs(ctx)
 	tm.updatePodProofArmed()
 
 	// Evaluate every poll so all status snapshots carry the current topology
@@ -8333,22 +8332,8 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		tm.mu.RUnlock()
 		return false
 	}
-	target, authority := tm.lastFailoverTarget, "lastFailoverTarget"
-	named := true
-	restoring, restoreSeed := tm.autoBootstrapSuppressed, false
-	if target == "" && restoring && tm.initRestoreSeed != "" {
-		target, authority, restoreSeed = tm.initRestoreSeed, "initFromBackupRestoreSeed", true
-	}
-	if target == "" {
-		target, authority, named = tm.lastActiveSite, "lastActiveSite", tm.lastActiveSiteNamed
-	}
-	if target == "" {
-		// The last unique writable primary status recorded
-		// (status.fenceGate.lastPrimary): NoPrimary blanks status.activeSite,
-		// so an operator that restarts while the group has no writable site
-		// knows the primary only from it (#391).
-		target, authority, named = tm.lastPrimarySite, "lastPrimary", false
-	}
+	target, authority, named, restoreSeed := tm.reassertAuthorityLocked()
+	restoring := tm.autoBootstrapSuppressed
 	promotedSite := tm.promotedSite
 	lastReassert := tm.lastReassert
 	promotionGtidStr := tm.promotionGtidExecuted
@@ -8465,16 +8450,15 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		return false
 	}
 	defer tm.endReassertBarrier(barrier)
-	checkPeers := func(final bool) ReleaseBlockers {
-		b := tm.checkRelease(target, time.Time{}, skipCloningReader, final)
+	notePending := func(b ReleaseBlockers) {
 		for _, site := range b.PendingClears {
 			until := tm.peerClearsSettledAt(site)
 			tm.logReassertClearDeferred(target, site, until, b.PendingProofs...)
 			tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, until)
 		}
-		return b
 	}
-	if b := checkPeers(false); len(b.PendingClears) != 0 {
+	if b := tm.checkRelease(target, time.Time{}, skipCloningReader, false); len(b.PendingClears) != 0 {
+		notePending(b)
 		return false
 	}
 	tm.clearReassertDeferrals(target)
@@ -8754,7 +8738,8 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	// observation since that one of them turned writable (a sidecar's
 	// report or relay, write_grant_evidence.go) defers it. Not stamped:
 	// nothing was sent.
-	if b := checkPeers(false); b.blocked() {
+	if b := tm.checkRelease(target, time.Time{}, skipCloningReader, false); b.blocked() {
+		notePending(b)
 		if len(b.Writable) > 0 {
 			tm.logReassertWritableDeferred(target, b.Writable, b.PendingProofs...)
 		}
@@ -8792,11 +8777,6 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	// confirmation), the site's other pods stay fenced: their safety nets
 	// do not clear and they are not renewed.
 	tm.withdrawDemotion(target, "the operator re-asserts it as the primary")
-	// Named before the lift: a pending safety net of the target's sidecar
-	// (it restarted while the site was fenced) fences a writable MySQL that
-	// /active-site does not name, and the answers name the target only once
-	// a poll reads it writable. Withdrawn again if the lift fails.
-	tm.nameReassertTarget(target, targetPod)
 
 	if err := tsess.SetSuperReadOnly(ctx, false); err != nil {
 		tm.logger.Error("primary re-assert: failed to clear super_read_only", "site", target, "error", err)
@@ -8818,7 +8798,10 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			return true
 		}
 	}
-	if b := checkPeers(true); b.blocked() {
+	// No sidecar can clear the target before this final proof. Name it
+	// in the same snapshot, immediately before sending read_only=OFF.
+	if b, approved := tm.finishReassertProof(barrier, targetPod, skipCloningReader); !approved {
+		notePending(b)
 		tm.endReassertBarrier(barrier)
 		tm.deferReassertLift(ctx, tsess, target, targetID, b.Writable, b.PendingProofs...)
 		return true

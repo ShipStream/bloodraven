@@ -310,6 +310,10 @@ func TestPrimaryReassert_ReleasesBarrierBeforeUndoWait(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			tm, src, peer, _ := fencedPrimaryAfterOutage(t, "dc1")
 			peer.superReadOnly = true
+			// A clear authorized before this attempt can still land.
+			tm.nameReassertTarget("dc1", gatePod("dc1"))
+			startupAsk(tm, "dc1", gatePod("dc1"))
+			tm.unnameReassertTarget("dc1")
 			tm.simYield = func(point string) {
 				if point != YieldPromotionMidForSim+":dc1" {
 					return

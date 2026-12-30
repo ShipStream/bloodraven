@@ -174,6 +174,8 @@ func TestPlannedFailover_PromotionToReplacedPodNamesTheNewPod(t *testing.T) {
 // candidate active (fixed review 2, finding 1).
 func TestHandoff_FencedSourceIsDemotedWhileHeld(t *testing.T) {
 	tm, uc, site0, site1 := handoffTM(t)
+	clk := clock.NewFakeClock(tm.clock.Now())
+	tm.clock = clk
 	pollN(tm, 3) // dc1 is the active site
 	if got := tm.SidecarActiveSite(nil).ActiveSite; got != "dc1" {
 		t.Fatalf("setup: active site %q, want dc1", got)
@@ -204,6 +206,14 @@ func TestHandoff_FencedSourceIsDemotedWhileHeld(t *testing.T) {
 		t.Fatal("the hold ended with the handoff, before a poll observed dc2 active")
 	}
 	settleHandoffMocks(site0, site1)
+	// The naming answer before the handoff is an independent obligation,
+	// even though it did not delay the forward promotion.
+	clk.Advance(time.Second)
+	pollN(tm, 1)
+	if !tm.heldSite("dc1") {
+		t.Fatal("lost the source demotion before the earlier answer settled")
+	}
+	clk.Advance(tm.maxSafetyNetClearBound())
 	pollN(tm, 1)
 	if tm.heldSite("dc1") {
 		t.Fatal("the hold outlived the poll that observed dc2 active")

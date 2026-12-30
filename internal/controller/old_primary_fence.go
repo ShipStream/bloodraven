@@ -1014,8 +1014,8 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 		activePod = s.writablePod
 	}
 	if site, pod := tm.reassertNamedLocked(active, now); site != "" {
-		// A primary re-assert lifts site right now: named from before the
-		// lift, so its sidecar's pending safety net does not fence it.
+		// The final proof authorized the re-assertion. Its sidecar
+		// can now recognize the lift.
 		answerActive, activePod = site, pod
 	}
 	if answerActive != "" && slices.ContainsFunc(tm.possibleWriterAttemptsLocked(), func(a EmergencyAttempt) bool {
@@ -1080,7 +1080,7 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 		tm.settleEndedLocked(report, req.Listed, at)
 	}
 	tm.settleTerminalPodsLocked(req.Listed, at)
-	if barrier := tm.fence.reassertBarrier; barrier != nil && answerActive != barrier.target {
+	if barrier := tm.fence.reassertBarrier; barrier != nil && (!barrier.approved || answerActive != barrier.target) {
 		answerActive, activePod = "", ""
 	}
 	if (unnamed && tm.fence.sqlIdentified[answerActive]) ||
@@ -1677,15 +1677,15 @@ func (tm *TopologyManager) prunePodsLocked(now time.Time) {
 			from = m.added
 		}
 	}
-	window := tm.fenceGateWindowLocked()
-	for site, pods := range tm.fence.pods {
-		// A source proof uses the demotion's original window too.
-		// Retain the source's census while that token is published.
-		since := from
-		if h := tm.fence.holds[site]; h != nil && h.added.Before(since) {
-			since = h.added
+	// The proof needs the census of every possible witness as well
+	// as the source. Keep both back to the earliest live publication.
+	for _, h := range tm.fence.holds {
+		if h.added.Before(from) {
+			from = h.added
 		}
-		cutoff := since.Add(-window)
+	}
+	cutoff := from.Add(-tm.fenceGateWindowLocked())
+	for site, pods := range tm.fence.pods {
 		contradicted := tm.heardSinceGoneLocked(site, "")
 		for name, p := range pods {
 			if p.heard.Before(cutoff) && p.failedSeen.IsZero() && !slices.Contains(contradicted, name) {

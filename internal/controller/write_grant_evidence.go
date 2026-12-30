@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -63,7 +62,7 @@ func (tm *TopologyManager) writableElsewhere(grant string, except ...string) []s
 	h := tm.lockGrantHolder()
 	defer h.mu.RUnlock()
 	defer h.fence.mu.Unlock()
-	return h.writableElsewhereLocked(grant, h.clock.Now(), except...)
+	return writableSites(h.possibleWritersLocked(h.clock.Now()), grant, except...)
 }
 
 // lockGrantHolder takes both locks on the manager that publishes the
@@ -80,87 +79,6 @@ func (tm *TopologyManager) lockGrantHolder() *TopologyManager {
 		h.fence.mu.Unlock()
 		h.mu.RUnlock()
 	}
-}
-
-func (tm *TopologyManager) writableElsewhereLocked(grant string, now time.Time, except ...string) []string {
-	from := now.Add(-tm.fenceGateWindowLocked())
-	skip := func(site string) bool { return site == grant || slices.Contains(except, site) }
-	// An emergency refusal identifies each server it actually fenced.
-	// A later read of that server supersedes the tracker's older view,
-	// but a replacement cannot speak for any other pod.
-	fenced := func(site, pod string) bool {
-		return pod != "" && slices.Contains(except, site+"/"+pod)
-	}
-	var out []string
-	add := func(site string) {
-		if !slices.Contains(out, site) {
-			out = append(out, site)
-		}
-	}
-	for i := range tm.sites {
-		s := &tm.sites[i]
-		if skip(s.name) {
-			continue
-		}
-		if tm.standingWritableLocked(s.name) {
-			add(s.name)
-		}
-		if (s.state == state.StateWritable && !tm.stoppedLocked(s.name, s.writablePod) && !fenced(s.name, s.writablePod)) ||
-			(s.lastAnswerWritable && !s.lastSeen.IsZero() && !s.lastSeen.Before(from) && !tm.stoppedLocked(s.name, s.polledPod) && !fenced(s.name, s.polledPod)) {
-			add(s.name)
-		}
-	}
-	// A writable observation within the window no older than the latest
-	// one that is not: a tie (two reads one clock reading apart) counts as
-	// writable, as a grant must.
-	writable := func(p *podContact) bool {
-		return !p.writableSeen.IsZero() && !p.writableSeen.Before(from) && !p.writableSeen.Before(p.notWritableSeen)
-	}
-	for site, pods := range tm.fence.pods {
-		if skip(site) {
-			continue
-		}
-		for name, p := range pods {
-			if writable(p) && !tm.stoppedLocked(site, name) && !(fenced(site, name) && !p.notWritableSeen.Before(p.writableSeen)) {
-				add(site)
-				break
-			}
-		}
-	}
-	// The site's no-pod evidence: reports and relays that name no pod (a
-	// sidecar before pod evidence) and pods past maxPodsPerSite. It cannot
-	// tell its pods apart, so its latest observation stands for all of
-	// them.
-	for site, p := range tm.fence.noPod {
-		if !skip(site) && writable(p) {
-			add(site)
-		}
-	}
-	// A follower's flags read outside the probe that answered
-	// read_only=OFF, while no later probe of the site answered.
-	for site, at := range tm.fence.flagsWritable {
-		s := tm.getSite(site)
-		if !skip(site) && !at.Before(from) && (s == nil || !at.Before(s.lastSeen)) {
-			add(site)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-// A lease expiry alone cannot retire a writable SQL read. This also
-// applies to observations compacted out of the per-pod history.
-func (tm *TopologyManager) standingWritableLocked(site string) bool {
-	p := tm.fence.releaseProofs[site]
-	if p.mysqldGone {
-		return false
-	}
-	for pod, r := range p.pods {
-		if r.writable && !tm.stoppedLocked(site, pod) {
-			return true
-		}
-	}
-	return p.compactedWritable
 }
 
 // noteFlagsWritable records that a read of site's flags outside the poll's
@@ -190,6 +108,9 @@ type releaseProof struct {
 	// Overflow cannot be proved by a read of any one pod.
 	compactedUntil    time.Time
 	compactedWritable bool
+	// Unknown hosts need not be the same server across two SQL reads.
+	// Only a covering site verdict can retire this observation.
+	anonymousWritable time.Time
 }
 
 type releasePod struct {
@@ -240,7 +161,7 @@ func (tm *TopologyManager) listReleasePodLocked(site, pod string, at time.Time) 
 		return
 	}
 	p.listed = true
-	if !tm.endedLocked(site, pod) {
+	if !tm.stoppedLocked(site, pod) {
 		r := p.pods[pod]
 		if !r.listed {
 			r.listed = true
@@ -305,6 +226,18 @@ func (tm *TopologyManager) noteReleaseProbeLocked(site, pod string, start time.T
 	if !start.Before(p.provenAt) {
 		p.mysqldGone = false
 	}
+	if pod == "" {
+		if writable && !start.Before(p.provenAt) {
+			p.anonymousWritable = laterClearTime(p.anonymousWritable, start)
+			// Include flags-only pins in the untellable population too.
+			if tm.fence.identityUnavailable == nil {
+				tm.fence.identityUnavailable = make(map[string]time.Time)
+			}
+			tm.fence.identityUnavailable[site] = laterClearTime(tm.fence.identityUnavailable[site], start)
+		}
+		tm.putReleaseProofLocked(site, p)
+		return
+	}
 	r := p.pods[pod]
 	if !start.Before(r.probeStart) && !start.Before(p.provenAt) {
 		r.probeStart, r.writable = start, writable
@@ -339,6 +272,9 @@ func (tm *TopologyManager) noteReleaseProofLocked(site string, at time.Time, gon
 	p := tm.fence.releaseProofs[site]
 	p.provenAt, p.mysqldGone = at, gone
 	if !at.IsZero() {
+		if !at.Before(p.anonymousWritable) {
+			p.anonymousWritable = time.Time{}
+		}
 		if !at.Before(p.compactedUntil) {
 			p.compactedUntil, p.compactedWritable = time.Time{}, false
 		}
@@ -389,6 +325,10 @@ func (tm *TopologyManager) checkRelease(grant string, started time.Time, skip st
 	h := tm.lockGrantHolder()
 	defer h.mu.RUnlock()
 	defer h.fence.mu.Unlock()
+	return h.checkReleaseLocked(grant, started, skip, settle, fenced...)
+}
+
+func (h *TopologyManager) checkReleaseLocked(grant string, started time.Time, skip string, settle bool, fenced ...string) ReleaseBlockers {
 	now := h.clock.Now()
 	var except []string
 	// The cloning reader skips only pending waits in checkClearsLocked.
@@ -402,14 +342,32 @@ func (tm *TopologyManager) checkRelease(grant string, started time.Time, skip st
 			except = append(except, site+"/"+pod)
 		}
 	}
-	b := ReleaseBlockers{Writable: h.writableElsewhereLocked(grant, now, except...)}
-	if tm.afterReleaseReadForTest != nil {
-		tm.afterReleaseReadForTest()
+	entries := h.possibleWritersLocked(now)
+	b := ReleaseBlockers{Writable: writableSites(entries, grant, except...)}
+	if h.afterReleaseReadForTest != nil {
+		h.afterReleaseReadForTest()
 	}
-	h.checkClearsLocked(&b, grant, skip, now, started, settle)
-	slices.Sort(b.Writable)
-	b.Writable = slices.Compact(b.Writable)
+	h.checkClearsLocked(&b, entries, grant, skip, now, started, settle)
 	return b
+}
+
+// An actionable name is itself a grant to a startup or armed monitor.
+// Commit it in the final proof snapshot, with no answer between the two.
+func (tm *TopologyManager) finishReassertProof(barrier *reassertBarrier, pod, skip string) (ReleaseBlockers, bool) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	if tm.stopped.Load() || tm.fence.reassertBarrier != barrier {
+		return ReleaseBlockers{}, false
+	}
+	b := tm.checkReleaseLocked(barrier.target, time.Time{}, skip, true)
+	if b.blocked() {
+		return b, false
+	}
+	tm.reassertNamed = reassertNaming{site: barrier.target, pod: pod, until: tm.clock.Now().Add(tm.reassertNameTTL())}
+	barrier.approved = true
+	return b, true
 }
 
 func (tm *TopologyManager) safetyNetClearsPending(grant string) []string {
@@ -421,7 +379,7 @@ func (tm *TopologyManager) safetyNetClearsPending(grant string) []string {
 
 func (tm *TopologyManager) pendingClearsLocked(grant string, now, started time.Time) []string {
 	var b ReleaseBlockers
-	tm.checkClearsLocked(&b, grant, "", now, started, true)
+	tm.checkClearsLocked(&b, tm.possibleWritersLocked(now), grant, "", now, started, true)
 	return b.PendingClears
 }
 
@@ -479,8 +437,34 @@ sites:
 // checkClearsLocked takes all the reasons for a grant from one snapshot.
 // The clock and the operation's proof must both be past the deadlines,
 // even when a permanent end has already settled the addressed pod.
-func (tm *TopologyManager) checkClearsLocked(b *ReleaseBlockers, grant, skip string, now, started time.Time, settle bool) {
+func (tm *TopologyManager) checkClearsLocked(b *ReleaseBlockers, entries []writerObligation, grant, skip string, now, started time.Time, settle bool) {
 	floor := tm.clearFloorLocked()
+	pending := make(map[string]bool)
+	floorOpen := make(map[string]bool)
+	for _, e := range entries {
+		if e.site == grant {
+			continue
+		}
+		switch e.kind {
+		case sqlWriter:
+			// Positive evidence counts even for a cloning reader.
+		case clearWait, floorWait:
+			if e.site == skip {
+				continue
+			}
+			pending[e.site] = true
+			if e.kind == floorWait {
+				floorOpen[e.site] = true
+			}
+		default:
+			continue
+		}
+		name := e.pod
+		if name == "" {
+			name = "?"
+		}
+		b.PendingProofs = append(b.PendingProofs, e.site+"/"+name+": "+e.reason)
+	}
 	for i := range tm.sites {
 		s := &tm.sites[i]
 		site := s.name
@@ -494,70 +478,20 @@ func (tm *TopologyManager) checkClearsLocked(b *ReleaseBlockers, grant, skip str
 		if carriesFloor {
 			until = laterClearTime(until, floor)
 		}
-		pending := now.Before(until) || (!started.IsZero() && started.Before(until))
-		needFloor := carriesFloor && !p.floorDone && (p.reached || !answer.IsZero()) && p.provenAt.Before(floor) && !p.mysqldGone
-		floorOpen := needFloor && !p.listed
-		reason := func(pod, why string) {
-			if pod == "" {
-				pod = "?"
-			}
-			b.PendingProofs = append(b.PendingProofs, site+"/"+pod+": "+why)
+		if now.Before(until) && answer.IsZero() {
+			b.PendingProofs = append(b.PendingProofs, site+"/?: restart deadline pending")
 		}
-		if floorOpen {
-			reason("", "no pod listing")
-		}
-		if pending && now.Before(until) && answer.IsZero() {
-			reason("", "restart deadline pending")
-		}
-		// A later failure anywhere on the site invalidates even an
-		// expiry recorded before that failure was reported.
-		if failed, _ := tm.failedLocked(site); failed && !p.mysqldGone {
-			for k, e := range tm.fence.ended {
-				if k.site == site && e.reason == endedLeaseExpired && p.provenAt.Before(e.clear.until) {
-					pending = true
-					reason(k.pod, "fence failure invalidates lease expiry")
-				}
-			}
-		}
-		if !p.compactedUntil.IsZero() && !p.mysqldGone {
-			pending = true
-			reason("*", "site-wide proof required")
-			if p.compactedWritable {
-				b.Writable = append(b.Writable, site)
-			}
-		}
-		for pod, r := range p.pods {
-			if tm.stoppedLocked(site, pod) || p.mysqldGone {
-				continue
-			}
-			missingAnswer := !r.until.IsZero() && !tm.leaseCoversLocked(site, pod, r.until)
-			missingFloor := needFloor && tm.missingFloorReadLocked(site, pod, r, floor)
-			pending = pending || missingAnswer
-			floorOpen = floorOpen || missingFloor
-			switch {
-			case r.writable:
-				b.Writable = append(b.Writable, site)
-				reason(pod, "last read writable")
-			case (missingAnswer || missingFloor) && tm.fenceFailedLocked(podKey{site, pod}):
-				reason(pod, "fence failed")
-			case missingAnswer && now.Before(r.until):
-				reason(pod, "answer deadline pending")
-			case missingAnswer:
-				reason(pod, "no read-only proof since answer deadline")
-			case missingFloor:
-				reason(pod, "no read since floor")
-			}
-		}
-		if settle && carriesFloor && !now.Before(floor) && !p.floorDone && !floorOpen && (p.reached || !answer.IsZero()) {
+		if settle && carriesFloor && !now.Before(floor) && !p.floorDone && !floorOpen[site] && (p.reached || !answer.IsZero()) {
 			p.floorDone = true
 			tm.putReleaseProofLocked(site, p)
 		}
-		if pending || floorOpen {
+		if pending[site] || now.Before(until) || !started.IsZero() && started.Before(until) {
 			b.PendingClears = append(b.PendingClears, site)
 		}
 	}
 	slices.Sort(b.PendingClears)
 	slices.Sort(b.PendingProofs)
+	b.PendingProofs = slices.Compact(b.PendingProofs)
 }
 
 func (tm *TopologyManager) clearReassertDeferrals(target string) {
@@ -617,8 +551,8 @@ func (tm *TopologyManager) logReassertWritableDeferred(target string, sites []st
 // right before read_only=OFF found other sites writable (others) or a
 // peer proof failed (logged by the caller, others nil). The lift had
 // cleared super_read_only on tsess (read_only stayed ON, so no application
-// wrote) and named target active in the /active-site answers. An answer
-// in that naming window may have let a sidecar of target start a
+// wrote). No answer during the proof named the target, but an earlier
+// answer may have let a sidecar of target start a
 // safety-net clear of its fence (a restarted sidecar's startup request, or
 // a monitor with its deferred safety net armed), which can land after
 // super_read_only is put back. So, in order:
