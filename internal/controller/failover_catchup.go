@@ -104,10 +104,9 @@ type FailoverOptions struct {
 	// BeforeOldPrimaryRelease runs before a refused failover gives a
 	// member its writes back, once the release found the server it fenced.
 	BeforeOldPrimaryRelease func(site string)
-	// WritableElsewhere names the sites, other than site and the members
-	// this failover fenced (fenced), whose latest observation the topology
-	// manager holds is writable (TopologyManager.writableElsewhere),
-	// comma-separated; "" for none. A refused failover's release asks it
+	// WritableElsewhere names other sites last observed writable or with
+	// pending safety-net clears, comma-separated. The fenced members are
+	// exempt only from stale observations. A refused failover's release asks it
 	// right before it gives a member its writes back: a release is a write
 	// grant, and one beside a site the operator saw writable leaves the
 	// member fenced.

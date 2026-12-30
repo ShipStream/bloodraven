@@ -52,6 +52,7 @@ func TestEncryptionSealRoll_UpdatesReaderWhenActiveHasNoStandby(t *testing.T) {
 		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"},
 		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk,
 	)
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 
 	var mu sync.Mutex
 	var applied []string

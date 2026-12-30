@@ -49,6 +49,7 @@ func newStallHarness(t *testing.T, roles []state.SiteRole) *stallHarness {
 	tm := newConvergenceManager(t, roles, checkers...)
 	h := &stallHarness{tm: tm, clk: clock.NewFakeClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)), pods: map[string]*fakeSitePod{}}
 	tm.clock = h.clk
+	tm.SetFenceGateCoverageForTest(h.clk.Now().Add(-time.Hour))
 	for i := range tm.sites {
 		h.pods[tm.sites[i].name] = &fakeSitePod{name: "mysql-fg-" + tm.sites[i].name + "-1"}
 		if i > 0 {

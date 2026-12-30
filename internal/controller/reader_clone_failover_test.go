@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
@@ -260,6 +261,7 @@ func TestCloningReaderSite(t *testing.T) {
 // primary must still fire, because that is what returns the group to service.
 func TestPrimaryReassert_ProceedsDuringReaderClone(t *testing.T) {
 	tm := newReaderCloneTopology(t)
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	dc1 := tm.sites[0].mysql.(*mockMySQL)
 	dc2 := tm.sites[1].mysql.(*mockMySQL)
 	readerMySQL := tm.sites[2].mysql.(*mockMySQL)

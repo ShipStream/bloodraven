@@ -79,15 +79,16 @@ func TestOrderedUpdate_HandoffPromotesOnlyAfterStandbyHasFencedSourceGTIDs(t *te
 		{Name: "pdx", Zone: "zone-pdx", LoadBalancerIP: "10.0.0.2", Role: state.SiteRolePrimaryCandidate, Host: pdxHost},
 		{Name: "iad", Zone: "zone-iad", LoadBalancerIP: "10.0.0.1", Role: state.SiteRolePrimaryCandidate, Host: iadHost},
 	}
+	clk := clock.NewFakeClock(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
 	fc := controller.NewFailoverController(logger)
 	tm := controller.NewTopologyManagerWithClock(
 		controller.TopologyConfig{Name: "lion", Sites: sites, FailureThreshold: 3, RecoveryThreshold: 2},
 		[]mysql.Checker{commitsUntilFenced{pdx}, &slowReceiver{mockMySQL: iad, source: pdx}},
 		fc, controller.NewUpdateController(fc, logger), nil,
 		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"},
-		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger,
-		clock.NewFakeClock(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)),
+		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk,
 	)
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 	var mu sync.Mutex
 	var applied []string
 	tm.ApplyUpdate = func(_ context.Context, site string) error {
@@ -158,6 +159,7 @@ func TestOrderedUpdate_OldActiveWithTransactionsNewPrimaryLacksIsReportedByRecov
 		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"},
 		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk,
 	)
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 	var mu sync.Mutex
 	var applied []string
 	tm.ApplyUpdate = func(_ context.Context, site string) error {
@@ -252,6 +254,7 @@ func newHandoffPair(t *testing.T) (*controller.TopologyManager, *controller.Upda
 		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"},
 		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk,
 	)
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 	for i := 0; i < 4; i++ {
 		tm.Poll(context.Background())
 	}
@@ -386,6 +389,7 @@ func TestOrderedUpdate_DriftOnRecoveringOldPrimaryDoesNotStarveRecovery(t *testi
 		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"},
 		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk,
 	)
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 	var mu sync.Mutex
 	var applied []string
 	tm.ApplyUpdate = func(_ context.Context, site string) error {
@@ -473,15 +477,16 @@ func TestOrderedUpdate_HandoffFencedWindowIsAPlannedWritePause(t *testing.T) {
 		{Name: "iad", Zone: "zone-iad", LoadBalancerIP: "10.0.0.1", Role: state.SiteRolePrimaryCandidate, Host: iadHost},
 	}
 	release := make(chan struct{})
+	clk := clock.NewFakeClock(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
 	fc := controller.NewFailoverController(logger)
 	tm := controller.NewTopologyManagerWithClock(
 		controller.TopologyConfig{Name: "lion", Sites: sites, FailureThreshold: 3, RecoveryThreshold: 2},
 		[]mysql.Checker{commitsUntilFenced{pdx}, &gatedReceiver{mockMySQL: iad, source: pdx, release: release}},
 		fc, controller.NewUpdateController(fc, logger), nil,
 		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"},
-		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger,
-		clock.NewFakeClock(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)),
+		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk,
 	)
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 	var mu sync.Mutex
 	var applied []string
 	var snaps []controller.TopologySnapshot

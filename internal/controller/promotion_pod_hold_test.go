@@ -42,6 +42,7 @@ func handoffTM(t *testing.T) (*TopologyManager, *UpdateController, *mockMySQL, *
 	tm := NewTopologyManagerWithClock(cfg, []mysql.Checker{site0, site1}, fc, uc,
 		nil, BootstrapConfig{}, newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clock.RealClock{})
 	tm.failoverCooldown = 0
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	return tm, uc, site0, site1
 }
 

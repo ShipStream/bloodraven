@@ -146,8 +146,9 @@ func TestInvariant_NeverAutoUnfenceSelfFencedPrimary(t *testing.T) {
 			site1 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-8", hostname: "mysql-dc2-a"}
 			tm, _, _, clk := newSafetyTestTM(site0, site1)
 			tm.cfg.SidecarFence = gateTiming
-			// The operator restarted: its gate is cold, so the unheard pods
-			// of a site are not bounded for a while.
+			// Past the restart wait for safety-net answers, still cold
+			// for the longer unheard-pod proof.
+			clk.Advance(tm.deferredSafetyNetClearBound())
 			tm.restoreFenceGateStatus(&v1beta1.FenceGateStatus{LastPrimary: &v1beta1.LastPrimaryPod{Site: "dc1", Pod: "mysql-dc1-a"}})
 			setWedgedTopology(tm, "")
 			if tc.setup != nil {

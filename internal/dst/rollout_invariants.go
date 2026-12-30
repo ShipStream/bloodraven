@@ -90,6 +90,12 @@ func (s *rolloutSim) observeRecord(g *rolloutGroupSim, was, now *v1beta1.Rollout
 				}
 				if rec := o.rec; s.holdsSlot(o) {
 					s.violate("SecondAdmission", fmt.Sprintf("%s was admitted while %s holds the slot (%s)", name, o.spec.Name, recordString(rec)))
+				} else if rec.InFlight() {
+					// An annotation released this unfinished admission. In
+					// particular, rollout-admit can arrive after admission
+					// while a new operator waits to start an ordered update.
+					// Remember the release even if the roll starts this step.
+					o.manual = true
 				}
 			}
 			if soak := time.Duration(s.plan.SoakSteps) * rolloutStep; soak > 0 {

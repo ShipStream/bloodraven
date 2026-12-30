@@ -139,23 +139,28 @@ func TestDSTRegression_ReassertDeferredWhenAPeerAnswersWritableMidLift(t *testin
 		h.ask("dc2", "mysql-dc2-a", sidecar.FenceStateWritable, "", false)
 		clear.Release()
 	}()
+	deferred := false
 	for i := 0; i < 10; i++ {
 		h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateFenced, "", false)
 		h.tick()
 		if !dc1.isReadOnly() && !dc2.isReadOnly() {
 			t.Fatalf("poll %d: the re-assert lifted dc1 while dc2 answered writable: two writers", i)
 		}
+		if !deferred {
+			select {
+			case <-clear.Entered():
+				// Check the deferral on the lift's own poll. Once dc2 is
+				// fenced again a later poll may safely re-assert dc1.
+				if !dc1.isReadOnly() || !dc1.isSuperReadOnly() || !dc2.isSuperReadOnly() {
+					t.Fatal("the deferred lift did not leave both sites fenced")
+				}
+				deferred = true
+			default:
+			}
+		}
 	}
-	select {
-	case <-clear.Entered():
-	default:
-		t.Fatal("setup: the re-assert never cleared dc1's super_read_only")
-	}
-	if !dc1.isReadOnly() {
-		t.Fatal("dc1 was made writable beside dc2")
-	}
-	if !dc1.isSuperReadOnly() {
-		t.Fatal("the deferral left dc1 without super_read_only: the lift's clear was not put back")
+	if !deferred || dc1.isReadOnly() {
+		t.Fatal("dc1 should be lifted after the peer is fenced again")
 	}
 }
 

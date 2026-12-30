@@ -528,6 +528,10 @@ type fenceGate struct {
 	// answer let a sidecar of the site start has landed or been abandoned
 	// (noteSafetyNetAnswerLocked).
 	safetyNetAnswered map[string]time.Time
+	// peerClearsUntil also covers unmarked and unaccepted answers naming
+	// an active site. Only grants that rely on a peer staying fenced use it.
+	peerClearsUntil map[string]time.Time
+	reassertBarrier *reassertBarrier
 	// flagsWritable is, per site, the latest read of a follower's flags
 	// outside the poll's probe (the follower fence audit, a rotation's
 	// fence restore, the key rotation's check) that answered
@@ -1053,9 +1057,11 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 			}
 		}
 	}
-	tm.mu.RUnlock()
-
+	// A grant based on a newer tracker view must see this answer's
+	// deadline. Keep the read lock until accounting owns the gate.
 	tm.fence.mu.Lock()
+	tm.mu.RUnlock()
+	now = tm.clock.Now() // grant time, distinct from the report's arrival
 	if tm.stopped.Load() {
 		tm.fence.mu.Unlock()
 		return sidecar.ActiveSiteAnswer{}, false
@@ -1067,6 +1073,9 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 		tm.settleEndedLocked(report, req.Listed, at)
 	}
 	tm.settleTerminalPodsLocked(req.Listed, at)
+	if barrier := tm.fence.reassertBarrier; barrier != nil && answerActive != barrier.target {
+		answerActive, activePod = "", ""
+	}
 	if (unnamed && tm.fence.sqlIdentified[answerActive]) ||
 		(activePod != "" && (tm.endedLocked(answerActive, activePod) || tm.fence.writer.mayBeStoredWithout(answerActive, activePod))) {
 		answerActive, activePod = "", ""
@@ -1125,6 +1134,16 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 		}
 	}
 	if answerActive != "" {
+		// An older sidecar may clear even on an unaccepted answer or
+		// arm after sending its report. Count every naming, whoever asked.
+		if _, demoted := answer.DemotionOf(answerActive); !demoted {
+			if tm.fence.peerClearsUntil == nil {
+				tm.fence.peerClearsUntil = make(map[string]time.Time)
+			}
+			if until := now.Add(tm.deferredSafetyNetClearBound()); until.After(tm.fence.peerClearsUntil[answerActive]) {
+				tm.fence.peerClearsUntil[answerActive] = until
+			}
+		}
 		if activePod != "" {
 			// The pod the answer names: it may renew its lease from it
 			// directly or through a relay, so it is heard.
@@ -3060,6 +3079,8 @@ func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 	g.intent, p.intent = p.intent, demotionIntent{}
 	g.holds, p.holds = p.holds, nil
 	g.safetyNetAnswered, p.safetyNetAnswered = p.safetyNetAnswered, nil
+	g.peerClearsUntil, p.peerClearsUntil = p.peerClearsUntil, nil
+	g.reassertBarrier, p.reassertBarrier = p.reassertBarrier, nil
 	g.flagsWritable, p.flagsWritable = p.flagsWritable, nil
 	g.waitLogged, p.waitLogged = p.waitLogged, nil
 	g.provenLogged, p.provenLogged = p.provenLogged, nil
@@ -3415,29 +3436,49 @@ func readSessionGTIDSnapshot(ctx context.Context, sess mysql.Session) (mysql.GTI
 	return mysql.GTIDSnapshot{GtidExecuted: raw}, false, err
 }
 
-// readReassertPeer reads a re-assert's peer on a pinned session: whether it
-// answers read-only (rerr when not read), and its GTID_EXECUTED (gerr when
-// not read). The pod it names is SQL-heard; every other pod of the peer the
-// operator heard in the window must not answer writable either, or the
-// peer does not count as read-only. fresh reports, of the same server, that
-// it has no replication channel and no user schemas (sessionServerFresh).
-func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker) (readOnly bool, gtid string, fresh bool, rerr, gerr error) {
-	var sess mysql.Session
-	if rerr = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+// A peer stays pinned until the lift. An identity, a fence and an executed
+// set read through a pool could describe three different servers.
+type reassertPeer struct {
+	site    string
+	session mysql.Session
+	id      sessionIdentity
+	readAt  time.Time
+	gtid    string
+	fresh   bool
+	// Only history the first comparison explicitly accepted (recorded
+	// divergence or a fresh server's setup) may remain outside the target.
+	exempt mysql.GTIDSet
+}
+
+func (p *reassertPeer) snapshot(ctx context.Context) (mysql.GTIDSnapshot, error) {
+	var snap mysql.GTIDSnapshot
+	err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
 		var err error
-		sess, err = s.mysql.PinSession(probeCtx)
+		snap, _, err = readSessionGTIDSnapshot(c, p.session)
 		return err
-	}); rerr != nil {
-		return false, "", false, rerr, nil
-	}
-	defer func() { _ = sess.Close() }()
-	start := tm.clock.Now()
-	id, rerr := probeSessionIdentity(ctx, sess)
+	})
+	return snap, err
+}
+
+// The caller closes peer.session even when a later read fails. Keep the
+// fence and GTID errors separate for the existing log contract.
+func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker) (peer reassertPeer, rerr, gerr error) {
+	peer.site = s.name
+	rerr = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		var err error
+		peer.session, err = s.mysql.PinSession(probeCtx)
+		return err
+	})
 	if rerr != nil {
-		return false, "", false, rerr, nil
+		return peer, rerr, nil
+	}
+	start := tm.clock.Now()
+	id, rerr := probeSessionIdentity(ctx, peer.session)
+	if rerr != nil {
+		return peer, rerr, nil
 	}
 	if !id.probe.ReadOnly {
-		return false, "", false, nil, nil
+		return peer, fmt.Errorf("peer %s reads read_only=0", s.name), nil
 	}
 	// For the re-assert a peer is proven read-only only with
 	// super_read_only=1 too: read_only=1 alone is a partially cleared
@@ -3450,8 +3491,8 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 	// follower fence audit does not run while no site is writable, which is
 	// when the re-assert runs.
 	if id.sroKnown && !id.probe.SuperReadOnly {
-		tm.raiseReassertPeerFence(ctx, s.name, sess)
-		return false, "", false, fmt.Errorf("peer %s reads super_read_only=0: not proven read-only", s.name), nil
+		tm.raiseReassertPeerFence(ctx, s.name, peer.session)
+		return peer, fmt.Errorf("peer %s reads super_read_only=0: not proven read-only", s.name), nil
 	}
 	if id.identified {
 		pod := tm.observeSQL(s.name, id.probe, start, tm.clock.Now())
@@ -3459,18 +3500,53 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 		ok, writable := tm.peerPodsNotWritableLocked(s.name, pod, tm.clock.Now())
 		tm.fence.mu.Unlock()
 		if !ok {
-			return false, "", false, fmt.Errorf("pods %s of the site answer writable", strings.Join(writable, ", ")), nil
+			return peer, fmt.Errorf("pods %s of the site answer writable", strings.Join(writable, ", ")), nil
 		}
 		if err := tm.otherGrantOutstanding(s.name, pod); err != nil {
-			return false, "", false, err, nil
+			return peer, err, nil
 		}
 	}
-	gerr = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
-		var err error
-		gtid, err = sess.GetGtidExecuted(probeCtx)
+	snap, gerr := peer.snapshot(ctx)
+	id.serverUUID = snap.ServerUUID
+	peer.id = id
+	peer.readAt, peer.gtid = start, snap.GtidExecuted
+	peer.fresh = gerr == nil && sessionServerFresh(ctx, peer.session)
+	return peer, nil, gerr
+}
+
+func (tm *TopologyManager) reproveReassertPeer(ctx context.Context, peer reassertPeer, target mysql.GTIDSet) error {
+	if until := tm.peerClearsSettledAt(peer.site); until.After(peer.readAt) {
+		return fmt.Errorf("a safety-net clear could land until %s after the peer read", until.UTC().Format(time.RFC3339Nano))
+	}
+	id, err := probeSessionIdentity(ctx, peer.session)
+	if err != nil {
 		return err
-	})
-	return true, gtid, gerr == nil && sessionServerFresh(ctx, sess), nil, gerr
+	}
+	if id.sroKnown && !id.probe.SuperReadOnly {
+		tm.raiseReassertPeerFence(ctx, peer.site, peer.session)
+		return errors.New("peer reads super_read_only=0")
+	}
+	if !id.probe.ReadOnly || id.sroKnown != peer.id.sroKnown {
+		return errors.New("peer no longer confirms its fence")
+	}
+	if id.identified != peer.id.identified || id.probe.Hostname != peer.id.probe.Hostname {
+		return fmt.Errorf("peer hostname changed from %q to %q", peer.id.probe.Hostname, id.probe.Hostname)
+	}
+	snap, err := peer.snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	if snap.ServerUUID != peer.id.serverUUID {
+		return fmt.Errorf("peer server_uuid changed from %q to %q", peer.id.serverUUID, snap.ServerUUID)
+	}
+	live, err := mysql.ParseGTIDSet(snap.GtidExecuted)
+	if err != nil {
+		return err
+	}
+	if !target.Contains(live.Subtract(peer.exempt)) {
+		return errors.New("peer holds transactions the target lacks")
+	}
+	return nil
 }
 
 // sessionServerFresh reports whether the server of sess has no replication

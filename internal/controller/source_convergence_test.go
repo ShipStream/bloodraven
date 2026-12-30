@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/mysql"
@@ -26,6 +27,7 @@ func newConvergenceManager(t *testing.T, roles []state.SiteRole, checkers ...*mo
 	tm := NewTopologyManager(TopologyConfig{Name: "fg", Sites: sites, ReadOnlyMaxLagSeconds: 30}, interfaces,
 		NewFailoverController(testLogger()), nil, nil,
 		BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"}, newMockTainter(), platform.NewHub(testLogger()), nil, testLogger())
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	tm.sites[0].state = state.StateWritable
 	for i := 1; i < len(tm.sites); i++ {
 		tm.sites[i].state = state.StateReadOnly

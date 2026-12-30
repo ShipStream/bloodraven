@@ -379,6 +379,7 @@ func TestFreshDeploy_SeedFencedAfterConfirmationIsRestored(t *testing.T) {
 	dc1 := &mockMySQL{readOnly: true, superReadOnly: true}
 	dc2 := &mockMySQL{readOnly: true, superReadOnly: true}
 	h := newBootstrapHarness(t, dc1, dc2)
+	h.tm.SetFenceGateCoverageForTest(h.clock.Now().Add(-time.Hour))
 
 	h.pollN(1)
 	waitForPhase(t, h.tm, controller.BootstrapPhaseDone, 2*time.Second)
@@ -402,6 +403,7 @@ func TestFreshDeploy_SeedRestoreRetriesTransientFailure(t *testing.T) {
 	dc1 := &mockMySQL{readOnly: true, superReadOnly: true}
 	dc2 := &mockMySQL{readOnly: true, superReadOnly: true}
 	h := newBootstrapHarness(t, dc1, dc2)
+	h.tm.SetFenceGateCoverageForTest(h.clock.Now().Add(-time.Hour))
 
 	h.pollN(1)
 	waitForPhase(t, h.tm, controller.BootstrapPhaseDone, 2*time.Second)
@@ -471,6 +473,7 @@ func TestPrimaryRestart_BootReadOnlyIsRestored(t *testing.T) {
 	dc2 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: gtid,
 		replicaStatus: &mysql.ReplicaStatus{SourceHost: "mysql-lion-dc1.default.svc.cluster.local", IORunning: true, SQLRunning: true}}
 	h := newBootstrapHarness(t, dc1, dc2)
+	h.tm.SetFenceGateCoverageForTest(h.clock.Now().Add(-time.Hour))
 
 	h.pollN(3)
 	if got := h.tm.Status().ActiveSite; got != "dc1" {
@@ -635,6 +638,7 @@ func TestInitFromBackup_OperatorRestartAfterPartialLoad(t *testing.T) {
 			if rehydrated {
 				second.tm.SetInitRestoreSeed("dc1")
 			}
+			second.clock.Advance(22 * time.Second) // wait out the previous leader's answers
 			second.pollN(8)
 
 			if seedFenced(dc1) != !rehydrated {

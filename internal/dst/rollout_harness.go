@@ -132,7 +132,7 @@ type rolloutGroupSim struct {
 	admitAnno, releaseAnno bool
 	annoUntil              map[string]int
 	// manual: the admission in flight was made by the admit annotation,
-	// or the release-slot annotation was set during it.
+	// or an annotation released its slot during the admission.
 	manual bool
 	// licensed: the roll of the admission in flight has started, or it
 	// completed in this step; the ordered updater may touch MySQL.
@@ -401,6 +401,9 @@ func (s *rolloutSim) startProcess() {
 			return nil
 		})
 		uc := controller.NewUpdateController(fc, s.logger)
+		// Compare the gate's answer deadlines with the same clock that
+		// set them. Pod readiness waits still use short real timers.
+		uc.SetHandoffOptionsForSim(controller.HandoffOptions{Clock: s.clk})
 		uc.SetTickIntervalForTest(time.Millisecond)
 		uc.SetRolledSiteTimeoutForTest(3 * time.Millisecond)
 		tm := controller.NewTopologyManagerWithClock(g.cfg, checkers, fc, uc, controller.NewBootstrapController(s.logger),

@@ -2043,6 +2043,14 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 		res.Outcome = v1beta1.PlannedFailoverOutcomeSourceLeftFenced
 		return res, nil
 	}
+	if pending := tm.safetyNetClearsPending(ref.Source); len(pending) > 0 {
+		p.hooks.stmt(false, ref.Source, "unfence")
+		tm.logger.Warn("planned failover: rollback waits before it unfences the source",
+			"runId", ref.RunID, "site", ref.Source, "reason", fmt.Errorf("safety-net clears pending on %s", strings.Join(pending, ",")))
+		// No outcome yet. The engine retries until the rollback deadline,
+		// then ends SourceLeftFenced if a clear is still unproven.
+		return res, nil
+	}
 	// Withdraw, then lift: the source's sidecars learn it is no longer
 	// demoted before its fence goes, so none fences the lift again
 	// (operator_fence_hold.go).
@@ -2882,7 +2890,7 @@ func (tm *TopologyManager) plannedPreWriteGate(ctx context.Context, p *runnerPla
 	// before the run's hold may have started can still land: the read
 	// below proves the fence only once every such clear has landed
 	// (Sol-2). Nothing is written by this attempt; the pass is retried.
-	if settled := tm.sourceClearsSettledAt(ref.Source); !wasWritable && tm.clock.Now().Before(settled) {
+	if settled := tm.forwardClearsSettledAt(ref.Source); tm.clock.Now().Before(settled) {
 		return nil, "", fmt.Errorf("planned failover: a sidecar of the source %q may still clear its fence until %s",
 			ref.Source, settled.UTC().Format(time.RFC3339))
 	}

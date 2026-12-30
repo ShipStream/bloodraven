@@ -1771,7 +1771,7 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 			LeaveSourceHeld: func(source string) {
 				tm.leaveOperatorFenceHold(source, holdOwnerHandoff)
 			},
-			SourceClearsSettledAt: tm.sourceClearsSettledAt,
+			SourceClearsSettledAt: tm.forwardClearsSettledAt,
 			Granting:              tm.targetPodGate,
 			ObservePromoted:       tm.notePromotionConfirmed,
 			WritableElsewhere: func(source string) string {
@@ -8420,6 +8420,27 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		return false
 	}
 
+	// Stop any further naming of a peer before sampling the deadlines.
+	// A deferred attempt consumes neither a pinned session nor a retry.
+	barrier := tm.beginReassertBarrier(target)
+	if barrier == nil {
+		return false
+	}
+	defer tm.endReassertBarrier(barrier)
+	waiting := false
+	for _, site := range tm.safetyNetClearsPending(target) {
+		if site == skipCloningReader {
+			continue
+		}
+		until := tm.peerClearsSettledAt(site)
+		tm.logReassertClearDeferred(target, site, until)
+		tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, until)
+		waiting = true
+	}
+	if waiting {
+		return false
+	}
+
 	// Planned failover (F2): a source a planned run left fenced is lifted
 	// only while it is the server that run's fence intent names. An observed
 	// site is re-asserted from a fence too (R3, #391), so a source that is
@@ -8510,6 +8531,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			return false
 		}
 	}
+	var peers []reassertPeer
 	for i := range tm.sites {
 		s := &tm.sites[i]
 		if s.name == target || s.name == skipCloningReader {
@@ -8522,8 +8544,11 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		// Each peer is read on a pinned session: its read-only answer, its
 		// set and whether it is fresh describe one server, and every other pod of the peer the
 		// operator heard must not answer writable either.
-		peerReadOnly, peerGtidStr, peerFresh, rerr, gerr := tm.readReassertPeer(ctx, s)
-		if rerr != nil || !peerReadOnly {
+		peer, rerr, gerr := tm.readReassertPeer(ctx, s)
+		if peer.session != nil {
+			defer func() { _ = peer.session.Close() }()
+		}
+		if rerr != nil {
 			tm.logger.Debug("primary re-assert deferred: peer is not confirmed read-only",
 				"site", s.name, "error", rerr)
 			return false
@@ -8532,6 +8557,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			tm.logger.Warn("primary re-assert: failed to read peer GTID_EXECUTED", "site", s.name, "error", gerr)
 			return false
 		}
+		peerGtidStr := peer.gtid
 		peerGtid, gerr := mysql.ParseGTIDSet(peerGtidStr)
 		if gerr != nil {
 			tm.logger.Warn("primary re-assert: failed to parse peer GTID_EXECUTED", "site", s.name, "error", gerr)
@@ -8603,7 +8629,9 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			// against the target would keep the group read-only for good.
 			// A restore whose seed is not recorded is left alone: nothing
 			// says the target is the server the restore loads.
-			if (restoreSeed || !restoring && !peerFullGtid.HasCommonUUIDs(targetGtid)) && peerFresh {
+			if (restoreSeed || !restoring && !peerFullGtid.HasCommonUUIDs(targetGtid)) && peer.fresh {
+				peer.exempt = peerFullGtid
+				peers = append(peers, peer)
 				tm.logger.Info("primary re-assert: the peer is fresh; its own setup transactions are not held against the target",
 					"site", target, "peer", s.name)
 				continue
@@ -8612,6 +8640,8 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 				"site", s.name, "peerGtid", peerGtidStr, "targetGtid", targetGtidStr)
 			return false
 		}
+		peer.exempt = peerFullGtid.Subtract(peerGtid)
+		peers = append(peers, peer)
 	}
 	// Every peer answered and none holds transactions the target issued
 	// and lacks, nor anything else the target lacks: a report on it ends.
@@ -8739,6 +8769,14 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	// read_only=OFF is the grant itself (the target takes no application
 	// write at read_only=ON): checked again right before it. Deferred,
 	// the target goes back behind super_read_only.
+	for _, peer := range peers {
+		if err := tm.reproveReassertPeer(ctx, peer, targetGtid); err != nil {
+			tm.logger.Info("primary re-assert deferred: a peer's fence is not proven right before the lift",
+				"site", target, "peer", peer.site, "error", err)
+			tm.deferReassertLift(ctx, tsess, target, targetID, nil)
+			return true
+		}
+	}
 	if others := tm.writableElsewhere(target); len(others) > 0 {
 		tm.deferReassertLift(ctx, tsess, target, targetID, others)
 		return true

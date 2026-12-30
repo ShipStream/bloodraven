@@ -417,6 +417,12 @@ func (tm *TopologyManager) plannedClaimRefusalLocked(req PlannedClaimRequest) (d
 	case polled == "":
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitAuthorityUnsettled, "the topology manager names no unique writable primary"), "", true
 	}
+	// Wait in admission with the source still writable. Existing claims
+	// resume above and check the same floor at the pre-write gate.
+	if until := tm.safetyNetClearFloor(); tm.clock.Now().Before(until) {
+		return claimDecisionWait(v1beta1.PlannedFailoverWaitAuthorityUnsettled,
+			"a sidecar may still clear its fence after operator start until %s", until.UTC().Format(time.RFC3339Nano)), "", true
+	}
 	return PlannedClaimDecision{}, polled, false
 }
 

@@ -378,6 +378,7 @@ func (h *pfHarness) newManager() *controller.TopologyManager {
 	tm := controller.NewTopologyManagerWithClock(h.cfg, h.checkers(), h.fc, h.uc, nil,
 		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"},
 		newMockTainter(), platform.NewHub(h.logger), h.dns, h.logger, h.clk)
+	tm.SetFenceGateCoverageForTest(h.clk.Now().Add(-time.Hour))
 	tm.SetSleepForTest(func(time.Duration) {})
 	obj := h.store.Object()
 	rec := controller.NewAnnotationFailoverStateRecorderWithClock(dst.NewPlannedStoreClient(h.store, func() bool { return h.stateDenied }), nil, h.nn, h.clk)

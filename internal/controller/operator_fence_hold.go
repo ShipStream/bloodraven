@@ -410,14 +410,80 @@ func (tm *TopologyManager) noteSafetyNetAnswerLocked(site string, settled time.T
 
 // sourceClearsSettledAt is when every safety-net clear an answer of this
 // gate let a sidecar of site send has landed or been abandoned: a write
-// grant that rests on the operator's own fence of site (a handoff, a
-// planned run) re-proves that fence on its pinned session no earlier
-// (Sol-2). The zero time when no such answer was served. Answers served
+// grant also waits for the restart floor (forwardClearsSettledAt). Undo
+// of a re-assert needs only actual answers, so it gets the zero time
+// when no such answer was served. Answers served
 // while site is held demote it, so they let nothing clear.
 func (tm *TopologyManager) sourceClearsSettledAt(site string) time.Time {
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	return h.fence.safetyNetAnswered[site]
+}
+
+// A new process has no record of the preceding leader's last answers.
+// An in-process handover keeps both the coverage start and the answers.
+func (tm *TopologyManager) clearFloorLocked() time.Time {
+	return tm.fence.createdAt.Add(max(tm.safetyNetClearBound(), tm.deferredSafetyNetClearBound()))
+}
+
+func (tm *TopologyManager) safetyNetClearFloor() time.Time {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	return h.clearFloorLocked()
+}
+
+// A forward grant waits for startup and armed requests only. Charging
+// ordinary monitor ticks here would extend every planned write pause.
+func (tm *TopologyManager) forwardClearsSettledAt(site string) time.Time {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	return laterClearTime(h.clearFloorLocked(), h.fence.safetyNetAnswered[site])
+}
+
+func laterClearTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+func (tm *TopologyManager) peerAnswerDeadlineLocked(site string) time.Time {
+	return laterClearTime(tm.fence.peerClearsUntil[site], tm.fence.safetyNetAnswered[site])
+}
+
+func (tm *TopologyManager) peerClearsSettledAt(site string) time.Time {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	return laterClearTime(h.clearFloorLocked(), h.peerAnswerDeadlineLocked(site))
+}
+
+// A re-assert owns the naming barrier from before it checks the peers'
+// deadlines through the lift. Its pointer identifies the owner across a
+// handover. Reports and demotions continue while it stands.
+type reassertBarrier struct{ target string }
+
+func (tm *TopologyManager) beginReassertBarrier(target string) *reassertBarrier {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	if tm.stopped.Load() || tm.fence.reassertBarrier != nil {
+		return nil
+	}
+	if tm.reassertNamed.site != target {
+		tm.reassertNamed = reassertNaming{}
+	}
+	b := &reassertBarrier{target: target}
+	tm.fence.reassertBarrier = b
+	return b
+}
+
+func (tm *TopologyManager) endReassertBarrier(b *reassertBarrier) {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	if h.fence.reassertBarrier == b {
+		h.fence.reassertBarrier = nil
+	}
 }
 
 // reassertNaming is a primary re-assert's naming of its target in the

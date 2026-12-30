@@ -142,10 +142,62 @@ func (tm *TopologyManager) noteFlagsWritable(site string, at time.Time) {
 	}
 }
 
-// writableElsewhereText is writableElsewhere joined for a hook's answer:
-// "" when no other site's latest observation is writable.
+// safetyNetClearsPending checks the current holder's answer deadlines and
+// successful probes together. Only an actual naming requires a subsequent
+// probe. A reader unreachable since startup must not block release forever.
+func (tm *TopologyManager) safetyNetClearsPending(grant string) []string {
+	for {
+		h := tm.fenceHolder()
+		h.mu.RLock()
+		h.fence.mu.Lock()
+		if next := h.heir.Load(); next != nil && next != h {
+			h.fence.mu.Unlock()
+			h.mu.RUnlock()
+			continue
+		}
+		now, floor := h.clock.Now(), h.clearFloorLocked()
+		var pending []string
+		for i := range h.sites {
+			s := &h.sites[i]
+			if s.name == grant {
+				continue
+			}
+			until := h.peerAnswerDeadlineLocked(s.name)
+			if now.Before(floor) || now.Before(until) || (!until.IsZero() && s.lastSeen.Before(until)) {
+				pending = append(pending, s.name)
+			}
+		}
+		h.fence.mu.Unlock()
+		h.mu.RUnlock()
+		return pending
+	}
+}
+
+// writableElsewhereText is the handoff and emergency release check.
+// Already fenced members are exempt only from stale writable evidence.
+// A pending clear can undo the very fence the release relies on.
 func (tm *TopologyManager) writableElsewhereText(grant string, except ...string) string {
-	return strings.Join(tm.writableElsewhere(grant, except...), ",")
+	sites := append(tm.writableElsewhere(grant, except...), tm.safetyNetClearsPending(grant)...)
+	slices.Sort(sites)
+	return strings.Join(slices.Compact(sites), ",")
+}
+
+func (tm *TopologyManager) logReassertClearDeferred(target, peer string, until time.Time) {
+	tm.fence.mu.Lock()
+	if tm.fence.reassertLogged == nil {
+		tm.fence.reassertLogged = make(map[string]string)
+	}
+	key := "clear|" + target + "|" + peer
+	_, logged := tm.fence.reassertLogged[key]
+	tm.fence.reassertLogged[key] = peer
+	tm.fence.mu.Unlock()
+	const msg = "primary re-assert deferred: a safety-net clear of a peer's fence may still land"
+	fields := []any{"site", target, "peer", peer, "until", until.UTC().Format(time.RFC3339Nano)}
+	if logged {
+		tm.logger.Debug(msg, fields...)
+	} else {
+		tm.logger.Info(msg, fields...)
+	}
 }
 
 // logReassertWritableDeferred logs a primary re-assert of target that
@@ -170,7 +222,8 @@ func (tm *TopologyManager) logReassertWritableDeferred(target string, sites []st
 }
 
 // deferReassertLift backs out a primary re-assert of target whose check
-// right before read_only=OFF found other sites writable (others): it had
+// right before read_only=OFF found other sites writable (others) or a
+// peer proof failed (logged by the caller, others nil). The lift had
 // cleared super_read_only on tsess (read_only stayed ON, so no application
 // wrote) and named target active in the /active-site answers. An answer
 // in that naming window may have let a sidecar of target start a
@@ -201,7 +254,9 @@ func (tm *TopologyManager) deferReassertLift(ctx context.Context, tsess mysql.Se
 		tm.logger.Error("primary re-assert: failed to restore super_read_only after deferring the lift", "site", target, "error", err)
 	}
 	tm.unnameReassertTarget(target)
-	tm.logReassertWritableDeferred(target, others)
+	if len(others) > 0 {
+		tm.logReassertWritableDeferred(target, others)
+	}
 	tm.mu.Lock()
 	tm.reassertDeferred = target
 	tm.mu.Unlock()

@@ -105,8 +105,8 @@ type HandoffOptions struct {
 	LeaveSourceHeld    func()
 	// SourceClearsSettledAt is when every safety-net clear of the source's
 	// fence that an /active-site answer served before the hold may have
-	// started has landed (TopologyManager.sourceClearsSettledAt; zero for
-	// none). The handoff re-proves the source's fence on its pinned
+	// started has settled, including the preceding leader's answers
+	// (forwardClearsSettledAt). The handoff re-proves the fence on its pinned
 	// session, immediately before the candidate's clears, no earlier.
 	SourceClearsSettledAt func() time.Time
 	// Granting is asked right before the candidate's clears, on the session
@@ -117,9 +117,8 @@ type HandoffOptions struct {
 	// ObservePromoted receives the identity of the pod the promotion made
 	// writable, read on the promotion's own connection (V8).
 	ObservePromoted func(probe mysql.IdentityProbe, start, end time.Time)
-	// WritableElsewhere names the sites other than the source whose latest
-	// observation the topology manager holds is writable
-	// (TopologyManager.writableElsewhere), comma-separated; "" for none.
+	// WritableElsewhere names sites other than the source last observed
+	// writable or with a pending safety-net clear, comma-separated.
 	// The abort asks it, with its own read of the candidate, right before
 	// it lifts the source's fence: a release is a write grant, and one
 	// beside a site the operator saw writable leaves the source fenced.
