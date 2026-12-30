@@ -34,8 +34,7 @@ import (
 // primary. A tenant whose account creation MySQL refuses stamps its
 // write-ahead record and withdraws it on every attempt; each test counts
 // reconciles per CR (the reconciler's one MysqlDatabase Get per reconcile)
-// over a window shorter than the 60 s failure retry, so every reconcile
-// beyond the first is a wake that bypassed the backoff.
+// to detect wakes that bypass the failure backoff.
 
 // directIndexClient serves the MysqlDatabase reconciler's cache-index field
 // selectors over a direct API client: the API server supports no custom
@@ -115,16 +114,6 @@ func (c *reconcileCounter) count(name string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.counts[name]
-}
-
-func (c *reconcileCounter) snapshot() map[string]int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	out := make(map[string]int, len(c.counts))
-	for k, v := range c.counts {
-		out[k] = v
-	}
-	return out
 }
 
 // tenantEnv is one namespace with a group, its operator Secret, an
@@ -332,20 +321,28 @@ func (e *tenantEnv) waitReason(timeout time.Duration, names []string, want ...st
 	}
 }
 
-// assertAtMost fails when any named CR reconciled more than max times.
+// All callers check Failed tenants for wakes that bypass the backoff.
+// Count the first reconcile and every early wake, even after a scheduled
+// retry. Creating all 500 storm tenants can take longer than the retry.
 func (e *tenantEnv) assertAtMost(max int, names []string, why string) {
 	e.t.Helper()
-	counts := e.counter.snapshot()
+	e.counter.mu.Lock()
+	defer e.counter.mu.Unlock()
 	var over []string
 	for _, n := range names {
-		if counts[n] > max {
-			e.counter.mu.Lock()
+		times := e.counter.times[n]
+		count := 0
+		for i, at := range times {
+			if i == 0 || at.Sub(times[i-1]) < controller.MysqlDatabaseFailedRequeue {
+				count++
+			}
+		}
+		if count > max {
 			var ts []string
-			for _, at := range e.counter.times[n] {
+			for _, at := range times {
 				ts = append(ts, at.Format("15:04:05.000"))
 			}
-			e.counter.mu.Unlock()
-			over = append(over, fmt.Sprintf("%s=%d at %v", n, counts[n], ts))
+			over = append(over, fmt.Sprintf("%s=%d (all reconciles at %v)", n, count, ts))
 		}
 	}
 	if len(over) > 0 {
