@@ -1584,6 +1584,12 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 	answers := maps.Clone(prev.fence.safetyNetAnswered)
 	deadlines := maps.Clone(prev.fence.peerClearsUntil)
 	proofs := maps.Clone(prev.fence.releaseProofs)
+	lookups := maps.Clone(prev.fence.podLookups)
+	for k, l := range lookups {
+		// Identity crosses the gap. Neither a lookup result nor a
+		// publication token is valid for a new proof.
+		lookups[k] = podLookupState{uid: l.uid, conflict: l.conflict, listed: l.listed, seen: l.seen}
+	}
 	var sources []string
 	for site, hold := range prev.fence.holds {
 		if hold.evidence || hold.owner == holdOwnerPromotion {
@@ -1623,6 +1629,7 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 	tm.takeWriterLocked(from)
 	tm.fence.safetyNetAnswered, tm.fence.peerClearsUntil = answers, deadlines
 	tm.fence.releaseProofs = proofs
+	tm.fence.podLookups = lookups
 	// Resume outstanding source proofs, never the publication itself.
 	// Answers stopped during the gap, so both token and clock start here.
 	for _, site := range sources {

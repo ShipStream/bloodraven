@@ -444,6 +444,7 @@ type TopologySnapshot struct {
 	// first). Its Seq changes with each one; the runner emits one Event per
 	// Seq. Not persisted.
 	LegacyFenceGrant *LegacyFenceGrant
+	LegacyReassert   *LegacyReassertion
 }
 
 // LegacyFenceGrant records an emergency promotion past old primaries the
@@ -1008,7 +1009,8 @@ type TopologyManager struct {
 	fence fenceGate
 	// legacyGrant is the last promotion the fence gate allowed on the
 	// legacy path (LegacyFenceGrant). Protected by mu.
-	legacyGrant *LegacyFenceGrant
+	legacyGrant    *LegacyFenceGrant
+	legacyReassert *LegacyReassertion
 	// stopped is set by Stop (Stopped).
 	stopped                  atomic.Bool
 	fenceWait                *OldPrimaryFenceWait
@@ -1067,7 +1069,7 @@ type TopologyManager struct {
 	heir atomic.Pointer[TopologyManager]
 	// podGone looks a pod of the group up in the Kubernetes API
 	// (SetPodGoneLookup); nil when the runner installed none.
-	podGone func(ctx context.Context, pod string) (bool, error)
+	podGone func(ctx context.Context, pod string) (types.UID, bool, error)
 	// promotedPodNoted names the site whose pod a promotion's confirmation
 	// read named (notePromotionConfirmed), until that promotion is recorded
 	// (recordPromotion): the record keeps the site's writablePod only then
@@ -4029,6 +4031,10 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 	if r := tm.catchUpRefusal; r != nil {
 		cp := *r
 		snap.PromotionCatchUpRefusal = &cp
+	}
+	if g := tm.legacyReassert; g != nil {
+		cp := *g
+		snap.LegacyReassert = &cp
 	}
 	if g := tm.legacyGrant; g != nil {
 		cp := *g
@@ -8461,7 +8467,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, until)
 		}
 	}
-	if b := tm.checkRelease(target, time.Time{}, skipCloningReader, false); len(b.PendingClears) != 0 {
+	if b := tm.checkReassertRelease(barrier, skipCloningReader); len(b.PendingClears) != 0 {
 		notePending(b)
 		return false
 	}
@@ -8742,7 +8748,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	// observation since that one of them turned writable (a sidecar's
 	// report or relay, write_grant_evidence.go) defers it. Not stamped:
 	// nothing was sent.
-	if b := tm.checkRelease(target, time.Time{}, skipCloningReader, false); b.blocked() {
+	if b := tm.checkReassertRelease(barrier, skipCloningReader); b.blocked() {
 		notePending(b)
 		if len(b.Writable) > 0 {
 			tm.logReassertWritableDeferred(target, b.Writable, b.PendingProofs...)
@@ -8804,11 +8810,15 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	}
 	// No sidecar can clear the target before this final proof. Name it
 	// in the same snapshot, immediately before sending read_only=OFF.
-	if b, approved := tm.finishReassertProof(barrier, targetPod, skipCloningReader); !approved {
+	b, approved := tm.finishReassertProof(barrier, targetPod, skipCloningReader)
+	if !approved {
 		notePending(b)
 		tm.endReassertBarrier(barrier)
 		tm.deferReassertLift(ctx, tsess, target, targetID, b.Writable, b.PendingProofs...)
 		return true
+	}
+	if len(b.legacyPeers) > 0 {
+		tm.recordLegacyReassertion(target, authority, b.legacyPeers)
 	}
 	if err := tsess.SetReadOnly(ctx, false); err != nil {
 		tm.logger.Error("primary re-assert: failed to clear read_only", "site", target, "error", err)

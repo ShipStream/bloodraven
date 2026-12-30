@@ -305,6 +305,7 @@ type ReleaseBlockers struct {
 	Writable      []string
 	PendingClears []string
 	PendingProofs []string
+	legacyPeers   []string
 }
 
 func (b ReleaseBlockers) blocked() bool {
@@ -315,20 +316,23 @@ func (b ReleaseBlockers) blocked() bool {
 // the same snapshot. started is the beginning of this operation's proof
 // (zero for an abort of a handoff admitted after the restart floor).
 func (tm *TopologyManager) releaseCheck(grant string, started time.Time, fenced ...string) ReleaseBlockers {
-	return tm.checkRelease(grant, started, "", true, fenced...)
+	h := tm.lockGrantHolder()
+	defer h.mu.RUnlock()
+	defer h.fence.mu.Unlock()
+	return h.checkReleaseLocked(grant, started, "", true, nil, fenced...)
 }
 
 // A re-assert samples twice before it grants. Only its final check can
 // close a floor first proved during the lift. A newly discovered pod
 // must participate in that check. A previously settled floor stays shut.
-func (tm *TopologyManager) checkRelease(grant string, started time.Time, skip string, settle bool, fenced ...string) ReleaseBlockers {
+func (tm *TopologyManager) checkReassertRelease(barrier *reassertBarrier, skip string) ReleaseBlockers {
 	h := tm.lockGrantHolder()
 	defer h.mu.RUnlock()
 	defer h.fence.mu.Unlock()
-	return h.checkReleaseLocked(grant, started, skip, settle, fenced...)
+	return h.checkReleaseLocked(barrier.target, time.Time{}, skip, false, barrier)
 }
 
-func (h *TopologyManager) checkReleaseLocked(grant string, started time.Time, skip string, settle bool, fenced ...string) ReleaseBlockers {
+func (h *TopologyManager) checkReleaseLocked(grant string, started time.Time, skip string, settle bool, barrier *reassertBarrier, fenced ...string) ReleaseBlockers {
 	now := h.clock.Now()
 	var except []string
 	// The cloning reader skips only pending waits in checkClearsLocked.
@@ -343,7 +347,12 @@ func (h *TopologyManager) checkReleaseLocked(grant string, started time.Time, sk
 		}
 	}
 	entries := h.possibleWritersLocked(now)
-	b := ReleaseBlockers{Writable: writableSites(entries, grant, except...)}
+	var b ReleaseBlockers
+	if barrier != nil && h.fence.reassertBarrier == barrier {
+		entries, b.legacyPeers = h.legacyReleaseLocked(entries, grant)
+		settle = settle && len(b.legacyPeers) == 0
+	}
+	b.Writable = writableSites(entries, grant, except...)
 	if h.afterReleaseReadForTest != nil {
 		h.afterReleaseReadForTest()
 	}
@@ -361,7 +370,7 @@ func (tm *TopologyManager) finishReassertProof(barrier *reassertBarrier, pod, sk
 	if tm.stopped.Load() || tm.fence.reassertBarrier != barrier {
 		return ReleaseBlockers{}, false
 	}
-	b := tm.checkReleaseLocked(barrier.target, time.Time{}, skip, true)
+	b := tm.checkReleaseLocked(barrier.target, time.Time{}, skip, true, barrier)
 	if b.blocked() {
 		return b, false
 	}

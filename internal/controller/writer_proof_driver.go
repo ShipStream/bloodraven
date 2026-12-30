@@ -57,10 +57,13 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 	}
 	authority := tm.proofAuthorityLocked()
 	protected := map[string]bool{
-		authority:                 true,
-		tm.promotedSite:           true,
-		tm.promotionAwaitingPoll:  true,
-		tm.fence.intent.candidate: true,
+		authority:                true,
+		tm.promotedSite:          true,
+		tm.promotionAwaitingPoll: true,
+	}
+	recovering := tm.fence.intent.recovering && tm.legacyPossibleLocked()
+	if !recovering {
+		protected[tm.fence.intent.candidate] = true
 	}
 	if b := tm.fence.reassertBarrier; b != nil {
 		protected[b.target] = true
@@ -114,7 +117,7 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 			// re-assert authority. Never elect a writer by fencing a site.
 			continue
 		}
-		if tm.fence.intent.member(s.name) != nil {
+		if !recovering && tm.fence.intent.member(s.name) != nil {
 			// Emergency demotions already drive their member verdicts.
 			continue
 		}
@@ -145,9 +148,15 @@ func (tm *TopologyManager) publishProofLocked(w writerProofWork, now time.Time) 
 	h := tm.fence.holds[w.site]
 	if h == nil {
 		h = tm.beginEvidenceHoldLocked(w.site, now)
+		if m := tm.fence.intent.member(w.site); m != nil {
+			// The still-published emergency member and the evidence
+			// hold are one continuous demotion. Start the recovery
+			// clock here and keep serving the same token.
+			h.token = m.token
+		}
 	} else {
 		timing := tm.maxTimingLocked()
-		deadline := h.added.Add(timing.RequestTimeout() + timing.LeaseTimeout + timing.FenceBudget() + fenceGateSlack)
+		deadline := fenceLeaseDeadline(h.added, timing)
 		contradicted := !now.Before(deadline) && (tm.writableSinceLocked(w.site, deadline) || !tm.fence.releaseProofs[w.site].anonymousWritable.Before(deadline))
 		if contradicted || h.added.Before(w.clearBound) && !now.Before(w.clearBound) {
 			tm.resetTokenProofsLocked(w.site)
@@ -160,6 +169,7 @@ func (tm *TopologyManager) publishProofLocked(w writerProofWork, now time.Time) 
 // Reconcile from the current projection each poll. The evidence flag is
 // only a demand on the publication, never a cached proof or an exclusion.
 func (tm *TopologyManager) reconcileProofsLocked(now time.Time) []writerProofWork {
+	tm.currentDemotionLocked(now, tm.effectiveActiveSiteLocked())
 	jobs := tm.proofWorkLocked(now)
 	for _, h := range tm.fence.holds {
 		h.evidence = false
@@ -185,6 +195,7 @@ func (tm *TopologyManager) driveProofs(ctx context.Context) {
 	if len(jobs) == 0 {
 		return
 	}
+	tm.lookupGoneWitnessPods(ctx)
 	for _, w := range jobs {
 		if !w.pin || ctx.Err() != nil || tm.stopped.Load() {
 			continue

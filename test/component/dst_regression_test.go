@@ -1654,9 +1654,9 @@ func promotionHoldRecovery(t *testing.T, timing string) {
 	t.Fatal("dc2 stayed fenced despite the witnessed source demotion covering the replaced dc1 pod")
 }
 
-// Planned seed 78. A legacy sidecar cannot witness the lease of a pod
-// that disappeared during restart. A human who verified the old server
-// stopped can release the wait through the normal API request.
+// Planned seed 78 without an authoritative lookup. A legacy sidecar
+// cannot witness the lease of a pod that disappeared during restart.
+// A human who verified the old server stopped can release the wait.
 func TestDSTRegression_LegacyPeerReplacedDuringRestart(t *testing.T) {
 	ctx := context.Background()
 	r := newWriterRig(t, 0)

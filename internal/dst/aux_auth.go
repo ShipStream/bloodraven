@@ -1,8 +1,11 @@
 package dst
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
+
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/sidecar"
@@ -159,7 +162,37 @@ func (r *trialRunner) listedPods() []controller.ListedPod {
 	for _, l := range r.lingering {
 		out = append(out, controller.ListedPod{Name: l.pod, Site: l.site, Ending: true})
 	}
+	for i := range out {
+		// Pod names in the model include the incarnation.
+		out[i].UID = types.UID("sim:" + out[i].Name)
+	}
 	return out
+}
+
+// Use the model's pod population, including live ghosts and terminating
+// processes. A partition or an unavailable API never removes a pod.
+func (r *trialRunner) podGone(ctx context.Context, pod string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if r.cluster.OperatorDead() || r.aux.outage {
+		return false, errStoreReadDown
+	}
+	if r.pl != nil {
+		s := r.pl.store
+		s.mu.Lock()
+		down := s.readOutage > 0
+		s.mu.Unlock()
+		if down {
+			return false, errStoreReadDown
+		}
+	}
+	for _, p := range r.listedPods() {
+		if p.Name == pod {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // answerAux answers a simulated sidecar's report as the operator's handler

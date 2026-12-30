@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/shipstream/bloodraven/internal/controller"
 )
 
 // V9: a witness site vouches only when every pod of it the operator heard
@@ -39,6 +41,14 @@ type podLookup struct {
 	mu    sync.Mutex
 	gone  map[string]bool
 	calls map[string]int
+}
+
+func (l *podLookup) install(g *sidecarGate) {
+	// The informer knew the original UID. Its absence from the next
+	// listing alone must never suffice, even if the pod stays silent.
+	g.tm.NoteLegacyEvidence(controller.LegacyEvidence{Listed: []controller.ListedPod{{Site: "dc2", Name: g.dc2.pod, UID: "old-witness"}}})
+	g.tm.NoteLegacyEvidence(controller.LegacyEvidence{Listed: []controller.ListedPod{}})
+	g.tm.SetPodGoneLookup(l.lookup)
 }
 
 func (l *podLookup) lookup(_ context.Context, pod string) (bool, error) {
@@ -79,7 +89,7 @@ func partitionPrimary(g *sidecarGate, d time.Duration) time.Duration {
 func TestFenceGateSidecars_PeerPodReplacedWithoutTerminationReport(t *testing.T) {
 	g := newSidecarGate(t)
 	lookups := &podLookup{gone: map[string]bool{"mysql-lion-dc2-a": true}, calls: map[string]int{}}
-	g.tm.SetPodGoneLookup(lookups.lookup)
+	lookups.install(g)
 	replaceWitnessPodSilently(t, g)
 	took := partitionPrimary(g, 2*time.Minute)
 	if took == 0 {
@@ -102,7 +112,7 @@ func TestFenceGateSidecars_PeerPodReplacedWithoutTerminationReport(t *testing.T)
 func TestFenceGateSidecars_SilentPeerPodStillExistingKeepsWaiting(t *testing.T) {
 	g := newSidecarGate(t)
 	lookups := &podLookup{gone: map[string]bool{}, calls: map[string]int{}}
-	g.tm.SetPodGoneLookup(lookups.lookup)
+	lookups.install(g)
 	replaceWitnessPodSilently(t, g)
 	if took := partitionPrimary(g, 2*time.Minute); took != 0 {
 		t.Fatalf("dc2 granted %s after the partition while a silent witness pod that still exists may vouch the old primary's lease", took)
@@ -127,7 +137,7 @@ func TestFenceGateSidecars_SilentPeerPodStillExistingKeepsWaiting(t *testing.T) 
 func TestFenceGateSidecars_WitnessReplacedAfterTheDemotion(t *testing.T) {
 	g := newSidecarGate(t)
 	lookups := &podLookup{gone: map[string]bool{}, calls: map[string]int{}}
-	g.tm.SetPodGoneLookup(lookups.lookup)
+	lookups.install(g)
 	g.dc1MySQL.setError(errDown)
 	ctx := context.Background()
 	// Twenty seconds: dc1's loss is detected and its demotion published

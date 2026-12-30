@@ -552,7 +552,7 @@ func (tm *TopologyManager) LegacyPeerWaitForSim(site, old, current string) bool 
 	p := h.fence.releaseProofs[site]
 	floor := h.clearFloorLocked()
 	before, after := p.pods[old], p.pods[current]
-	return s != nil && s.isPromotable() && h.legacyPossibleLocked() &&
+	return h.podGone == nil && s != nil && s.isPromotable() && h.legacyPossibleLocked() &&
 		!p.floorDone && !p.mysqldGone && p.provenAt.Before(floor) &&
 		old != "" && old != current && before.listed && !before.writable &&
 		before.probeStart.IsZero() && before.until.IsZero() &&

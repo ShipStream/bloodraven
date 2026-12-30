@@ -177,9 +177,6 @@ type trialRunner struct {
 	// have heard of a pod other than the site's current one
 	// (notePodActivity).
 	podActivity map[string]int
-	// legacyReplaced records an actual replacement after a restart,
-	// independently of the operator's account of its startup floor.
-	legacyReplaced map[string]string
 	// unaddressedFlagged are the sites an UnaddressedAnswer was reported
 	// for (noteUnaddressedAnswer), once each.
 	unaddressedFlagged map[string]bool
@@ -595,6 +592,7 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "sim-pw"},
 		r.tainter, r.hub, r.dns, r.logger, r.clk,
 	)
+	tm.SetPodGoneLookup(r.podGone)
 	if r.pl != nil {
 		r.pl.updaterClocks[tm] = uClk
 		tm.SetSimYieldForSim(r.pl.yield)
@@ -894,9 +892,9 @@ func (r *trialRunner) run() {
 		}
 		r.publishFollowerKeys(p)
 		if !r.cluster.OperatorDead() {
-			// Lease-only sidecars make no /active-site requests. The
-			// timing reconciler still supplies the informer listing.
-			if !r.trial.SidecarTopology && r.tm != nil {
+			// The timing reconciler supplies the listing independently
+			// of which sidecars can reach the operator.
+			if r.tm != nil {
 				r.tm.NoteLegacyEvidence(controller.LegacyEvidence{Listed: r.listedPods()})
 			}
 			if r.pl != nil {
@@ -1044,7 +1042,6 @@ func (r *trialRunner) restartOperator(poll int) {
 	r.cluster.ReviveOperator()
 	r.cluster.NoteOperatorRestart()
 	r.restartPolls = append(r.restartPolls, poll)
-	r.legacyReplaced = nil
 	if r.pl != nil {
 		r.pl.restartProcess()
 	}

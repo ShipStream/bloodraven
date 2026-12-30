@@ -714,12 +714,6 @@ func (pl *plannedHarness) applyOp(op Op, poll int) {
 	case OpRestartPromotedTarget:
 		pl.restart = &restartArm{k: op.K}
 	case OpReplacePod:
-		if r.cfg.LegacyPossible && len(r.restartPolls) > 0 {
-			if r.legacyReplaced == nil {
-				r.legacyReplaced = make(map[string]string)
-			}
-			r.legacyReplaced[op.Site] = r.podName(op.Site)
-		}
 		r.cluster.ReplacePod(op.Site, op.K)
 		r.notePodActivity(op.Site, poll)
 	case OpRestartOperator:

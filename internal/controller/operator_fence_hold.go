@@ -488,6 +488,13 @@ type reassertBarrier struct {
 }
 
 func (tm *TopologyManager) beginReassertBarrier(target string) *reassertBarrier {
+	if tm.predecessorMutating() {
+		return nil
+	}
+	// Lease-only sidecars do not refresh the gate's view of attempts.
+	if tm.legacyPossible() {
+		tm.refreshAttemptCandidatePods()
+	}
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	tm.fence.mu.Lock()
@@ -498,6 +505,15 @@ func (tm *TopologyManager) beginReassertBarrier(target string) *reassertBarrier 
 	tm.reassertNamed = reassertNaming{}
 	b := &reassertBarrier{target: target}
 	tm.fence.reassertBarrier = b
+	// An abandoned emergency can otherwise reserve a peer until the
+	// publication TTL, or forever if no sidecar reads a legacy group's
+	// answers. All primary candidates now read read-only. Preserve the
+	// demotions, but allow the next poll to prove the old candidate and
+	// members. Refreshing the emergency restores its reservation.
+	if tm.fence.intent.candidate != "" && tm.legacyPossibleLocked() && tm.deploymentChanging == 0 &&
+		!tm.promotionUnobservedLocked() && !tm.legacyAttemptOpenLocked() {
+		tm.fence.intent.recovering = true
+	}
 	return b
 }
 

@@ -794,16 +794,6 @@ func (r *trialRunner) checkWedge(byName map[string]SiteTruth) []Violation {
 			return nil // divergence: human review required, by design
 		}
 	}
-	// Planned seed 78: a peer replaced during the restart interval
-	// cannot be read again. With only lease-only sidecars, no witness
-	// can vouch for that pod. This exact case needs confirm-pod-gone.
-	// A replacement alone, or a wait the manager reports alone, is
-	// insufficient. The new pod must have been read after the floor.
-	for site, old := range r.legacyReplaced {
-		if site != target && r.tm != nil && r.tm.LegacyPeerWaitForSim(site, old, r.podName(site)) {
-			return nil
-		}
-	}
 	detail := fmt.Sprintf("no writable site at end; target %s reachable, read-only, GTID-complete; re-assert should have restored it",
 		target)
 	if noHistory {

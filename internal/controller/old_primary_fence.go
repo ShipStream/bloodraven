@@ -327,6 +327,10 @@ type demotionIntent struct {
 	refreshed time.Time
 	members   []*demotionMember
 	candidate string
+	// recovering: all sites returned read-only and the primary
+	// re-assertion took over. The demotions still stand, but a previous
+	// emergency candidate is no longer in flight.
+	recovering bool
 	// keptFor is the candidate of a failover that was recorded without
 	// knowing its pod: the publication stands until a poll observes it as
 	// the primary (keepDemotionFor).
@@ -517,9 +521,10 @@ type fenceGate struct {
 	// reassertLogged is, per site, the last deferred re-assert reason
 	// logged at INFO.
 	reassertLogged map[string]string
-	// goneChecked is, per pod, when its existence was last looked up
-	// (lookupGoneWitnessPods): at most once per poll interval.
-	goneChecked map[string]time.Time
+	// The UID binding and rate limit for authoritative pod lookups.
+	podLookups   map[podKey]podLookupState
+	gonePoll     time.Time
+	goneRequests int
 	// holds are the sites whose fence a maintenance handoff or a planned
 	// run holds (operator_fence_hold.go): members of the demotion set the
 	// answers publish, apart from the emergency publication (intent).
@@ -718,6 +723,7 @@ func (tm *TopologyManager) publishDemotion(sites []string, candidate string) {
 	tm.currentDemotionLocked(now, active)
 	in := &tm.fence.intent
 	in.refreshed = now
+	in.recovering = false
 	in.candidate, in.keptFor = candidate, ""
 	for _, site := range sites {
 		if site == "" || site == candidate || in.member(site) != nil {
@@ -964,6 +970,7 @@ type AuxRequest struct {
 type ListedPod struct {
 	Name string
 	Site string
+	UID  types.UID
 	// Ending: the pod is being deleted. The kubelet starts no container of
 	// it again.
 	Ending bool
@@ -2209,7 +2216,7 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 	legacy := tm.legacyPossibleLocked()
 	// A pod of the site that answers writable after its lease must have run
 	// out blocks: it is not fenced, whatever keeps it writable.
-	leaseDeadline := m.added.Add(rtt + timing.LeaseTimeout + timing.FenceBudget() + fenceGateSlack)
+	leaseDeadline := fenceLeaseDeadline(m.added, timing)
 	if !now.Before(leaseDeadline) && tm.writableSinceLocked(site, leaseDeadline) {
 		return fenceProof{blocked: true, retryAt: retry, reason: "its sidecar still reports it writable past the fence deadline"}
 	}
@@ -2556,98 +2563,22 @@ func (tm *TopologyManager) awaitOldPrimaryFence(ctx context.Context, members []s
 	return true, nil
 }
 
-// SetPodGoneLookup installs the lookup of a pod of the group by name: gone
-// is true when the Kubernetes API answers that the pod does not exist (an
-// uncached GET; NotFound). The runner installs it; without it no pod is
-// ever taken as gone. Call before Run.
+// SetPodGoneLookup installs the uncached GET for a previously listed pod.
+// Return the API status so we can check the identity on NotFound, or
+// (true, nil) for an authoritative absence in the simulation. Call before Run.
 func (tm *TopologyManager) SetPodGoneLookup(lookup func(ctx context.Context, pod string) (gone bool, err error)) {
-	tm.podGone = lookup
-}
-
-// podGoneLookupTimeout bounds one pod lookup.
-const podGoneLookupTimeout = 2 * time.Second
-
-// lookupGoneWitnessPods looks up, outside the locks, the witness pods that
-// may keep their site from vouching for a member and have not reported for
-// longer than a check interval and a request timeout, whether they last
-// reported before the member was added or after (V9, Sol-5): a pod of a
-// witness site that was deleted without a termination report (its sidecar
-// was cut off) would otherwise keep that site from vouching for good, since
-// a member's window starts at its addition and never moves. A pod the API
-// no longer has is marked gone (podContact.goneAt), and vouches from goneAt
-// plus the attestation TTL (fencedByLocked). An API error is no answer.
-// Each pod is looked up at most once per poll interval.
-func (tm *TopologyManager) lookupGoneWitnessPods(ctx context.Context) {
-	lookup := tm.podGone
 	if lookup == nil {
+		tm.podGone = nil
 		return
 	}
-	type candidate struct{ site, pod string }
-	now := tm.clock.Now()
-	poll := tm.cfg.PollIntervalDuration()
-	tm.fence.mu.Lock()
-	timing := tm.maxTimingLocked()
-	stale := timing.CheckInterval + timing.RequestTimeout()
-	if tm.fence.goneChecked == nil {
-		tm.fence.goneChecked = make(map[string]time.Time)
-	}
-	for name, at := range tm.fence.goneChecked {
-		if now.Sub(at) > windowFor(timing) {
-			delete(tm.fence.goneChecked, name)
-		}
-	}
-	var look []candidate
-	seen := map[string]bool{}
-	for _, m := range tm.fence.intent.members {
-		from := m.added.Add(-windowFor(timing))
-		for _, w := range tm.witnessSitesLocked(m.site) {
-			for name, p := range tm.fence.pods[w] {
-				if seen[name] || tm.stoppedLocked(w, name) || p.heard.Before(from) || p.goneAt.After(p.heard) {
-					continue
-				}
-				if !p.terminatedSeen.IsZero() && p.proofStands(p.terminatedSeen) {
-					continue
-				}
-				// A pod whose own reports stopped: one heard after the
-				// member was added too, which a replacement's reports never
-				// make up for (Sol-5).
-				var last time.Time
-				if p.own != nil {
-					last = p.own.heard
-				}
-				if now.Sub(last) <= stale {
-					continue
-				}
-				if at, ok := tm.fence.goneChecked[name]; ok && now.Sub(at) < poll {
-					continue
-				}
-				seen[name] = true
-				tm.fence.goneChecked[name] = now
-				look = append(look, candidate{w, name})
-			}
-		}
-	}
-	tm.fence.mu.Unlock()
-	for _, c := range look {
-		lookCtx, cancel := context.WithTimeout(ctx, podGoneLookupTimeout)
-		gone, err := lookup(lookCtx, c.pod)
-		cancel()
-		if err != nil || !gone {
-			continue
-		}
-		tm.fence.mu.Lock()
-		p := tm.fence.pods[c.site][c.pod]
-		marked := p != nil && !p.goneAt.After(p.heard)
-		if marked {
-			p.goneAt = now
-		}
-		tm.fence.mu.Unlock()
-		if marked {
-			tm.logger.Info("fence gate: a silent witness pod no longer exists; it no longer keeps its site from vouching",
-				"site", c.site, "pod", c.pod)
-		}
+	tm.podGone = func(ctx context.Context, pod string) (types.UID, bool, error) {
+		gone, err := lookup(ctx, pod)
+		return "", gone, err
 	}
 }
+
+// podGoneLookupTimeout bounds the whole batch of pod lookups.
+const podGoneLookupTimeout = 2 * time.Second
 
 // legacyReadBacks reads back every reachable member on a pinned session
 // (recordLegacyReadBack).
@@ -3117,6 +3048,7 @@ func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 	g.identityWarned, p.identityWarned = p.identityWarned, nil
 	g.intent, p.intent = p.intent, demotionIntent{}
 	g.holds, p.holds = p.holds, nil
+	g.podLookups, p.podLookups = p.podLookups, nil
 	g.safetyNetAnswered, p.safetyNetAnswered = p.safetyNetAnswered, nil
 	g.peerClearsUntil, p.peerClearsUntil = p.peerClearsUntil, nil
 	g.releaseProofs, p.releaseProofs = p.releaseProofs, nil
@@ -3748,6 +3680,7 @@ func (tm *TopologyManager) noteListedLocked(listed []ListedPod, now time.Time) {
 	if listed == nil {
 		return
 	}
+	tm.noteLookupListingLocked(listed, now)
 	tm.fence.listingSeen = true
 	if tm.fence.listed == nil {
 		tm.fence.listed = make(map[string]listedPod)
@@ -3932,6 +3865,7 @@ func (tm *TopologyManager) NoteLegacyEvidence(ev LegacyEvidence) {
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	now := h.clock.Now()
+	h.noteLookupListingLocked(ev.Listed, now)
 	for _, pod := range ev.Listed {
 		h.listReleasePodLocked(pod.Site, pod.Name, now)
 	}
