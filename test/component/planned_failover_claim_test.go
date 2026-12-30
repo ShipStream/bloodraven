@@ -281,6 +281,7 @@ func (s *pfSink) reasons() []string {
 
 // pfOpts shapes a harness.
 type pfOpts struct {
+	podGate  bool           // use real pod identities and a durable writer record
 	third    state.SiteRole // "": two sites
 	cooldown time.Duration
 	updater  bool // wire a production UpdateController
@@ -352,6 +353,11 @@ func newPFHarness(t *testing.T, o pfOpts) *pfHarness {
 	obj.Spec.FailoverCooldown = &metav1.Duration{Duration: o.cooldown}
 	obj.Spec.PlannedFailover = &v1beta1.PlannedFailoverSpec{
 		MaxLagWait: &metav1.Duration{Duration: 20 * time.Second}, DrainTimeout: &metav1.Duration{Duration: 3 * time.Second}}
+	if o.podGate {
+		obj.UID = "stable-group"
+		h.cfg.SidecarFence = gateTiming
+		h.src.hostname, h.tgt.hostname = "mysql-dc1-a", "mysql-dc2-a"
+	}
 	h.store = dst.NewPlannedStore(obj, h.clk)
 	h.newProcess()
 	for range 3 {
@@ -383,6 +389,9 @@ func (h *pfHarness) newManager() *controller.TopologyManager {
 	tm.SetSleepForTest(func(time.Duration) {})
 	obj := h.store.Object()
 	rec := controller.NewAnnotationFailoverStateRecorderWithClock(dst.NewPlannedStoreClient(h.store, h.stateDenied.Load), nil, h.nn, h.clk)
+	if obj.UID != "" {
+		rec = syncRecorder{rec.(controller.LastWriterRecorder)}
+	}
 	tm.RestoreFailoverStateForSim(obj, rec)
 	tm.RestorePlannedFailoverStateForSim(obj)
 	tm.StatusCallback = func(snap controller.TopologySnapshot) {
@@ -1778,5 +1787,77 @@ func TestPF_LateStatusCommitFencedByMarker(t *testing.T) {
 	}
 	if !refused {
 		t.Fatalf("setup: no late commit was attempted:\n%s", strings.Join(h.store.LogStrings(), "\n"))
+	}
+}
+
+// Restore the durable Promoting intent without the process's claim slot,
+// stage memo or knowledge of which pod the pin reached.
+func TestPF_RestartBeforeRecordCannotGrantBesideLostTarget(t *testing.T) {
+	for _, tc := range []struct{ name, uuid string }{
+		{"ReplicaReset", pfUUIDB}, {"replacedTargetRollbackSafe", pfUUIDC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPFHarness(t, pfOpts{podGate: true})
+			h.request("dc2")
+			h.runToPromotingIntent()
+			var snapshot *v1beta1.MysqlFailoverGroup
+			a := h.tgt
+			h.passBlocked(a.blockOn(t, "SetReadOnly", true), func() {
+				snapshot = h.store.Object()
+				a.dropConnections()
+			})
+			if a.isReadOnly() || !h.src.isReadOnly() || snapshot.Status.PlannedFailover.Phase != v1beta1.PlannedFailoverPhasePromoting {
+				t.Fatal("setup: did not crash between the clears and the record")
+			}
+			if grants := controller.LastWriterGrants(snapshot); len(grants) != 1 || grants[0].Pod != a.hostname || grants[0].By != "planned:"+snapshot.Status.PlannedFailover.RunID {
+				t.Errorf("lost target absent from snapshot: %+v", grants)
+			}
+			h.store = dst.NewPlannedStore(snapshot, h.clk)
+			h.tgt = newPFMock(tc.uuid, true, "")
+			h.tgt.hostname = "mysql-dc2-b"
+			h.dns = &mockDNS{}
+			h.newProcess()
+			for range 20 {
+				h.tick()
+				h.pass()
+			}
+			if slices.Contains(h.src.statements(), "SetReadOnly:off") || slices.Contains(h.tgt.statements(), "SetReadOnly:off") || h.dns.getCalls() != 0 || a.isReadOnly() {
+				t.Errorf("beside lost target: source %v, replacement %v, DNS calls %d, phase %s", h.src.statements(), h.tgt.statements(), h.dns.getCalls(), h.pf().Phase)
+			}
+			if tc.uuid != pfUUIDB {
+				if pf := h.pf(); pf.Phase != v1beta1.PlannedFailoverPhaseRollingBack {
+					t.Errorf("expected rollback to wait, got %s", pf.Phase)
+				}
+				if st := h.tgt.statements(); slices.Contains(st, "StartReplica") || slices.Contains(st, "ChangeReplicationSource") {
+					t.Errorf("channel restored before the grant settled: %v", st)
+				}
+			}
+		})
+	}
+}
+
+// DST planned seed 53. During rollback a target the run never promoted
+// becomes writable and the poll observes it. Waiting for it to read
+// read-only before leaving the source fenced can strand the claim until
+// that writer disappears, then name the old source over its newer data.
+func TestPF_RollbackLeavesSourceFencedWhenTargetObservedWritable(t *testing.T) {
+	h := newPFHarness(t, pfOpts{podGate: true})
+	h.tgt.setGtidExecuted(pfUUIDA + ":1-50")
+	h.request("dc2")
+	h.runUntil(30, inPhase(v1beta1.PlannedFailoverPhaseWaitingForLag))
+	h.clk.Advance(25 * time.Second)
+	h.runUntil(5, inPhase(v1beta1.PlannedFailoverPhaseRollingBack))
+	h.tgt.setGtidExecuted(pfF)
+	h.tgt.setRO(false, false)
+	for range 3 {
+		h.tick()
+	}
+	if h.tm.Status().ActiveSite != "dc2" {
+		t.Fatal("setup: did not observe the writable target")
+	}
+	pf := h.runUntil(6, terminal)
+	h.wantOutcome(pf, v1beta1.PlannedFailoverOutcomeSourceLeftFenced, "")
+	if !h.src.isReadOnly() || h.tgt.isReadOnly() || h.src.writableGrants() != 0 || len(h.tgt.statements()) != 0 {
+		t.Fatalf("unexpected source or channel change, source %v target %v", h.src.statements(), h.tgt.statements())
 	}
 }

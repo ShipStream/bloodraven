@@ -19,9 +19,16 @@ type writerObligation struct {
 
 type writerEvidence uint8
 
+func (tm *TopologyManager) grantObligationLocked(site, pod string, g unrecordedGrant) writerObligation {
+	after := tm.grantProofAfterLocked(grantCheck{site: site, grant: g}, pod)
+	return writerObligation{site: site, pod: pod, after: after, kind: grantWait, reason: "write grant open"}
+}
+
 const (
 	recordedWriter writerEvidence = iota
 	admittedWriter
+	grantWait
+	grantStorageWait
 	attemptWriter
 	failedWriter
 	sqlWriter
@@ -61,9 +68,42 @@ func (tm *TopologyManager) possibleWritersLocked(now time.Time) []writerObligati
 		add(w.site, pod, at, recordedWriter, "last primary")
 	}
 	for site, g := range tm.fence.unrecorded {
-		if !g.out && !g.taken && !tm.endedLocked(site, g.pod) {
+		if !g.writeAhead {
+			// A seed or restore repair is already covered by the writer
+			// set. Protect its admission without scheduling retirement.
+			if !g.out && !g.taken && !tm.endedLocked(site, g.pod) {
+				add(site, g.pod, g.at, admittedWriter, "promotion admitted")
+			}
+			continue
+		}
+		_, open := tm.unrecordedGrantLocked(site, now)
+		if !open {
+			// A permanent end or a fold still has to reach storage.
+			// A witnessed lease exclusion is local and never erases a
+			// grant from the record by itself.
+			if tm.writerDurable() {
+				for _, pod := range append(slices.Clone(g.previousPods()), g.pod) {
+					if (g.taken || tm.stoppedLocked(site, pod)) && !tm.grantEndStoredLocked(site, pod) {
+						add(site, pod, g.at, grantStorageWait, "grant removal not durable")
+					}
+				}
+			}
+			continue
+		}
+		if g.withdrawal != nil {
+			add(site, g.pod, g.at, grantStorageWait, "grant withdrawal not durable")
+			continue
+		}
+		// Only a live sender owns admission. A grant restored without
+		// that operation is evidence to resolve, even in NoPrimary.
+		if !tm.writerDurable() || tm.deploymentUpdateRunning || tm.predecessorUpdateInFlight ||
+			tm.deploymentChanging != 0 || tm.plannedClaimHeldLocked() {
 			add(site, g.pod, g.at, admittedWriter, "promotion admitted")
 		}
+		for _, pod := range g.previousPods() {
+			out = append(out, tm.grantObligationLocked(site, pod, g))
+		}
+		out = append(out, tm.grantObligationLocked(site, g.pod, g))
 	}
 	for _, a := range tm.possibleWriterAttemptsLocked() {
 		add(a.Candidate.Site, a.Candidate.DecisionPod, a.AttemptAt, attemptWriter, "promotion attempt unresolved")

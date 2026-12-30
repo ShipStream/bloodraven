@@ -1644,7 +1644,18 @@ func (tm *TopologyManager) commitEmergencyPromotion(ctx context.Context, run *em
 		}
 		run.t.mu.Unlock()
 	}
-	seq := tm.recordPromotionBy(ctx, at, now, candidate, promotionGtid, "", writerPod)
+	var proven []string
+	if !candidateWasWritable {
+		for site, proof := range grant.members {
+			// A legacy label authorizes this promotion only. Neither
+			// early nor deadline proves every granted pod was fenced.
+			// The same rule applies to labels restored from a marker.
+			if proof.proven && proof.path == "" {
+				proven = append(proven, site)
+			}
+		}
+	}
+	seq, _ := tm.recordPromotionBy(ctx, at, now, candidate, promotionGtid, "", writerPod, proven...)
 	if run != nil {
 		run.t.mu.Lock()
 		run.t.committedSeq = seq

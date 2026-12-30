@@ -97,9 +97,7 @@ func runHandoffWith(t *testing.T, source mysql.Checker, candidate mysql.Checker,
 			run.applied = append(run.applied, name)
 			return nil
 		},
-		func(site, gtid string) {
-			run.promoted, run.gtid = site, gtid
-		})
+		func(site, gtid string) error { run.promoted, run.gtid = site, gtid; return nil })
 	return run
 }
 
@@ -757,7 +755,7 @@ func TestExecuteTargets_HandoffRefusesSupersetCandidateBeforeFencing(t *testing.
 		UpdateTarget{Name: "primary", Host: "primary-internal", Checker: src, Drifted: true},
 		[]UpdateTarget{{Name: "standby", Host: "standby-internal", Checker: candidate.Checker(), Promotable: true, ExpectedSource: "primary-internal"}},
 		func(_ context.Context, name string) error { run.applied = append(run.applied, name); return nil },
-		func(site, gtid string) { run.promoted, run.gtid = site, gtid })
+		func(site, gtid string) error { run.promoted, run.gtid = site, gtid; return nil })
 
 	assertHandoffAborted(t, run, src, candidate, false)
 	var divergent *DivergentCandidateError

@@ -756,7 +756,7 @@ func TestExecuteTargets_PreflushesTheOldActiveAfterTheHandoff(t *testing.T) {
 			oldFake.ReplicaStatusVal = &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "new-primary-internal"}
 		}
 		return nil
-	}, func(site, _ string) { rec.add("promoted:%s", site) })
+	}, func(site, _ string) error { rec.add("promoted:%s", site); return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1202,7 +1202,7 @@ func TestExecuteTargets_RechecksPodsAfterTheOldActivePreflush(t *testing.T) {
 	}, func(_ context.Context, name string) error {
 		rec.add("apply:%s", name)
 		return nil
-	}, func(site, _ string) { rec.add("promoted:%s", site) })
+	}, func(site, _ string) error { rec.add("promoted:%s", site); return nil })
 	var stall *PodNotReadyError
 	if !errors.As(err, &stall) || stall.Site != "standby" {
 		t.Fatalf("err = %v, want a stall on standby's pod", err)

@@ -412,6 +412,13 @@ const (
 	// `kubectl bloodraven confirm-pod-gone` that the pod's `mysqld` is
 	// stopped for good. At most every 5 minutes.
 	EventLastPrimaryPodUnproven = "LastPrimaryPodUnproven"
+	// Planned failovers and ordered updates wait for a write grant.
+	// Restore API patch access for a pending withdrawal. Otherwise
+	// restore pod contact or prove the lost pod stopped permanently.
+	// An unnamed grant also needs a fresh API list and a peer witness
+	// for unheard pods unless all but the survivor are confirmed gone.
+	// At most once every five minutes for the same wait.
+	EventWriteGrantPending = "WriteGrantPending"
 	// An administrator's `confirm-pod-gone` was accepted and stored; the
 	// site's other pod may get the writes.
 	EventPodConfirmedGone = "PodConfirmedGone"

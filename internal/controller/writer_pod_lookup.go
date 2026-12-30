@@ -26,6 +26,26 @@ func (v podLookupState) disagrees(uid types.UID) bool {
 	return uid != "" && (v.uid != "" && uid != v.uid || v.getUID != "" && uid != v.getUID)
 }
 
+// Restore only identity. A post-restart NotFound must still be obtained
+// under the new publication, and a conflicting listing always vetoes it.
+func (tm *TopologyManager) restoreGrantLookupLocked(site string, g unrecordedGrant) {
+	if !g.clearsAcknowledged() {
+		return
+	}
+	if tm.fence.podLookups == nil {
+		tm.fence.podLookups = make(map[podKey]podLookupState)
+	}
+	k := podKey{site, g.pod}
+	v := tm.fence.podLookups[k]
+	if v.disagrees(g.sender.uid) {
+		v.conflict = true
+	} else if v.uid == "" {
+		v.uid = g.sender.uid
+	}
+	v.gone, v.token = time.Time{}, ""
+	tm.fence.podLookups[k] = v
+}
+
 func (tm *TopologyManager) noteLookupListingLocked(listed []ListedPod, now time.Time) {
 	if listed == nil {
 		return
@@ -37,7 +57,7 @@ func (tm *TopologyManager) noteLookupListingLocked(listed []ListedPod, now time.
 	from := now.Add(-tm.fenceGateWindowLocked())
 	for k, v := range g.podLookups {
 		_, needed := g.releaseProofs[k.site].pods[k.pod]
-		if !needed && g.pods[k.site][k.pod] == nil && v.seen.Before(from) {
+		if !needed && !g.unrecorded[k.site].includes(k.pod) && g.pods[k.site][k.pod] == nil && v.seen.Before(from) {
 			delete(g.podLookups, k)
 			continue
 		}
@@ -225,8 +245,14 @@ func (tm *TopologyManager) goneQueriesLocked(now time.Time) []goneQuery {
 			witnesses(site, h.added)
 		}
 	}
-	if tm.legacyPossibleLocked() && tm.effectiveActiveSiteLocked() == "" && !tm.legacyAttemptOpenLocked() {
+	if tm.legacyPossibleLocked() && !tm.legacyAttemptOpenLocked() {
+		active := tm.effectiveActiveSiteLocked()
 		for _, e := range tm.possibleWritersLocked(now) {
+			// With a serving writer only maintenance on a follower
+			// needs a fresh lookup for its outstanding grant.
+			if active != "" && (e.kind != grantWait || active == e.site || !g.unrecorded[e.site].clearsAcknowledged()) {
+				continue
+			}
 			h := g.holds[e.site]
 			if h == nil || !h.evidence || e.pod == "" || e.pod == "*" {
 				continue

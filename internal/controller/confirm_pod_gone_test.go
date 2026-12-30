@@ -238,7 +238,7 @@ func TestWriterRecordExistsForAnUnnamedGrant(t *testing.T) {
 	if tm.writerDirtyLocked() {
 		t.Fatal("setup: a record is due already")
 	}
-	tm.noteUnrecordedGrantLocked("dc2", "", clk.Now())
+	tm.noteWriteGrantLocked("dc2", "", holdOwnerHandoff, clk.Now())
 	if !tm.writerDirtyLocked() {
 		t.Error("no record is written")
 	}
@@ -287,7 +287,7 @@ func TestConfirmPodGone_IsActedOnOnlyOnceStored(t *testing.T) {
 				tm.fence.mu.Lock()
 				tm.fence.writer = lastWriter{site: "dc2", pods: []string{"a"}}
 				if !inSet {
-					tm.noteUnrecordedGrantLocked("dc2", "a", clk.Now())
+					tm.noteWriteGrantLocked("dc2", "a", holdOwnerHandoff, clk.Now())
 					clk.Advance(5 * time.Minute)
 					tm.fence.writer = lastWriter{site: "dc1", pods: []string{gatePod("dc1")}}
 				}
@@ -412,7 +412,7 @@ func TestConfirmPodGone_SurvivesARestart(t *testing.T) {
 				tm.fence.writer = lastWriter{site: "dc2", pods: []string{"z", ""}}
 			}
 			tm.fence.attemptCandidatePods = map[string][]string{"dc2": {"z"}}
-			tm.noteUnrecordedGrantLocked("dc2", "", clk.Now())
+			tm.noteWriteGrantLocked("dc2", "", holdOwnerHandoff, clk.Now())
 			c := tm.podLocked("dc2", "z", clk.Now())
 			c.failedSeen, c.failedAt = clk.Now(), clk.Now()
 			at := clk.Now()
@@ -586,7 +586,7 @@ func TestUnprovenPods(t *testing.T) {
 			defer tm.fence.mu.Unlock()
 			if tc.grant != "" {
 				tm.fence.writer.pods = []string{gatePod("dc1")}
-				tm.noteUnrecordedGrantLocked("dc2", tc.grant, clk.Now())
+				tm.noteWriteGrantLocked("dc2", tc.grant, holdOwnerHandoff, clk.Now())
 			}
 			site, open := tm.unprovenPodsLocked(polled, clk.Now())
 			got := ""

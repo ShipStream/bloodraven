@@ -423,6 +423,7 @@ func TestReviewP1_WatermarkHoldKeptOnAnotherEvent(t *testing.T) {
 func TestReviewP1_SyncRestartsARehydratingManager(t *testing.T) {
 	ctx := context.Background()
 	r, c, fg, _ := lifecycleRunner(t)
+	r.SetAPIReader(c)
 	nn := FailoverGroupNamespacedName(fg)
 	base := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
 

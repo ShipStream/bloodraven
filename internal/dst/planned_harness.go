@@ -518,16 +518,14 @@ func (pl *plannedHarness) attributeReleases(owner string) {
 
 // startView is the start's uncached read of the group (the runner's
 // plannedFailoverView), through the store, so an injected read outage or a
-// dead process fails it. On an error a replacement (replacing) or a start
-// whose slot already holds a claim proceeds with no view (nil, true): no
-// hydration, no planned restore. Any other start fails (ok=false) and the
-// reconcile retries it.
+// dead process fails it. Only a continuous, non-foreign replacement can
+// inherit writer state with no view. Otherwise retry on the next poll.
 func (pl *plannedHarness) startView(replacing bool) (view *v1beta1.MysqlFailoverGroup, ok bool) {
 	obj, err := pl.store.Load(context.Background(), pl.nn)
 	if err == nil {
 		return obj, true
 	}
-	if _, _, held := pl.reg.Slot(pl.nn).HeldForSim(); replacing || held {
+	if replacing && pl.r.tm != nil && pl.r.tm.RehydrationRequested() == "" {
 		pl.counts["managerStartNoView"]++
 		return nil, true
 	}
@@ -568,24 +566,25 @@ func (pl *plannedHarness) retryStart(poll int) {
 	}
 }
 
-// restoreManager is startManager's restore for a new manager: the failover
-// record, watermark and observed authority from the reconcile's (cached)
-// object (production restoreFailoverRecordFrom), then the planned-failover
-// restore from the start's uncached view (nil: skipped, as
-// restorePlannedFailoverState does). It returns the record the manager
-// started from.
+// restoreManager uses the same direct view for the writer record and
+// planned state. On a warm handover without a view only the predecessor
+// can supply the writer set.
 func (pl *plannedHarness) restoreManager(tm *controller.TopologyManager, rec controller.FailoverStateRecorder,
 	view *v1beta1.MysqlFailoverGroup) controller.FailoverRecord {
-	cached := pl.store.Object()
-	tm.RestoreFailoverStateForSim(cached, rec)
+	source := view
+	if source == nil {
+		source = pl.store.Object()
+		delete(source.Annotations, v1beta1.LastWriterAnnotation)
+	}
+	tm.RestoreFailoverStateForSim(source, rec)
 	tm.RestorePlannedFailoverStateForSim(view)
 	if pl.r.observeLostStatus {
 		runner := controller.NewTopologyManagerRunner(pl.oobClient, nil, nil, nil, pl.r.logger)
-		if err := runner.BindPrimaryObservation(context.Background(), tm, cached); err != nil {
+		if err := runner.BindPrimaryObservation(context.Background(), tm, source); err != nil {
 			panic(fmt.Sprintf("arm simulated status loss: %v", err))
 		}
 	}
-	eff, _, _ := controller.EffectiveFailoverRecord(cached, pl.r.clk.Now())
+	eff, _, _ := controller.EffectiveFailoverRecord(source, pl.r.clk.Now())
 	return eff
 }
 
@@ -929,7 +928,12 @@ func (pl *plannedHarness) replaceCurrentManager(polls int) bool {
 		r.replacedBeforeRecord = true
 	}
 	old := r.tm
-	view, _ := pl.startView(true)
+	view, ok := pl.startView(true)
+	if !ok {
+		pl.reg.setAbsent(1, old.OrderedUpdateClaimedForSim)
+		pl.startPending = true
+		return true
+	}
 	tm := r.newManager(view)
 	var inFlight func() bool
 	if old != nil {
@@ -941,7 +945,7 @@ func (pl *plannedHarness) replaceCurrentManager(polls int) bool {
 		tm.CarryOwnLossReportsForSim(old)
 		tm.InheritFenceGateForSim(old)
 	}
-	ok := pl.reg.replace(tm, pl.wiringFrom(view), polls, inFlight)
+	ok = pl.reg.replace(tm, pl.wiringFrom(view), polls, inFlight)
 	pl.builtSinceRestart = true
 	r.tm = tm
 	pl.counts["managersReplaced"]++

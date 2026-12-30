@@ -19,12 +19,22 @@ type writerProofWork struct {
 	clearBound time.Time
 	pin        bool
 	publish    bool
+	grant      bool // an open grant needs a verified pin and a durable write
+	local      bool // verify the authority's siblings without demoting it
+	siteProof  bool // independent evidence also needs a member verdict
 }
 
 // Both the recovery poll and checkPrimaryReassert select authority
-// under mu. A group restored in NoPrimary may know only lastPrimary.
+// under mu and fence.mu. A group restored in NoPrimary may know only
+// lastPrimary.
 func (tm *TopologyManager) reassertAuthorityLocked() (target, authority string, named, restoreSeed bool) {
 	switch {
+	case tm.legacyGrantReplacedLocked():
+		// An unconfirmed promotion can name the missing grant's site
+		// without ever making it the recorded writer. Prove that peer
+		// for a lift of the last primary. Never give its replacement
+		// the original pod's authority.
+		return tm.lastPrimarySite, "lastPrimary", false, false
 	case tm.lastFailoverTarget != "":
 		return tm.lastFailoverTarget, "lastFailoverTarget", true, false
 	case tm.autoBootstrapSuppressed && tm.initRestoreSeed != "":
@@ -34,6 +44,26 @@ func (tm *TopologyManager) reassertAuthorityLocked() (target, authority string, 
 	default:
 		return tm.lastPrimarySite, "lastPrimary", false, false
 	}
+}
+
+// This selects a site to prove, never permission to lift. The original
+// pod still needs an authoritative lookup under an evidence demotion,
+// and the last primary must pass the ordinary pinned and GTID checks.
+func (tm *TopologyManager) legacyGrantReplacedLocked() bool {
+	site, primary := tm.lastFailoverTarget, tm.lastPrimarySite
+	if site == "" || primary == "" || primary == site || tm.fence.writer.site != primary ||
+		tm.fence.writer.foreign || !tm.writerDurable() || tm.autoBootstrapSuppressed || !tm.legacyPossibleLocked() ||
+		(tm.lastActiveSite != "" && tm.lastActiveSite != primary) {
+		return false
+	}
+	g := tm.fence.unrecorded[site]
+	if !g.writeAhead || g.taken || g.withdrawal != nil || g.siteWide() || !g.clearsAcknowledged() {
+		return false
+	}
+	s := tm.getSite(site)
+	v := tm.fence.podLookups[podKey{site, g.pod}]
+	return s != nil && s.state == state.StateReadOnly && !s.probeFailed && s.polledPod != "" && s.polledPod != g.pod &&
+		!v.listed && !v.conflict && v.uid == g.sender.uid && !tm.stoppedLocked(site, g.pod)
 }
 
 func (tm *TopologyManager) proofAuthorityLocked() string {
@@ -62,7 +92,11 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 		tm.promotionAwaitingPoll: true,
 	}
 	recovering := tm.fence.intent.recovering && tm.legacyPossibleLocked()
-	if !recovering {
+	// Keep publishing the demotion of an old grant on the candidate
+	// until the final pinned check. Live and unresolved senders below
+	// retain their independent protection.
+	candidate := tm.fence.intent.candidate
+	if !recovering && !(tm.legacyPossibleLocked() && tm.fence.unrecorded[candidate].clearsAcknowledged()) {
 		protected[tm.fence.intent.candidate] = true
 	}
 	if b := tm.fence.reassertBarrier; b != nil {
@@ -74,6 +108,14 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 	work := make(map[string]writerProofWork)
 	for _, e := range tm.possibleWritersLocked(now) {
 		switch e.kind {
+		case grantWait:
+			w := work[e.site]
+			w.site, w.grant, w.publish = e.site, true, true
+			work[e.site] = w
+			continue
+		case grantStorageWait:
+			// The normal writer flush retries this patch every poll.
+			continue
 		case admittedWriter, attemptWriter:
 			protected[e.site] = true
 			continue
@@ -93,6 +135,7 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 		// (#425). Keep its full bound on any independently required
 		// proof. A missing read or listing becomes actionable at the floor.
 		w.publish = w.publish || e.kind != floorWait || !now.Before(e.after)
+		w.siteProof = true
 		w.after = laterClearTime(w.after, e.after)
 		if e.kind == clearWait || e.kind == floorWait {
 			w.clearBound = laterClearTime(w.clearBound, e.after)
@@ -109,7 +152,13 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 	for i := range tm.sites {
 		s := &tm.sites[i]
 		w, ok := work[s.name]
-		if !ok || !w.publish || protected[s.name] {
+		if !ok || !w.publish {
+			continue
+		}
+		if protected[s.name] {
+			if w.grant && s.name == authority {
+				jobs = append(jobs, writerProofWork{site: s.name, grant: true, local: true})
+			}
 			continue
 		}
 		if authority == "" && tm.fence.holds[s.name] == nil {
@@ -121,10 +170,10 @@ func (tm *TopologyManager) proofWorkLocked(now time.Time) []writerProofWork {
 			// Emergency demotions already drive their member verdicts.
 			continue
 		}
-		// Only follow an identified poll with a pin. A flags-only
-		// observation has no pod to verify. Its addressed wait stays
-		// open for a later identifying read or a covering site proof.
-		w.pin = w.pin && s.state == state.StateReadOnly && !s.probeFailed && s.polledPod != "" && !now.Before(w.after)
+		// Only an identified poll can trigger a pin. Grant verification
+		// applies the same rule in its worker and publishes the pinned
+		// read as release evidence, so it needs no second pin here.
+		w.pin = !w.grant && w.pin && s.state == state.StateReadOnly && !s.probeFailed && s.polledPod != "" && !now.Before(w.after)
 		jobs = append(jobs, w)
 	}
 	return jobs
@@ -175,6 +224,9 @@ func (tm *TopologyManager) reconcileProofsLocked(now time.Time) []writerProofWor
 		h.evidence = false
 	}
 	for i, w := range jobs {
+		if w.local {
+			continue
+		}
 		tm.publishProofLocked(w, now)
 		jobs[i].token = tm.fence.holds[w.site].token
 	}
@@ -221,6 +273,11 @@ func (tm *TopologyManager) driveProofs(ctx context.Context) {
 			return nil
 		})
 	}
+	tm.finishWriterProofs(jobs)
+	tm.driveGrantProof(ctx, jobs)
+}
+
+func (tm *TopologyManager) finishWriterProofs(jobs []writerProofWork) {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	tm.fence.mu.Lock()
@@ -230,7 +287,7 @@ func (tm *TopologyManager) driveProofs(ctx context.Context) {
 	}
 	now := tm.clock.Now()
 	for _, w := range tm.reconcileProofsLocked(now) {
-		if now.Before(w.after) || tm.legacyPossibleLocked() {
+		if !w.siteProof || now.Before(w.after) || tm.legacyPossibleLocked() {
 			continue
 		}
 		h := tm.fence.holds[w.site]
@@ -241,7 +298,7 @@ func (tm *TopologyManager) driveProofs(ctx context.Context) {
 		// generation. memberVerdictLocked checks failures, the complete
 		// witness population and the heard and unheard pod bounds.
 		m := &demotionMember{site: w.site, token: h.token, added: h.added}
-		if p := tm.memberVerdictLocked(m, now); p.proven && p.path == "" {
+		if p := tm.memberVerdictLocked(m, now); p.proven && p.path == "" && !w.grant {
 			h.evidence = false
 			if h.owner == "" {
 				tm.endHoldLocked(w.site, "the gate proved the site fenced")

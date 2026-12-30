@@ -39,7 +39,7 @@ func (tm *TopologyManager) legacyPodDeadlineLocked(k podKey, h *fenceHold, after
 }
 
 // legacyPeerCoveredLocked is the per-obligation legacy exit. A caller
-// using it must label the grant. Never turn this into a site proof, mark
+// granting writes must label the grant. Never turn this into a site proof, mark
 // the pod stopped, or settle a floor on this basis. The next decision
 // must check the publication, pod identity, deadline and failures anew.
 func (tm *TopologyManager) legacyPeerCoveredLocked(e writerObligation) bool {
@@ -48,6 +48,16 @@ func (tm *TopologyManager) legacyPeerCoveredLocked(e writerObligation) bool {
 	}
 	k := podKey{e.site, e.pod}
 	v := tm.fence.podLookups[k]
+	if e.kind == grantWait {
+		g := tm.fence.unrecorded[e.site]
+		// A plain SQL SET can outlive both its connection and the
+		// operator. Neither a lease nor NotFound bounds a missing reply.
+		if tm.fence.writer.foreign || !tm.writerDurable() || !g.writeAhead || g.taken || g.withdrawal != nil ||
+			g.siteWide() || !g.clearsAcknowledged() || e.pod != g.pod || v.uid != g.sender.uid ||
+			tm.clock.Since(v.gone) > tm.cfg.PollIntervalDuration() {
+			return false
+		}
+	}
 	h := tm.fence.holds[e.site]
 	if h == nil || !h.evidence || v.uid == "" || v.listed || v.conflict || v.gone.IsZero() || v.token != h.token {
 		return false
@@ -70,10 +80,49 @@ func (tm *TopologyManager) legacyPeerCoveredLocked(e writerObligation) bool {
 	return !v.gone.Before(tm.legacyPodDeadlineLocked(k, h, e.after))
 }
 
+// Only the specific, read-only replacement may use this exception.
+// The gate checks the original pod's UID and all deadlines afresh.
+func (tm *TopologyManager) legacyReplacementLocked(site, pod string) bool {
+	g := tm.fence.unrecorded[site]
+	s := tm.getSite(site)
+	return g.clearsAcknowledged() && pod != "" && pod != g.pod && s != nil && s.polledPod == pod &&
+		!s.probeFailed && !s.lastAnswerWritable && tm.legacyPeerCoveredLocked(tm.grantObligationLocked(site, g.pod, g))
+}
+
+func (tm *TopologyManager) admitLegacyCandidate(site, pod string) error {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	now := tm.clock.Now()
+	if tm.stopped.Load() || !tm.legacyReplacementLocked(site, pod) ||
+		!tm.candidatePodCheckLocked(site, pod, tm.lastPrimarySite, tm.lastPrimaryPod, now, false).legacyGrant {
+		return &OldPrimaryFenceUnprovenError{Reason: "the candidate's earlier write grant is no longer covered", RetryAt: now.Add(tm.cfg.PollIntervalDuration())}
+	}
+	tm.withdrawDemotionLocked(site, "the site is being promoted")
+	tm.endHoldLocked(site, "the site is being promoted")
+	return nil
+}
+
+// An update can roll followers under a labelled-deadline proof. It
+// cannot use that proof to hand off the primary. Called under mu.
+func (tm *TopologyManager) updateGrantRestrictionLocked(active string) (followersOnly, blocked bool) {
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	for _, site := range tm.unrecordedGrantSitesLocked(tm.clock.Now()) {
+		s := tm.getSite(site)
+		if site == active || s == nil || !tm.legacyReplacementLocked(site, s.polledPod) {
+			return false, true
+		}
+		followersOnly = true
+	}
+	return followersOnly, false
+}
+
 // Apply a conditional exception only to a grant that can report it.
 // Anonymous observations, the active tracker, failures, attempts and
 // fresh reports keep their ordinary force.
-func (tm *TopologyManager) legacyReleaseLocked(entries []writerObligation, grant string) ([]writerObligation, []string) {
+func (tm *TopologyManager) legacyReleaseLocked(entries []writerObligation, grant, skip string) ([]writerObligation, []string) {
 	if !tm.legacyPossibleLocked() {
 		return entries, nil
 	}
@@ -81,8 +130,10 @@ func (tm *TopologyManager) legacyReleaseLocked(entries []writerObligation, grant
 	var peers []string
 	for _, e := range entries {
 		switch e.kind {
-		case floorWait, clearWait, sqlWriter:
-			if e.site != grant && tm.legacyPeerCoveredLocked(e) {
+		case floorWait, clearWait, sqlWriter, grantWait:
+			// The current server of a granted site must still participate
+			// in the pinned peer checks, even during a clone.
+			if e.site != grant && (e.kind != grantWait || e.site != skip) && tm.legacyPeerCoveredLocked(e) {
 				peers = append(peers, e.site+"/"+e.pod)
 				continue
 			}

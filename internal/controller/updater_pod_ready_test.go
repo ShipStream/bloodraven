@@ -114,7 +114,7 @@ func TestExecuteTargets_StopsOnRolledFollowerWhosePodIsNotReady(t *testing.T) {
 				standbyPod.breakIt()
 			}
 			return nil
-		}, func(site, _ string) { t.Errorf("authority moved to %s", site) })
+		}, func(site, _ string) error { t.Errorf("authority moved to %s", site); return nil })
 
 	stall := requirePodStall(t, err, "standby", true)
 	if stall.Pod != "mysql-lion-standby-b" || stall.Reason != sidecarCrashLoop || stall.Waited != uc.rolledSiteTimeout {
@@ -160,7 +160,7 @@ func TestExecuteTargets_ProceedsOnceRolledPodIsReady(t *testing.T) {
 				source.restart()
 			}
 			return nil
-		}, func(string, string) { readyAtHandoff = standbyPod.readyReports() })
+		}, func(string, string) error { readyAtHandoff = standbyPod.readyReports(); return nil })
 	if err != nil {
 		t.Fatalf("ExecuteTargets() error = %v", err)
 	}
@@ -197,7 +197,7 @@ func TestExecuteTargets_OldActiveWhosePodIsNotReadyIsNotProcessed(t *testing.T) 
 				activePod.breakIt()
 			}
 			return nil
-		}, func(site, _ string) { promoted = site })
+		}, func(site, _ string) error { promoted = site; return nil })
 
 	requirePodStall(t, err, "primary", true)
 	if !strings.Contains(err.Error(), "wait for old active primary to replicate from standby: site primary was updated") {
@@ -270,7 +270,7 @@ func TestExecuteTargets_RefusesHandoffToUpdatedStandbyWhosePodIsNotReady(t *test
 		[]UpdateTarget{{Name: "standby", Host: "standby-internal", Checker: standby, Promotable: true,
 			ExpectedSource: "primary-internal", PodReady: standbyPod.probe}},
 		func(_ context.Context, name string) error { applied = append(applied, name); return nil },
-		func(site, _ string) { t.Errorf("authority moved to %s", site) })
+		func(site, _ string) error { t.Errorf("authority moved to %s", site); return nil })
 
 	stall := requirePodStall(t, err, "standby", false)
 	if stall.Next != "handing off the active site primary" {
@@ -350,7 +350,7 @@ func TestExecuteTargets_RechecksRolledPodBeforeTheNextStep(t *testing.T) {
 						podA.mu.Unlock()
 					}
 					return nil
-				}, func(site, _ string) { t.Errorf("authority moved to %s", site) })
+				}, func(site, _ string) error { t.Errorf("authority moved to %s", site); return nil })
 
 			stall := requirePodStall(t, err, "a", false)
 			if stall.Next != tc.next || stall.Pod != "mysql-lion-a-1" || stall.Reason != sidecarCrashLoop {

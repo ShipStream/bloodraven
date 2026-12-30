@@ -821,6 +821,9 @@ type TopologyManager struct {
 	// groupUID is the incarnation of the group the last-writer record is
 	// bound to (last_writer.go).
 	groupUID types.UID
+	// Only the uncached API reader can supply a grant proof. Installed
+	// before the manager starts, never replaced by an informer snapshot.
+	listGrantPods func(context.Context) (types.UID, []ListedPod, error)
 
 	// failoverStateWriteMu serializes out-of-band writes so two concurrent
 	// flushes cannot reach the API server out of order. Never held with mu.
@@ -828,6 +831,8 @@ type TopologyManager struct {
 	// writerFlush ends the write of the last-writer record that runs beside
 	// the polls (flushLastWriterSoon); nil when none does.
 	writerFlush atomic.Pointer[context.CancelFunc]
+	// Only one grant proof can use the SQL pools beside a poll.
+	grantChecking atomic.Bool
 	// attemptPodsReads numbers the refreshes of the attempts' pods
 	// (refreshAttemptCandidatePods).
 	attemptPodsReads atomic.Uint64
@@ -1778,9 +1783,15 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 				tm.leaveOperatorFenceHold(source, holdOwnerHandoff)
 			},
 			SourceClearsSettledAt: tm.forwardClearsSettledAt,
-			Granting:              tm.targetPodGate,
-			ObservePromoted:       tm.notePromotionConfirmed,
-			ProbePeer:             tm.probeReleasePeer,
+			Granting: func(ctx context.Context, site string, sess mysql.Session, recheck func(context.Context) error) (*grantDispatch, error) {
+				return tm.targetPodGate(ctx, site, holdOwnerHandoff, sess, recheck)
+			},
+			CheckClear:      tm.checkTargetClear,
+			ObservePromoted: tm.notePromotionConfirmed,
+			ProbePeer:       tm.probeReleasePeer,
+			SettleGrant: func(ctx context.Context, source, site string) {
+				tm.settleReleaseGrant(ctx, source, site, holdOwnerHandoff)
+			},
 			ReleaseCheck: func(source string) ReleaseBlockers {
 				return tm.releaseCheck(source, time.Time{})
 			},
@@ -2123,36 +2134,36 @@ func (tm *TopologyManager) recordFailover(ctx context.Context, now time.Time, ta
 // when it was ignored as an older local sample (or the sequencer is
 // exhausted).
 func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, target, promotionGtid, fencedSource string) int64 {
-	return tm.recordPromotionAt(ctx, now, now, target, promotionGtid, fencedSource)
+	seq, _ := tm.recordPromotionBy(ctx, now, now, target, promotionGtid, fencedSource, "")
+	return seq
 }
 
-// recordPromotionAt is recordPromotion with the record's event time (now)
-// apart from installAt, the time this process installs the promotion's
-// authority: the pending promotion (promotedAt) and its holds start at
-// installAt. They differ only for an emergency promotion an attempt's
-// resolution records after the fact (emergency_attempt.go): its event is
-// the attempt's time, so a repeated commit is the same event, while its
-// observation window starts when it is recorded.
-func (tm *TopologyManager) recordPromotionAt(ctx context.Context, now, installAt time.Time, target, promotionGtid, fencedSource string) int64 {
-	return tm.recordPromotionBy(ctx, now, installAt, target, promotionGtid, fencedSource, "")
-}
-
-// recordPromotionBy is recordPromotionAt for an attempt whose writes went to
-// writerPod, a pod of target that was replaced and excluded since ("": the
-// pod the confirmation read named, or an unknown one).
-func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt time.Time, target, promotionGtid, fencedSource, writerPod string) int64 {
+// recordPromotionBy separates the event time from the time authority is
+// installed when resolving an emergency attempt after the fact. writerPod
+// names a replaced, excluded attempt candidate. proven lists the sites
+// whose grants the emergency fence gate excluded.
+func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt time.Time, target, promotionGtid, fencedSource, writerPod string, proven ...string) (int64, error) {
 	rec := FailoverRecord{LastFailover: now, LastFailoverTarget: target, PromotionGtidExecuted: promotionGtid}
 
 	tm.mu.Lock()
+	// A poll may have changed the tracker since the confirmation. Never
+	// exchange the durable grant for a writer set naming another pod.
+	pod, at := tm.unrecordedGrantOf(target, fencedSource != "")
+	if t := tm.getSite(target); t != nil {
+		// Without this promotion's readback, the tracker may still
+		// name a former primary. Only a current read can disagree.
+		if tm.promotedPodNoted == target && fencedSource != "" && pod != "" && t.writablePod != "" && t.writablePod != pod {
+			observed := t.writablePod
+			tm.mu.Unlock()
+			tm.logger.Error("promotion not recorded: the writable pod disagrees with the write grant", "fg", tm.cfg.Name, "site", target, "pod", pod, "writablePod", observed)
+			return 0, fmt.Errorf("site %q confirmed pod %q but the grant names %q", target, observed, pod)
+		}
+		if tm.promotedPodNoted != target || t.writablePod == "" || (fencedSource != "" && !at.IsZero()) {
+			t.writablePod = pod
+		}
+	}
 	tm.authorityEpoch++
 	tm.authorityChanges++
-	// The pod the answers name for the target: the one this promotion's
-	// confirmation read named, or none (site-scoped) until a poll reads the
-	// target writable. A pod an earlier observation left would be stale: the
-	// target may have been primary before on a pod since replaced (V8).
-	if t := tm.getSite(target); t != nil && tm.promotedPodNoted != target {
-		t.writablePod = ""
-	}
 	tm.promotedPodNoted = ""
 	// The promotion names its target from here; a re-assert's naming ends.
 	tm.reassertNamed = reassertNaming{}
@@ -2179,13 +2190,8 @@ func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt
 	tm.promotionEndedWritePause = fencedSource != ""
 	recorded := pendingPromotionRecord{target: target, at: installAt, fencedSource: fencedSource, writerPod: writerPod}
 	if t := tm.getSite(target); t != nil {
-		pod, at := tm.unrecordedGrantOf(target, fencedSource != "")
-		if t.writablePod == "" {
-			t.writablePod = pod
-		}
-		// "": the pod could not be named before the clears, and the
-		// confirmation, on the same session, named it.
-		if recorded.targetPod = t.writablePod; pod == t.writablePod || pod == "" {
+		recorded.targetPod = t.writablePod
+		if pod == recorded.targetPod {
 			recorded.grantedAt = at
 		}
 	}
@@ -2242,9 +2248,8 @@ func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt
 	tm.lastRecordedPromotion = recorded
 	tm.notePromotedPrimaryLocked(recorded, false)
 	tm.mu.Unlock()
-	if fencedSource == "" {
-		// Every other site was proven fenced for it (possibleOldPrimaries).
-		tm.forgetOtherUnrecordedGrants(target)
+	if accepted && len(proven) > 0 {
+		tm.forgetOtherUnrecordedGrants(target, proven...)
 	}
 	// A promotion recorded on a retired manager (an ordered update's
 	// handoff that outlived a spec edit) is pending on the manager that
@@ -2272,7 +2277,7 @@ func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt
 		tm.logger.Warn("ignored out-of-order local failover record",
 			"target", target, "lastFailover", now,
 			"currentTarget", currentTarget, "currentLastFailover", currentFailover)
-		return 0
+		return 0, nil
 	}
 	if exhausted {
 		tm.logger.Error("failover sequence exhausted; the failover record is left unnumbered",
@@ -2280,7 +2285,7 @@ func (tm *TopologyManager) recordPromotionBy(ctx context.Context, now, installAt
 	}
 
 	tm.flushFailoverState(ctx, true)
-	return rec.Sequence
+	return rec.Sequence, nil
 }
 
 // pendingPromotionRecord is the pending promotion a recorded promotion
@@ -4708,8 +4713,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			selfPod = candidate.writablePod
 		}
 		tm.mu.RUnlock()
+		var grant fenceProof
 		if tm.fenceGateEnabled() {
-			if wait, retryAt, _ := tm.candidatePodsWait(candidate.name, selfPod, selfWritable); wait {
+			if wait, retryAt, _ := tm.candidatePodsWait(candidate.name, selfPod, selfWritable, &grant); wait {
 				tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, retryAt)
 				return
 			}
@@ -4761,7 +4767,16 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 
 		// Withdraw any lingering demotion targeting the candidate before
 		// granting it writes so its sidecar does not immediately re-fence.
-		tm.withdrawDemotion(candidate.name, "the site is being promoted")
+		var refreshCandidate func()
+		var admitCandidate func(string) error
+		if grant.members[candidate.name].path == legacyPathDeadline {
+			refreshCandidate = func() { tm.lookupGoneWitnessPods(ctx) }
+			admitCandidate = func(pod string) error {
+				return tm.admitLegacyCandidate(candidate.name, pod)
+			}
+		} else {
+			tm.withdrawDemotion(candidate.name, "the site is being promoted")
+		}
 
 		olds := make([]OldPrimary, 0, len(members))
 		for _, name := range members {
@@ -4769,7 +4784,6 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				olds = append(olds, OldPrimary{Site: name, Checker: site.mysql, Gone: gone[name]})
 			}
 		}
-		var grant fenceProof
 		var publish func()
 		// candidateWritable: the promotion found the candidate writable
 		// already (a split-brain winner): it grants no writes, and is no
@@ -4792,7 +4806,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				AllowDivergentOldPrimary: splitBrainWinner,
 				PublishDemotion:          publish,
 				OldPrimaryFenceGate:      tm.fenceGateFor(candidate.name, &grant, selfWritable),
-				CandidatePodGate:         tm.candidatePodGateFor(candidate.name, selfWritable),
+				CandidatePodGate:         tm.candidatePodGateFor(candidate.name, selfWritable, &grant),
+				refreshCandidate:         refreshCandidate,
+				admitCandidate:           admitCandidate,
 				CandidatePod:             selfPod,
 				OnlyPod:                  onlyPod,
 				ObserveOldPrimary: func(site string, probe mysql.IdentityProbe, start, end time.Time) {
@@ -6131,15 +6147,19 @@ func (tm *TopologyManager) checkUpdate(ctx context.Context) bool {
 // superseded by the fenced source, with DNS pointed back at it. The first
 // poll after the handoff therefore takes a source it cannot read as read
 // only (handoffFencedSource); one that answers keeps its answer.
-func (tm *TopologyManager) recordHandoffPromotion(ctx context.Context, source, target, promotionGTID string) {
+func (tm *TopologyManager) recordHandoffPromotion(ctx context.Context, source, target, promotionGTID string) error {
 	targetSite := tm.getSite(target)
-	tm.recordPromotion(ctx, tm.clock.Now(), target, promotionGTID, source)
+	now := tm.clock.Now()
+	if _, err := tm.recordPromotionBy(ctx, now, now, target, promotionGTID, source, ""); err != nil {
+		return err
+	}
 	metrics.FailoversTotal.WithLabelValues(target).Inc()
 	if targetSite != nil {
 		if dnsErr := tm.applyDNS(ctx, target, targetSite.lbIP); dnsErr != nil {
 			tm.logger.Error("ordered update: DNS flip failed after handoff", "site", target, "error", dnsErr)
 		}
 	}
+	return nil
 }
 
 // Avoid the pod lookups and deployment reservation on every poll of a
@@ -6168,6 +6188,16 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 
 	tm.mu.Lock()
 	activeName := tm.activeSiteLocked()
+	followersOnly := false
+	if activeName != "" && len(tm.specDriftSites) > 0 {
+		var blocked bool
+		followersOnly, blocked = tm.updateGrantRestrictionLocked(activeName)
+		if blocked {
+			tm.blockedByGrantLocked()
+			tm.mu.Unlock()
+			return false
+		}
+	}
 	initRestoreUnfinished := tm.autoBootstrapSuppressed
 	updateAuthorityEpoch := tm.authorityEpoch
 	driftSites := append([]string(nil), tm.specDriftSites...)
@@ -6204,7 +6234,13 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	}
 	drifted := make(map[string]bool, len(driftSites))
 	for _, name := range driftSites {
+		if followersOnly && name == activeName {
+			continue // leave primary drift queued until the grant settles
+		}
 		drifted[name] = true
+	}
+	if len(drifted) == 0 {
+		return false
 	}
 	activeSite := tm.getSite(activeName)
 	active := UpdateTarget{
@@ -6368,8 +6404,13 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			tm.deploymentUpdateRunning = false
 			tm.mu.Unlock()
 		}()
-		processed, err := tm.updater.ExecuteTargets(ctx, active, followers, applyUpdate, func(target, promotionGTID string) {
-			tm.recordHandoffPromotion(ctx, activeName, target, promotionGTID)
+		// A grant that reopened while lease admission waited can also
+		// restrict the final claim to follower changes.
+		if tm.pendingGrantSite("") != "" {
+			active.Drifted = false
+		}
+		processed, err := tm.updater.ExecuteTargets(ctx, active, followers, applyUpdate, func(target, promotionGTID string) error {
+			return tm.recordHandoffPromotion(ctx, activeName, target, promotionGTID)
 		})
 		var keyringHeld *KeyringRollHeldError
 		var cloneHeld *CloneRecipientHeldError
@@ -7005,7 +7046,11 @@ func (tm *TopologyManager) retryFreshDeployBootstrap(ctx context.Context, action
 // every post-failover write. A site with user schemas (or a non-empty GTID
 // set when the schema check is unavailable) is never part of a fresh deploy.
 func (tm *TopologyManager) isFreshDeploy(ctx context.Context) bool {
-
+	// A handoff can reset the only channel on a schema-empty group.
+	// A possible writer on the lost endpoint is history in its own right.
+	if tm.pendingGrantSite("") != "" {
+		return false
+	}
 	for i := range tm.sites {
 		if st := tm.sites[i].state; st != state.StateWritable && st != state.StateReadOnly {
 			return false
@@ -7471,6 +7516,8 @@ func (tm *TopologyManager) liftSeed(ctx context.Context, seed *siteTracker) (pod
 		if !only {
 			return failed("could not make the seed writable", fmt.Errorf("pods %s of the site answer writable", strings.Join(writable, ", ")))
 		}
+	}
+	if id.identified || tm.pendingGrantSite("") != "" {
 		if err := tm.writerAdmits(ctx, seed.name, pod); err != nil {
 			return failed("could not make the seed writable", err)
 		}
@@ -8344,7 +8391,13 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		tm.mu.RUnlock()
 		return false
 	}
+	tm.fence.mu.Lock()
 	target, authority, named, restoreSeed := tm.reassertAuthorityLocked()
+	var replaced *grantSender
+	if authority == "lastPrimary" && tm.lastFailoverTarget != "" {
+		replaced = tm.fence.unrecorded[tm.lastFailoverTarget].sender
+	}
+	tm.fence.mu.Unlock()
 	restoring := tm.autoBootstrapSuppressed
 	promotedSite := tm.promotedSite
 	lastReassert := tm.lastReassert
@@ -8457,7 +8510,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 
 	// Stop any further naming of a peer before sampling the deadlines.
 	// A deferred attempt consumes neither a pinned session nor a retry.
-	barrier := tm.beginReassertBarrier(target)
+	barrier := tm.beginReassertBarrier(target, replaced)
 	if barrier == nil {
 		return false
 	}
@@ -8840,7 +8893,16 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	if confirmed.identified {
 		tm.notePromotedPod(target, confirmed.probe, true, confirmStart, tm.clock.Now())
 	}
-	tm.forgetOtherUnrecordedGrants(target)
+	var proven []string
+	for _, peer := range peers {
+		// A labelled deadline only authorizes this lift. Reading the
+		// replacement did not prove that the original grant ended.
+		if slices.ContainsFunc(b.legacyPeers, func(key string) bool { return strings.HasPrefix(key, peer.site+"/") }) {
+			continue
+		}
+		proven = append(proven, peer.site)
+	}
+	tm.forgetOtherUnrecordedGrants(target, proven...)
 	tm.mu.Lock()
 	tm.reassertConfirmed = target
 	tm.mu.Unlock()

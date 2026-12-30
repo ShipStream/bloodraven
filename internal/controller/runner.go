@@ -220,9 +220,11 @@ type TopologyManagerRunner struct {
 	// planned is the process's planned-failover topology facade, built on
 	// first use (see PlannedTopology). Guarded by mu.
 	planned *runnerPlannedTopology
-	// apiReader is the uncached reader the Dragonfly managers use for the
-	// group's authoritative state (see DragonflyManager.SetAuthorityReader).
+	// apiReader supplies authoritative group state and grant pod lists.
 	apiReader client.Reader
+	// Only the runner's serial sync loop owns these retries. A failed
+	// writer read leaves no manager to run the group's normal polls.
+	writerRetries map[types.NamespacedName]time.Duration
 
 	// reservationMu guards rotationReservations, each group's admitted but
 	// not yet finished keyring rotations, and orders them against manager
@@ -523,8 +525,8 @@ func (r *TopologyManagerRunner) SetCloneTimeout(nn types.NamespacedName, d time.
 	return true
 }
 
-// SetAPIReader sets the uncached reader the runner's Dragonfly managers read
-// the group through once they hold its gate. Call before Start.
+// SetAPIReader sets the uncached reader for Dragonfly and write grant
+// recovery. Call before Start.
 func (r *TopologyManagerRunner) SetAPIReader(reader client.Reader) {
 	r.apiReader = reader
 }
@@ -606,6 +608,10 @@ func (r *TopologyManagerRunner) Start(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
+		var retry <-chan time.Time
+		if len(r.writerRetries) != 0 {
+			retry = time.After(slices.Min(slices.Collect(maps.Values(r.writerRetries))))
+		}
 		select {
 		case <-ctx.Done():
 			r.stopAll()
@@ -614,6 +620,10 @@ func (r *TopologyManagerRunner) Start(ctx context.Context) error {
 			}
 			r.logger.Info("topology manager runner stopped")
 			return nil
+		case <-retry:
+			if err := r.syncGroups(ctx, true); err != nil {
+				r.logger.Error("retrying topology manager hydration failed", "error", err)
+			}
 		case <-ticker.C:
 			if err := r.sync(ctx); err != nil {
 				r.logger.Error("sync failed", "error", err)
@@ -704,17 +714,27 @@ func writeSecretDataHash(h interface{ Write([]byte) (int, error) }, data map[str
 // sync lists all MysqlFailoverGroup resources and ensures a topology manager
 // is running for each one. Stale managers are stopped.
 func (r *TopologyManagerRunner) sync(ctx context.Context) error {
+	return r.syncGroups(ctx, false)
+}
+
+var errWriterHydration = errors.New("cannot hydrate the writer record and planned-failover claim without an uncached group read")
+
+func (r *TopologyManagerRunner) syncGroups(ctx context.Context, retryOnly bool) error {
 	var groups v1beta1.MysqlFailoverGroupList
 	if err := r.client.List(ctx, &groups); err != nil {
 		return fmt.Errorf("list MysqlFailoverGroups: %w", err)
 	}
 
 	seen := make(map[types.NamespacedName]struct{})
+	retries := make(map[types.NamespacedName]time.Duration)
 
 	for i := range groups.Items {
 		fg := &groups.Items[i]
 		nn := FailoverGroupNamespacedName(fg)
 		seen[nn] = struct{}{}
+		if retryOnly && r.writerRetries[nn] == 0 {
+			continue
+		}
 		if msg := terminalMarkerVersionProblem(fg); msg != "" {
 			r.SetGroupRefusal(fg, terminalMarkerRefusalKey, v1beta1.ReasonMetadataVersionUnsupported, msg)
 		} else {
@@ -785,6 +805,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			view := fg.DeepCopy()
 			if r.apiReader != nil {
 				if err := r.apiReader.Get(ctx, nn, view); err != nil {
+					if rehydrate {
+						retries[nn] = cfg.PollIntervalDuration()
+					}
 					r.logger.Warn("could not check primary observation hold", "fg", nn.String(), "error", err)
 					continue
 				}
@@ -866,6 +889,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			prev = existing
 		}
 		if err := r.startManager(ctx, fg, cfg, prev); err != nil {
+			if errors.Is(err, errWriterHydration) {
+				retries[nn] = cfg.PollIntervalDuration()
+			}
 			r.logger.Error("failed to start topology manager", "fg", nn, "error", err)
 			r.noteStartFailure(fg, nn, err, ok)
 			continue
@@ -891,6 +917,7 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 		}
 	}
 
+	r.writerRetries = retries
 	// Stop managers for deleted CRs.
 	var stopping []*managedTopology
 	r.reservationMu.Lock()
@@ -1435,6 +1462,18 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 	// error fails the start, as initRestoreProtection's does.
 	viewSlot := r.Slot(nn)
 	viewSlotGen := viewSlot.generation()
+	// A failed start can leave a retired predecessor. In either case
+	// observe a foreign refusal before the GET, then check again under
+	// that manager's fence lock when taking its local evidence.
+	carryFrom := prev
+	if carryFrom == nil {
+		r.mu.RLock()
+		if old := r.retiredTopologyState[nn]; old != nil && sameIncarnation(old.uid, fg.UID) {
+			carryFrom = old
+		}
+		r.mu.RUnlock()
+	}
+	foreign := carryFrom != nil && carryFrom.tm != nil && carryFrom.tm.foreignWriter()
 	plannedView, err := r.plannedFailoverView(ctx, fg, prev)
 	if err != nil {
 		for _, c := range siteMySQL {
@@ -1460,28 +1499,20 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 	}
 
 	if plannedView == nil {
-		// sync verified the predecessor before retiring it. Retain its
-		// hold across a failed second read without arming from the cache.
-		if prev != nil && prev.tm != nil && sameIncarnation(prev.uid, fg.UID) {
-			prev.tm.mu.RLock()
-			tm.awaitingPrimaryObservation = prev.tm.awaitingPrimaryObservation
-			prev.tm.mu.RUnlock()
-		} else {
-			tm.awaitingPrimaryObservation = true
+		// Only a warm, non-foreign handover can reach this branch.
+		prev.tm.mu.RLock()
+		tm.awaitingPrimaryObservation = prev.tm.awaitingPrimaryObservation
+		prev.tm.mu.RUnlock()
+		uid := fg.UID
+		tm.clearPrimaryObservation = func(ctx context.Context, observed bool) (bool, error) {
+			return r.clearPrimaryObservation(ctx, nn, uid, observed)
 		}
 	} else if !sameIncarnation(fg.UID, plannedView.UID) {
 		for _, c := range siteMySQL {
 			c.Close()
 		}
 		return fmt.Errorf("group %s was recreated during manager start", nn)
-	}
-	observationView := plannedView
-	if observationView == nil {
-		uid := fg.UID
-		tm.clearPrimaryObservation = func(ctx context.Context, observed bool) (bool, error) {
-			return r.clearPrimaryObservation(ctx, nn, uid, observed)
-		}
-	} else if err := r.BindPrimaryObservation(ctx, tm, observationView); err != nil {
+	} else if err := r.BindPrimaryObservation(ctx, tm, plannedView); err != nil {
 		for _, c := range siteMySQL {
 			c.Close()
 		}
@@ -1499,8 +1530,17 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 	// over its fence gate: the coverage start, every contact, pod and
 	// failure, and a publication in progress. Without it, every spec edit
 	// would start a cold gate (plans/final.md §4.3h).
+	foreignRead := foreign && plannedView != nil && r.apiReader != nil
 	if prev != nil && prev.tm != nil && sameIncarnation(prev.uid, fg.UID) {
-		tm.inheritFenceGate(prev.tm)
+		if !tm.inheritFenceGateFrom(prev.tm, foreignRead) {
+			for _, c := range siteMySQL {
+				c.Close()
+			}
+			return errWriterHydration
+		}
+		if plannedView == nil {
+			tm.carryNamedActiveSite(prev.tm)
+		}
 	}
 	// Preserve NotFound details for the gate's UID check.
 	if r.clientset != nil {
@@ -1512,12 +1552,6 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 			}
 			return current.UID, false, nil
 		}
-	}
-	if plannedView == nil && prev != nil {
-		// The uncached read failed, so nothing re-derived the planned
-		// naming; the predecessor's live naming (a source a run left
-		// fenced, not yet re-asserted) carries over instead (K024).
-		tm.carryNamedActiveSite(prev.tm)
 	}
 	for _, site := range fg.Status.Sites {
 		if site.SourceConvergenceState != "" || site.SourceHost != "" {
@@ -1577,14 +1611,6 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 	// announced, so they are announced once. A replacement that starts on
 	// a later pass (its first start failed) takes them from the retired
 	// manager of the same incarnation.
-	carryFrom := prev
-	if carryFrom == nil {
-		r.mu.RLock()
-		if old := r.retiredTopologyState[nn]; old != nil && sameIncarnation(old.uid, fg.UID) {
-			carryFrom = old
-		}
-		r.mu.RUnlock()
-	}
 	var ownLossAnnounced map[string]ownLossAnnouncement
 	var eventAnnouncedSeq uint64
 	if carryFrom != nil {
@@ -1601,7 +1627,12 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 			if prev == nil {
 				// The retired manager's writer set and release evidence.
 				// With prev the fence gate already brought them over.
-				tm.carryLastWriter(carryFrom.tm)
+				if !tm.carryLastWriterFrom(carryFrom.tm, foreignRead) {
+					for _, c := range siteMySQL {
+						c.Close()
+					}
+					return errWriterHydration
+				}
 			}
 		}
 	}
@@ -1949,6 +1980,24 @@ func (r *TopologyManagerRunner) restoreFailoverStateFrom(ctx context.Context, tm
 	// outlives its group never writes its record to a group created again
 	// under the name.
 	tm.SetFailoverStateRecorder(NewAnnotationFailoverStateRecorderFor(r.client, reader, nn, fg.UID, tm.clock))
+	if direct := r.apiReader; direct != nil {
+		tm.listGrantPods = func(ctx context.Context) (types.UID, []ListedPod, error) {
+			var group v1beta1.MysqlFailoverGroup
+			if err := direct.Get(ctx, nn, &group); err != nil {
+				return "", nil, err
+			}
+			pods, err := groupPods(ctx, direct, &group)
+			if err != nil {
+				return "", nil, err
+			}
+			list := make([]ListedPod, 0, len(pods))
+			for i := range pods {
+				p := &pods[i]
+				list = append(list, ListedPod{Site: p.Labels[v1beta1.SiteLabel], Name: p.Name})
+			}
+			return group.UID, list, nil
+		}
+	}
 	tm.SetFailoverSequencer(r.failoverSequencerFor(nn, fg.UID))
 	view, watermarkErr := fg, error(nil)
 	if r.client != nil {
@@ -2043,15 +2092,21 @@ func resolvePromotionWatermark(ctx context.Context, reader client.Reader, store 
 
 // failoverRestoreSource is the object the failover record is restored
 // from: the start's uncached read when it has one of the same CR
-// incarnation, else the cached fg. The cache can be a write behind at a
-// leader change, and the restored record and the sequence floor must
-// include a record already committed, or the first promotion is numbered
-// at or below it.
+// incarnation, else cached status without any writer record. The cache
+// can be a write behind at a leader change. The restored record and
+// the sequence floor must include a record already committed, or the
+// first promotion is numbered at or below it.
 func failoverRestoreSource(fg, view *v1beta1.MysqlFailoverGroup) *v1beta1.MysqlFailoverGroup {
-	if view == nil || view == fg || view.UID != fg.UID {
-		return fg
+	if view != nil && view != fg && view.UID == fg.UID {
+		return view
 	}
-	return view
+	// A retry can have removed a receipt since the informer observed it.
+	// The local predecessor hands over its own writer set under the lock.
+	if fg.Annotations[v1beta1.LastWriterAnnotation] != "" {
+		fg = fg.DeepCopy()
+		delete(fg.Annotations, v1beta1.LastWriterAnnotation)
+	}
+	return fg
 }
 
 // restoreFailoverRecordFrom is the manager-side part of restoreFailoverState:

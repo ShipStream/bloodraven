@@ -44,6 +44,7 @@ type writerRig struct {
 	lost     bool // writes are stored, and their answers lost
 	cooldown time.Duration
 	store    *attemptMemStore
+	updater  bool
 	dc1, dc2 *mockMySQL
 	sites    []mysql.Checker
 	// pod is the pod dc2's sidecar speaks for, and op the running operator.
@@ -121,8 +122,13 @@ func (r *writerRig) start(warm bool) *testHarness {
 		FailureThreshold: 3, RecoveryThreshold: 2, SidecarFence: gateTiming, FailoverCooldown: int64(r.cooldown),
 	}
 	h := &testHarness{dc1MySQL: r.dc1, dc2MySQL: r.dc2, tainter: newMockTainter(), hub: platform.NewHub(logger), dns: &mockDNS{}, logger: logger, clock: r.clk}
-	h.tm = controller.NewTopologyManagerWithClock(cfg, r.sites, controller.NewFailoverControllerWithClock(logger, r.clk),
-		nil, nil, controller.BootstrapConfig{}, h.tainter, h.hub, h.dns, logger, r.clk)
+	fc := controller.NewFailoverControllerWithClock(logger, r.clk)
+	var uc *controller.UpdateController
+	if r.updater {
+		uc = controller.NewUpdateControllerWithClock(fc, logger, r.clk)
+	}
+	h.tm = controller.NewTopologyManagerWithClock(cfg, r.sites, fc,
+		uc, nil, controller.BootstrapConfig{}, h.tainter, h.hub, h.dns, logger, r.clk)
 	if warm {
 		h.tm.SetFenceGateCoverageForTest(r.clk.Now().Add(-time.Hour))
 	}
@@ -728,5 +734,86 @@ func TestLastWriter_SlowStoreHoldsNoPollBack(t *testing.T) {
 	}
 	if n := slow.calls.Load(); n != 1 {
 		t.Errorf("%d writes were started beside each other, want 1", n)
+	}
+}
+
+// The API goes away as soon as dc2-a becomes writable. A new process
+// reaches only dc2-b, which has all the same transactions and is fenced.
+func TestLastWriter_HandoffGrantSurvivesARestart(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		warm, end, admin bool
+	}{
+		{name: "cold with witness"},
+		{name: "warm with witness", warm: true},
+		{name: "warm with positive end", warm: true, end: true},
+		{name: "administrator confirms end", warm: true, admin: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newConfirmRig(t)
+			r.cooldown = 0
+			r.updater = true
+			r.dc2.replicaStatus = &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: defaultTwoSiteConfig()[0].Host}
+			r.dc2.onUnfence = func() { r.deny(true) }
+			r.start(true)
+			r.op.pollN(3)
+			u, err := r.op.tm.PrepareRealOrderedUpdateForSim()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop := errors.New("stop before rolling the old primary")
+			err = u.Run(t.Context(), func(context.Context, string) error { return stop }, nil)
+			if !r.dc2Writable() || !r.dc1.isReadOnly() || !errors.Is(err, stop) {
+				t.Fatalf("setup: handoff failed %v, statements %v", err, r.dc2.statements())
+			}
+			// Status after the crash cannot come from the predecessor's
+			// in-memory record either. Only the API snapshot survives.
+			snapshot := r.object()
+			if rec, _ := controller.FailoverRecordFromAnnotations(snapshot.Annotations); !rec.IsZero() {
+				t.Fatal("setup: the promotion record landed")
+			}
+			r.op.tm.Stop()
+			old := r.dc2
+			r.dc2 = &mockMySQL{readOnly: true, superReadOnly: true, hostname: "mysql-dc2-b", gtidExecuted: writerGTID}
+			r.sites[1], r.pod = r.dc2, r.dc2.hostname
+			r.deny(false)
+			r.client = fake.NewClientBuilder().WithScheme(r.client.Scheme()).WithObjects(snapshot).Build()
+			r.start(tc.warm)
+			start := r.clk.Now()
+			for r.clk.Now().Sub(start) < gateTiming.LeaseTimeout+gateTiming.FenceBudget() {
+				r.tick()
+				if !r.dc1.isReadOnly() || r.dc2Writable() || old.isReadOnly() ||
+					slices.Contains(r.dc1.statements(), "SetReadOnly:off") || slices.Contains(r.dc2.statements(), "SetReadOnly:off") {
+					t.Fatalf("dc2-a isolated and writable, dc1 %v, dc2-b %v at %s, record %q", r.dc1.statements(), r.dc2.statements(), r.clk.Now().Sub(start), snapshot.Annotations[v1beta1.LastWriterAnnotation])
+				}
+			}
+			switch {
+			case tc.admin:
+				old.setError(errDown)
+				r.annotate(r.value("mysql-dc2-a"))
+				r.sync()
+				r.clk.Advance(2 * time.Minute)
+				r.sync()
+				if r.requested() || r.count(v1beta1.EventPodConfirmedGone) != 1 || len(controller.LastWriterGrants(r.object())) != 0 {
+					t.Fatalf("confirmation did not retire the grant in its own write: %v, events %v", r.object().Annotations, r.events)
+				}
+			case tc.end:
+				old.setError(errDown)
+				r.ends("mysql-dc2-a")
+			default:
+				old.setRO(true, true) // its lease ran out while cut off
+				r.witness = true
+			}
+			for i := 0; i < 60 && r.dc1.isReadOnly() && !r.dc2Writable(); i++ {
+				r.tick()
+			}
+			if r.dc1.isReadOnly() == r.dc2.isReadOnly() {
+				t.Fatal("expected exactly one reachable writer after exclusion")
+			}
+			r.tick()
+			if raw := r.object().Annotations[v1beta1.LastWriterAnnotation]; strings.Contains(raw, `"grants"`) {
+				t.Fatalf("grant not retired: %s", raw)
+			}
+		})
 	}
 }

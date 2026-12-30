@@ -217,7 +217,14 @@ func TestCouncil5AdmissionWithdrawsDemotion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = sess.Close() }()
-	undo, err := tm.targetPodGate(ctx, "dc2", sess)
+	if _, err := tm.targetPodGate(ctx, "dc2", holdOwnerHandoff, sess, nil); err == nil {
+		t.Fatal("admitted beside a sibling's standing writable observation")
+	}
+	// Discharge the positive read. The sibling still has a pending
+	// answer, so withdrawal must start a fresh proof publication.
+	tm.observeSQL("dc2", mysql.IdentityProbe{Hostname: "mysql-dc2-old", ReadOnly: true, SuperReadOnly: true}, clk.Now(), clk.Now())
+	tm.noteClearPodLocked("dc2", "mysql-dc2-old", clk.Now().Add(time.Minute))
+	dispatch, err := tm.targetPodGate(ctx, "dc2", holdOwnerHandoff, sess, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +235,7 @@ func TestCouncil5AdmissionWithdrawsDemotion(t *testing.T) {
 		}
 	}
 	clk.Advance(time.Second)
-	undo()
+	dispatch.withdraw()
 	pollN(tm, 1)
 	if fresh, ok := tm.SidecarActiveSite(nil).DemotionOf("dc2"); !ok || fresh == tok {
 		t.Fatal("withdrawal needs fresh proof")

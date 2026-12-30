@@ -448,7 +448,18 @@ fi
 # reads them (JSON; a pod "" is one the operator could not identify).
 FG_WRITER=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.metadata.annotations.bloodraven\.shipstream\.io/last-writer}' 2>/dev/null || true)
 if [[ -n "$FG_WRITER" ]]; then
-    echo "Pods that may hold its writes (annotation last-writer; 'ended' ones no longer do): $FG_WRITER"
+    if command -v jq >/dev/null 2>&1 && jq -e '.v == 1' <<<"$FG_WRITER" >/dev/null 2>&1; then
+        echo "Pods that may hold its writes (annotation last-writer; 'ended' ones no longer do): $(jq -c 'del(.grants)' <<<"$FG_WRITER")"
+        if jq -e '(.grants | length) > 0' <<<"$FG_WRITER" >/dev/null 2>&1; then
+            echo "Unrecorded write grants (a blank pod means its identity is unknown)"
+            jq -c '.grants[]' <<<"$FG_WRITER"
+        fi
+    else
+        echo "Last-writer annotation: $FG_WRITER"
+        if [[ "$FG_WRITER" == *'"grants"'* ]]; then
+            echo "Unrecorded write grants appear under grants above. Check every site before a downgrade."
+        fi
+    fi
     echo "  Another pod of that site gets writes only once every one of them has ended or is out of its lease. Never edit the annotation."
 fi
 FG_TIMING=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.fenceGate.sidecarTiming.leaseTimeout}{"|"}{.status.fenceGate.sidecarTiming.peerCheckInterval}{"|"}{.status.fenceGate.sidecarTiming.peers}{"|"}{.status.fenceGate.sidecarTiming.witnessSites[*]}{"|"}{.status.fenceGate.sidecarTiming.legacyPossible}{"|"}{.status.fenceGate.sidecarTiming.settledSpecHash}{"|"}{.status.fenceGate.sidecarTiming.updatedAt}' 2>/dev/null || true)

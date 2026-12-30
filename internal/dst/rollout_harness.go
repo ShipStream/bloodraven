@@ -356,6 +356,24 @@ func (s *rolloutSim) group(g *rolloutGroupSim) *v1beta1.MysqlFailoverGroup {
 // The operator process
 // ---------------------------------------------------------------------------
 
+// A group pass joins the ordered updater before stepping the fleet
+// clock. A handoff retry after a crash at the grant patch can find a
+// lagging candidate. Spend its catch-up wait here, as the emergency
+// catch-up wait does, or the updater and its caller wait for each other.
+type rolloutHandoffClock struct{ *clock.FakeClock }
+
+func (c rolloutHandoffClock) NewTimer(d time.Duration) clock.Timer {
+	timer := c.FakeClock.NewTimer(d)
+	c.Advance(d)
+	return timer
+}
+
+// The API write countdown must include the grant and its withdrawal in
+// program order. No writer may outlive the simulated process that sent it.
+type rolloutWriter struct{ controller.LastWriterRecorder }
+
+func (rolloutWriter) SynchronousLastWriterWrites() bool { return true }
+
 // startProcess starts an operator process over the API objects and the
 // sites as they are: a new reconciler, runner, pacer and topology managers.
 // Nothing of the previous process is carried over.
@@ -403,7 +421,7 @@ func (s *rolloutSim) startProcess() {
 		uc := controller.NewUpdateController(fc, s.logger)
 		// Compare the gate's answer deadlines with the same clock that
 		// set them. Pod readiness waits still use short real timers.
-		uc.SetHandoffOptionsForSim(controller.HandoffOptions{Clock: s.clk})
+		uc.SetHandoffOptionsForSim(controller.HandoffOptions{Clock: rolloutHandoffClock{s.clk}})
 		uc.SetTickIntervalForTest(time.Millisecond)
 		uc.SetRolledSiteTimeoutForTest(3 * time.Millisecond)
 		tm := controller.NewTopologyManagerWithClock(g.cfg, checkers, fc, uc, controller.NewBootstrapController(s.logger),
@@ -423,7 +441,8 @@ func (s *rolloutSim) startProcess() {
 		fg := s.group(g)
 		// As the runner's startManager: the failover record and the observed
 		// authority come back from the group's status and annotations.
-		tm.RestoreFailoverStateForSim(fg, controller.NewAnnotationFailoverStateRecorderWithClock(s.api, s.api, g.key, s.clk))
+		writer := controller.NewAnnotationFailoverStateRecorderWithClock(s.api, s.api, g.key, s.clk)
+		tm.RestoreFailoverStateForSim(fg, rolloutWriter{writer.(controller.LastWriterRecorder)})
 		tm.SetAppliedGeneration(fg.Generation)
 		tm.PodReady = func(_ context.Context, site string) (controller.PodReadiness, error) { return s.probePod(g, site) }
 		tm.StatusCallback = func(snap controller.TopologySnapshot) {

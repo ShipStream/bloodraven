@@ -100,7 +100,7 @@ func TestExecuteTargets_BrokenLauncherStopsAtTheFirstFollower(t *testing.T) {
 		}
 		return nil
 	}
-	moved := func(site, _ string) { t.Errorf("authority moved to %s", site) }
+	moved := func(site, _ string) error { t.Errorf("authority moved to %s", site); return nil }
 
 	a, f := targets()
 	processed, err := uc.ExecuteTargets(context.Background(), a, f, apply, moved)

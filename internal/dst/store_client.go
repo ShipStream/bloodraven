@@ -31,7 +31,7 @@ type storeClient struct {
 	// rejects metadata patches of the record independently of /status.
 	denied func() bool
 
-	// delivered is the raw body of every patch the server committed, in
+	// delivered is the raw body of every committed failover event patch, in
 	// order: OpOOBLateWrite re-delivers an older one late, preconditions
 	// and all, as a request the server receives after newer writes (K037).
 	delivered [][]byte
@@ -112,7 +112,11 @@ func (c *storeClient) Patch(_ context.Context, obj client.Object, patch client.P
 	}
 	s.patchAnnotationsLocked("failoverRecord", kv)
 	s.logLocked("recorderPatch", "committed")
-	c.delivered = append(c.delivered, data)
+	// The write-ahead patch can immediately precede a promotion. It
+	// carries no failover event to replay against the newer one.
+	if _, event := mp.Metadata.Annotations[v1beta1.LastFailoverAnnotation]; event {
+		c.delivered = append(c.delivered, data)
+	}
 	s.obj.DeepCopyInto(obj.(*v1beta1.MysqlFailoverGroup))
 	return nil
 }

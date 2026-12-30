@@ -54,7 +54,7 @@ func TestAdmissionWithoutIdentityOrHold(t *testing.T) {
 	if tm.heldSite("dc2") {
 		t.Fatal("setup: unexpected existing hold")
 	}
-	undo, err := tm.targetPodGate(ctx, "dc2", unidentifiableGrantSession{sess})
+	dispatch, err := tm.targetPodGate(ctx, "dc2", holdOwnerHandoff, unidentifiableGrantSession{sess}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestAdmissionWithoutIdentityOrHold(t *testing.T) {
 	if tm.heldSite("dc2") {
 		t.Fatal("demoted an admitted target")
 	}
-	undo()
+	dispatch.withdraw()
 	if !tm.heldSite("dc2") {
 		t.Fatal("withdrawal did not restore proof work")
 	}
