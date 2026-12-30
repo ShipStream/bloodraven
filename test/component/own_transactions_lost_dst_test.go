@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/controller"
 )
 
 // Pins of what the planned DST sweep found around a site that lost its own
@@ -86,6 +87,8 @@ func TestOwnTransactionsLost_RecloneIsNotRunOnAnOldComparison(t *testing.T) {
 // transactions.
 func TestOwnTransactionsLost_ReassertCountsAPeersRecordedDivergence(t *testing.T) {
 	f := newOwnLossFixture(t)
+	f.dc2.hostname = "mysql-dc2-a"
+	f.tm.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: []controller.ListedPod{{Site: "dc2", Name: f.dc2.hostname}}})
 	f.poll(3)
 	if got := f.tm.Status().ActiveSite; got != "dc1" {
 		t.Fatalf("setup: active site = %q, want dc1", got)

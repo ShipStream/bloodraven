@@ -1123,6 +1123,9 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 		}
 	}
 	tm.noteListedLocked(req.Listed, at)
+	if accepted {
+		tm.listReleasePodLocked(report.Site, report.Pod, at)
+	}
 	if accepted && safetyNetClears(answer, report.Site, report.Pod) {
 		// A sidecar that has observed nothing of its MySQL yet (its
 		// startup request), or whose monitor has its deferred safety net
@@ -2236,12 +2239,10 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 		p.proven = true
 		cp := p
 		m.proof, m.provenAt = &cp, now
-		// A latched verdict keeps its original time. Only a non-legacy
-		// proof settles a deadline by time. A stopped site proves itself.
+		// Legacy early proves only the heard pods. A site-wide end
+		// also requires the non-legacy bound on unheard pods.
 		if p.path == "" {
 			tm.noteReleaseProofLocked(site, now, p.mysqldGone)
-		} else if p.mysqldGone {
-			tm.noteReleaseProofLocked(site, time.Time{}, true)
 		}
 		return p
 	}
@@ -2250,7 +2251,7 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 	// deadline ("deadline"), both labelled.
 	if legacy {
 		if allProven && tm.attemptCandidatePodsProvenLocked(m, legacy) {
-			return prove(fenceProof{reason: strings.Join(reasons, "; "), mysqldGone: gone, path: legacyPathEarly,
+			return prove(fenceProof{reason: strings.Join(reasons, "; "), path: legacyPathEarly,
 				sessionsEnded: tm.fence.attemptCandidates[site] || gone})
 		}
 		deadline := leaseDeadline
@@ -2882,11 +2883,21 @@ func (tm *TopologyManager) updatePodProofArmed() {
 }
 
 // SetFenceGateCoverageForTest sets the gate's coverage start C, as if this
-// process had run since t (a warm gate). Tests only, before Run.
+// process had run since t. Warm fixtures model the initial census as
+// already proven at the old restart floor, before the trial's first
+// observation or answer. Tests only, before Run.
 func (tm *TopologyManager) SetFenceGateCoverageForTest(t time.Time) {
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
 	tm.fence.createdAt = t
+	if floor := tm.clearFloorLocked(); floor.Before(tm.clock.Now()) {
+		for i := range tm.sites {
+			site := tm.sites[i].name
+			if _, known := tm.fence.releaseProofs[site]; !known {
+				tm.noteReleaseProofLocked(site, floor, false)
+			}
+		}
+	}
 }
 
 // metricsGroup is the fg label of the fence gate metrics.
@@ -3746,6 +3757,7 @@ func (tm *TopologyManager) noteListedLocked(listed []ListedPod, now time.Time) {
 		if lp.Name == "" {
 			continue
 		}
+		tm.listReleasePodLocked(lp.Site, lp.Name, now)
 		if _, ok := tm.fence.listed[lp.Name]; !ok && len(tm.fence.listed) >= maxModernPods {
 			continue
 		}
@@ -3902,6 +3914,10 @@ func (tm *TopologyManager) legacyPossible() bool {
 type LegacyEvidence struct {
 	Evidence bool
 	Settled  bool
+	// The same observation lists the pods, including those that
+	// have never reported. This list supplies no fence evidence.
+	GroupUID types.UID
+	Listed   []ListedPod
 }
 
 // NoteLegacyEvidence latches the reconciler's legacy evidence in memory
@@ -3910,6 +3926,10 @@ type LegacyEvidence struct {
 func (tm *TopologyManager) NoteLegacyEvidence(ev LegacyEvidence) {
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
+	now := h.clock.Now()
+	for _, pod := range ev.Listed {
+		h.listReleasePodLocked(pod.Site, pod.Name, now)
+	}
 	switch {
 	case ev.Evidence:
 		if !h.fence.legacyInMemory {

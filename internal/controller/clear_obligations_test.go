@@ -24,7 +24,9 @@ func TestClearObligations_RollbackDirectPeer(t *testing.T) {
 				f.hold(false)
 				f.fenced()
 				f.tgt.repl = nil
+				f.tm.sites[1].mysql = &opsIdentified{opsMySQL: f.tgt, host: gatePod("dc2")}
 				f.tm.sites[2].mysql = &opsIdentified{opsMySQL: f.third, host: gatePod("dc3")}
+				listClearPods(f.tm, ListedPod{Site: "dc2", Name: gatePod("dc2")}, ListedPod{Site: "dc3", Name: gatePod("dc3")})
 				return f
 			}
 			f := fixture()
@@ -204,6 +206,8 @@ func TestClearObligations_ReaderAndCandidate(t *testing.T) {
 			f := newOpsFixture(t, role)
 			f.tm.cfg.SidecarFence = gateTiming
 			f.tm.fence.createdAt = f.clk.Now()
+			f.tm.sites[1].mysql = &opsIdentified{opsMySQL: f.tgt, host: gatePod("dc2")}
+			listClearPods(f.tm, ListedPod{Site: "dc2", Name: gatePod("dc2")}, ListedPod{Site: "dc3", Name: gatePod("dc3")})
 			f.tm.sites[2].mysql = &opsIdentified{opsMySQL: f.third, host: gatePod("dc3")}
 			f.hold(false)
 			f.fenced()
@@ -374,6 +378,7 @@ func TestClearObligations_HandoffDirectProbe(t *testing.T) {
 	clk := clock.NewFakeClock(tm.clock.Now())
 	tm.clock = clk
 	tm.fence.createdAt = clk.Now()
+	listClearPods(tm, ListedPod{Site: "dc2", Name: peer.hostname})
 	opts := uc.withHandoffHooks(uc.handoffOptions(), "dc1", "dc2")
 	clk.Advance(18 * time.Second)
 	tm.failover.writableBesideSource(context.Background(), peer, "dc2", opts)

@@ -106,7 +106,8 @@ type FailoverOptions struct {
 	BeforeOldPrimaryRelease func(site string)
 	// ReleaseCheck checks a refused failover's release against the
 	// current observations and the start of this attempt's proof.
-	// Already fenced members are exempt only from stale observations.
+	// Fenced members are site/hostname when identified, otherwise
+	// site alone. Only the addressed server's stale view is exempt.
 	ReleaseCheck func(site string, started time.Time, fenced ...string) ReleaseBlockers
 	releaseStart time.Time
 	// OldPrimaryGone: the fence gate already proved, before this attempt,
@@ -978,7 +979,11 @@ func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candid
 	fencedSites := make([]string, 0, len(fenced))
 	for _, m := range fenced {
 		if m.fenced {
-			fencedSites = append(fencedSites, m.Site)
+			member := m.Site
+			if m.id.identified {
+				member += "/" + m.id.probe.Hostname
+			}
+			fencedSites = append(fencedSites, member)
 		}
 	}
 	// The keeper is first in the order below, so its release has returned

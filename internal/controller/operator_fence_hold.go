@@ -319,8 +319,21 @@ func (tm *TopologyManager) settleHolds() {
 
 // endHoldLocked ends the hold on site, if any. Callers hold tm.fence.mu.
 func (tm *TopologyManager) endHoldLocked(site, why string) {
-	if _, ok := tm.fence.holds[site]; !ok {
+	hold := tm.fence.holds[site]
+	if hold == nil {
 		return
+	}
+	// A recorded handoff or planned promotion demoted its source
+	// under this token. A replaced source can have an older writable
+	// SQL result that the replacement's read-back cannot retire. Ask
+	// the gate for the site-wide proof before discarding the token.
+	if hold.owner == holdOwnerPromotion && tm.fenceGateEnabled() && !tm.legacyPossibleLocked() {
+		for _, pod := range tm.fence.releaseProofs[site].pods {
+			if pod.writable && pod.probeStart.Before(hold.added) {
+				tm.memberVerdictLocked(&demotionMember{site: site, token: hold.token, added: hold.added}, tm.clock.Now())
+				break
+			}
+		}
 	}
 	delete(tm.fence.holds, site)
 	tm.logger.Info("operator fence hold ended", "site", site, "reason", why)

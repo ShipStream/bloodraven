@@ -2048,14 +2048,14 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	if others := blockers.Writable; len(others) > 0 {
 		p.hooks.stmt(false, ref.Source, "unfence")
 		tm.logger.Warn("planned failover: rollback leaves the source fenced: another site answers writable",
-			"runId", ref.RunID, "site", ref.Source, "sites", strings.Join(others, ","))
+			"runId", ref.RunID, "site", ref.Source, "sites", strings.Join(others, ","), "pendingProofs", strings.Join(blockers.PendingProofs, ", "))
 		res.Outcome = v1beta1.PlannedFailoverOutcomeSourceLeftFenced
 		return res, nil
 	}
 	if pending := blockers.PendingClears; len(pending) > 0 {
 		p.hooks.stmt(false, ref.Source, "unfence")
 		tm.logger.Warn("planned failover: rollback waits before it unfences the source",
-			"runId", ref.RunID, "site", ref.Source, "reason", fmt.Errorf("safety-net clears pending on %s", strings.Join(pending, ",")))
+			"runId", ref.RunID, "site", ref.Source, "pendingProofs", strings.Join(blockers.PendingProofs, ", "), "reason", fmt.Errorf("safety-net clears pending on %s", strings.Join(pending, ",")))
 		// No outcome yet. The engine retries until the rollback deadline,
 		// then ends SourceLeftFenced if a clear is still unproven.
 		return res, nil

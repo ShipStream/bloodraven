@@ -3148,8 +3148,9 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 				"site", tm.sites[i].name, "probes", tm.sites[i].probes)
 		}
 	}
-	if tm.currentActiveSiteLocked() != "" {
+	if active := tm.currentActiveSiteLocked(); active != "" {
 		tm.fence.mu.Lock()
+		tm.settlePeerFloorsLocked(active, now)
 		tm.clearReassertDeferralsLocked("clear|")
 		tm.fence.mu.Unlock()
 	}
@@ -8465,17 +8466,16 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		return false
 	}
 	defer tm.endReassertBarrier(barrier)
-	waiting := false
-	for _, site := range tm.safetyNetClearsPending(target) {
-		if site == skipCloningReader {
-			continue
+	checkPeers := func(final bool) ReleaseBlockers {
+		b := tm.checkRelease(target, time.Time{}, skipCloningReader, final)
+		for _, site := range b.PendingClears {
+			until := tm.peerClearsSettledAt(site)
+			tm.logReassertClearDeferred(target, site, until, b.PendingProofs...)
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, until)
 		}
-		until := tm.peerClearsSettledAt(site)
-		tm.logReassertClearDeferred(target, site, until)
-		tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, until)
-		waiting = true
+		return b
 	}
-	if waiting {
+	if b := checkPeers(false); len(b.PendingClears) != 0 {
 		return false
 	}
 	tm.clearReassertDeferrals(target)
@@ -8755,8 +8755,10 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	// observation since that one of them turned writable (a sidecar's
 	// report or relay, write_grant_evidence.go) defers it. Not stamped:
 	// nothing was sent.
-	if others := tm.writableElsewhere(target); len(others) > 0 {
-		tm.logReassertWritableDeferred(target, others)
+	if b := checkPeers(false); b.blocked() {
+		if len(b.Writable) > 0 {
+			tm.logReassertWritableDeferred(target, b.Writable, b.PendingProofs...)
+		}
 		return false
 	}
 
@@ -8817,9 +8819,9 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			return true
 		}
 	}
-	if others := tm.writableElsewhere(target); len(others) > 0 {
+	if b := checkPeers(true); b.blocked() {
 		tm.endReassertBarrier(barrier)
-		tm.deferReassertLift(ctx, tsess, target, targetID, others)
+		tm.deferReassertLift(ctx, tsess, target, targetID, b.Writable, b.PendingProofs...)
 		return true
 	}
 	if err := tsess.SetReadOnly(ctx, false); err != nil {

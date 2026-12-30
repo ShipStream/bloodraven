@@ -28,6 +28,7 @@ func TestPrimaryReassert_RestartedOperatorWaits(t *testing.T) {
 				}
 				return
 			}
+			listClearPods(tm, ListedPod{Site: "dc2", Name: gatePod("dc2")})
 			until := start.Add(max(tm.safetyNetClearBound(), tm.deferredSafetyNetClearBound()))
 			for clk.Now().Before(until) {
 				pollN(tm, 1)

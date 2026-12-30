@@ -408,6 +408,13 @@ func (s *rolloutSim) startProcess() {
 		uc.SetRolledSiteTimeoutForTest(3 * time.Millisecond)
 		tm := controller.NewTopologyManagerWithClock(g.cfg, checkers, fc, uc, controller.NewBootstrapController(s.logger),
 			controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "sim-pw"}, g.tainter, s.hub, g.dns, s.logger, s.clk)
+		// This harness runs no sidecar HTTP requests. Supply the same
+		// informer listing the verifier would attach to the first one.
+		var listed []controller.ListedPod
+		for _, site := range g.cfg.Sites {
+			listed = append(listed, controller.ListedPod{Site: site.Name, Name: g.cluster.PodName(site.Name)})
+		}
+		tm.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: listed})
 		tm.SetSleepForTest(func(time.Duration) {})
 		tm.SetSiteIdentityStore(&g.identities)
 		_ = tm.LoadSiteIdentities(ctx)

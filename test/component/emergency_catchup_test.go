@@ -92,7 +92,9 @@ func catchUpRefusals(site string) float64 {
 // which was writable before the fence, keeps serving.
 func TestEmergencyFailover_CandidateBehindReachableOldPrimaryIsNotPromoted(t *testing.T) {
 	dc1, dc2 := catchUpPair()
+	dc2.hostname = "mysql-dc2-a"
 	h := newCatchUpHarness(t, dc1, dc2, nil)
+	h.tm.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: []controller.ListedPod{{Site: "dc2", Name: dc2.hostname}}})
 	h.clock.Advance(time.Minute) // catch-up starts after the restart floor
 	h.pollN(2)
 	before := catchUpRefusals("dc2")
@@ -321,7 +323,9 @@ func TestEmergencyFailover_RefusalBackoffUntilOldPrimaryStopsAnswering(t *testin
 // candidate's pre-floor probe. A later poll proves and lifts dc1 again.
 func TestEmergencyFailover_RefusalCrossesRestartFloor(t *testing.T) {
 	dc1, dc2 := catchUpPair()
+	dc2.hostname = "mysql-dc2-a"
 	h := newCatchUpHarness(t, dc1, dc2, nil)
+	h.tm.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: []controller.ListedPod{{Site: "dc2", Name: dc2.hostname}}})
 	start := h.clock.Now()
 	h.pollN(2)
 	flapOut(dc1)

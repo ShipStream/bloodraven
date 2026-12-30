@@ -177,6 +177,9 @@ type trialRunner struct {
 	// have heard of a pod other than the site's current one
 	// (notePodActivity).
 	podActivity map[string]int
+	// legacyReplaced records an actual replacement after a restart,
+	// independently of the operator's account of its startup floor.
+	legacyReplaced map[string]string
 	// unaddressedFlagged are the sites an UnaddressedAnswer was reported
 	// for (noteUnaddressedAnswer), once each.
 	unaddressedFlagged map[string]bool
@@ -891,6 +894,11 @@ func (r *trialRunner) run() {
 		}
 		r.publishFollowerKeys(p)
 		if !r.cluster.OperatorDead() {
+			// Lease-only sidecars make no /active-site requests. The
+			// timing reconciler still supplies the informer listing.
+			if !r.trial.SidecarTopology && r.tm != nil {
+				r.tm.NoteLegacyEvidence(controller.LegacyEvidence{Listed: r.listedPods()})
+			}
 			if r.pl != nil {
 				r.pl.pollActors(ctx)
 			} else {
@@ -1036,6 +1044,7 @@ func (r *trialRunner) restartOperator(poll int) {
 	r.cluster.ReviveOperator()
 	r.cluster.NoteOperatorRestart()
 	r.restartPolls = append(r.restartPolls, poll)
+	r.legacyReplaced = nil
 	if r.pl != nil {
 		r.pl.restartProcess()
 	}

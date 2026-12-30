@@ -72,7 +72,7 @@ func TestFreshDeploy_FencedSeedIsRestoredBesideFreshPeers(t *testing.T) {
 		t.Helper()
 		dc1, dc2 := freshServer(dc1SetupGTID), freshServer(dc2SetupGTID)
 		dc2.cloneInstanceErr = errors.New("clone refused")
-		h := newBootstrapHarness(t, dc1, dc2)
+		h := newListedBootstrapHarness(t, dc1, dc2, "dc2")
 		h.pollN(1)
 		waitForPhase(t, h.tm, controller.BootstrapPhaseFailed, 2*time.Second)
 		if seedFenced(dc1) {

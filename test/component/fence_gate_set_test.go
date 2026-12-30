@@ -402,7 +402,9 @@ func TestFreshDeploy_RestartAmnesiaSelfFencedSeedReasserted(t *testing.T) {
 	}
 	h.tm.Stop()
 	_ = dc1.SetSuperReadOnly(context.Background(), true) // its sidecar fenced it
+	dc2.hostname = "mysql-dc2-a"
 	h2 := newBootstrapHarness(t, dc1, dc2)
+	h2.tm.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: []controller.ListedPod{{Site: "dc2", Name: dc2.hostname}}})
 	h2.clock.Advance(22 * time.Second) // the predecessor's safety-net answers have settled
 	mu.Lock()
 	h2.tm.RestoreFailoverStateForSim(fg.DeepCopy(), noopRecorder())

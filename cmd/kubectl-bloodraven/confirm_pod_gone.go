@@ -27,7 +27,8 @@ Usage:
 A group stays read-only when the pod of its last primary was lost without
 a report and no other site's sidecar runs: the pod may still take writes
 on a node that is cut off. The Warning Event LastPrimaryPodUnproven names
-the pod. If you know better than the operator, say so with this command.
+the pod. A pendingProofs log field can also name a pod whose safety-net
+clear blocks a release. Confirm it only after verifying it stopped.
 
 What proves it: the pod's node is powered off or destroyed, or on the node
 the kubelet is stopped and none of the pod's containers runs. What does
@@ -148,7 +149,7 @@ func confirmPodGone(ctx context.Context, cl client.Client, stdout io.Writer, ns,
 	case o.pod != "" && failed:
 		fmt.Fprintf(stdout, "Pod %s reported that it could not fence. That blocks every failover past site %s until the pod is proven stopped.\n", o.pod, o.site)
 	case o.pod != "" && !slices.Contains(open, o.pod):
-		fmt.Fprintf(stdout, "Pod %s is not recorded as the last primary's. %s\n", o.pod, onlyTarget)
+		fmt.Fprintf(stdout, "Pod %s is not recorded as the last primary's. The operator checks whether a promotion or safety-net proof still depends on it.\n", o.pod)
 	case o.unknown && (o.site != site || !slices.Contains(open, "")):
 		fmt.Fprintf(stdout, "No unidentified pod of site %s is recorded as the last primary's. %s\n", o.site, onlyTarget)
 	}

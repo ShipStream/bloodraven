@@ -149,6 +149,7 @@ func TestInvariant_NeverAutoUnfenceSelfFencedPrimary(t *testing.T) {
 			// Past the restart wait for safety-net answers, still cold
 			// for the longer unheard-pod proof.
 			clk.Advance(tm.deferredSafetyNetClearBound())
+			listClearPods(tm, ListedPod{Site: "dc2", Name: site1.hostname})
 			tm.restoreFenceGateStatus(&v1beta1.FenceGateStatus{LastPrimary: &v1beta1.LastPrimaryPod{Site: "dc1", Pod: "mysql-dc1-a"}})
 			setWedgedTopology(tm, "")
 			if tc.setup != nil {

@@ -781,7 +781,7 @@ func (f *FailoverController) releaseFenceUnless(ctx context.Context, budget time
 	if blockedBy != nil {
 		if b := blockedBy(rbCtx); b.blocked() {
 			sites, pending := strings.Join(b.Writable, ","), strings.Join(b.PendingClears, ",")
-			f.logger.Warn(t.otherWritableLog, named("candidate", candidateSite, "sites", sites, "pendingClears", pending, "cause", cause)...)
+			f.logger.Warn(t.otherWritableLog, named("candidate", candidateSite, "sites", sites, "pendingClears", pending, "pendingProofs", strings.Join(b.PendingProofs, ", "), "cause", cause)...)
 			if sites != "" {
 				return fmt.Errorf(t.otherWritableErr, cause, sites)
 			}

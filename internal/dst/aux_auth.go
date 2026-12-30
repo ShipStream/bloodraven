@@ -121,10 +121,13 @@ func (r *trialRunner) healAuxAuth() {
 // pod's token was never reviewed; a request without a report from its own
 // pod's IP.
 func (r *trialRunner) auxRequestFor(report *sidecar.SidecarReport) controller.AuxRequest {
+	// The verifier lists the group before authenticating the report.
+	// A legacy or rejected request still carries the API's pod names.
+	listed := r.listedPods()
 	if report == nil {
-		return controller.AuxRequest{Reason: sidecar.RejectNoReport}
+		return controller.AuxRequest{Reason: sidecar.RejectNoReport, Listed: listed}
 	}
-	req := controller.AuxRequest{Remote: "sim:" + report.Pod, RemotePod: report.Pod}
+	req := controller.AuxRequest{Remote: "sim:" + report.Pod, RemotePod: report.Pod, Listed: listed}
 	if report.Pod == "" {
 		// A report that names no pod cannot be bound to one.
 		req.Reason = sidecar.RejectPodMismatch
@@ -139,7 +142,6 @@ func (r *trialRunner) auxRequestFor(report *sidecar.SidecarReport) controller.Au
 	}
 	r.aux.cached[report.Pod] = true
 	req.Accepted = true
-	req.Listed = r.listedPods()
 	return req
 }
 

@@ -93,7 +93,7 @@ func TestReleaseGrantsWaitForPendingSafetyNetClears(t *testing.T) {
 	for _, phase := range []string{"pending", "no later probe", "settled", "unheard reader"} {
 		prepare := func(t *testing.T, tm *TopologyManager, clk *clock.FakeClock) bool {
 			t.Helper()
-			tm.fence.createdAt = clk.Now().Add(-time.Hour)
+			// Each fixture already has a warm gate.
 			// The source is fenced and there is no current active site.
 			tm.sites[0].state = state.StateReadOnly
 			if phase == "unheard reader" {

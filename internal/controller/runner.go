@@ -1599,8 +1599,8 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		if sameIncarnation(carryFrom.uid, fg.UID) {
 			tm.carryFollowerKeyFences(carryFrom.tm)
 			if prev == nil {
-				// The last primary's pods: what the retired manager knew and
-				// had not stored yet (with prev, the fence gate brought them).
+				// The retired manager's writer set and release evidence.
+				// With prev the fence gate already brought them over.
 				tm.carryLastWriter(carryFrom.tm)
 			}
 		}
@@ -2319,7 +2319,7 @@ func (r *TopologyManagerRunner) NoteLegacyEvidence(nn types.NamespacedName, ev L
 	r.mu.RLock()
 	mt, ok := r.managers[nn]
 	r.mu.RUnlock()
-	if ok {
+	if ok && sameIncarnation(mt.uid, ev.GroupUID) {
 		mt.tm.NoteLegacyEvidence(ev)
 	}
 }

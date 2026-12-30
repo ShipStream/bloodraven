@@ -1117,8 +1117,16 @@ At end of trial (post-heal, post-settle):
   replaced), is the documented manual state: the re-assert never lifts it
   (F2; `ReassertBindingForSim`). Otherwise a
   self-fenced lone primary with no history is a wedge now (issue #391,
-  fixed; class `WedgedNoPrimary(noHistory)`). Only a group whose operator
-  knows no primary at all needs a human. The re-assert lifts a pod only
+  fixed; class `WedgedNoPrimary(noHistory)`). A group whose operator
+  knows no primary needs a human. Planned seed 78 also requires a human.
+  The operator restarted, then the harness replaced a peer that the
+  operator listed before the deadline but could never reach. With only legacy sidecars
+  there is no lease witness, and a read of the replacement cannot prove the
+  old pod safe. The checker requires an actual replacement after restart,
+  the specific outstanding pre-deadline pod and a post-deadline read-only
+  result on its replacement (`LegacyPeerWaitForSim`). The component test
+  `TestDSTRegression_LegacyPeerReplacedDuringRestart` verifies the hold
+  and recovery after an API confirmation. The re-assert lifts a pod only
   when it is the last primary's own pod (`samePod`) or no unheard pod of
   the site can still hold a lease (`ghostFree`); while a legacy sidecar is
   possible only `samePod`, so a trial run with `LegacyPossible` whose

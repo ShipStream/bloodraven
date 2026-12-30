@@ -249,6 +249,8 @@ func TestReleaseProof_RestartFloor(t *testing.T) {
 				f.fenced()
 				f.tgt.repl = nil
 				f.tm.fence.createdAt = f.clk.Now()
+				f.tm.sites[1].mysql = &opsIdentified{opsMySQL: f.tgt, host: gatePod("dc2")}
+				listClearPods(f.tm, ListedPod{Site: "dc2", Name: gatePod("dc2")})
 				f.third.down = true // never named, no successful probe
 				if phase == "pre-floor probe" || phase == "fresh probe" {
 					pollN(f.tm, 1)

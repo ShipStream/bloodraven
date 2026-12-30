@@ -1010,7 +1010,7 @@ func newGateTopologyManager3(t *testing.T) (*TopologyManager, []*mockMySQL, *clo
 	tm := NewTopologyManagerWithClock(cfg, []mysql.Checker{dbs[0], dbs[1], dbs[2]}, NewFailoverControllerWithClock(testLogger(), clk),
 		nil, nil, BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), clk)
 	tm.failoverCooldown = 0
-	tm.fence.createdAt = clk.Now().Add(-time.Hour) // warm, as newGateTopologyManager
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour)) // warm, as newGateTopologyManager
 	return tm, dbs, clk
 }
 
