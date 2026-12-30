@@ -1778,6 +1778,7 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 			SourceClearsSettledAt: tm.forwardClearsSettledAt,
 			Granting:              tm.targetPodGate,
 			ObservePromoted:       tm.notePromotionConfirmed,
+			ProbePeer:             tm.probeReleasePeer,
 			ReleaseCheck: func(source string) ReleaseBlockers {
 				return tm.releaseCheck(source, time.Time{})
 			},
@@ -3005,12 +3006,23 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	}
 	// The SQL census: every pod a probe named is heard, and a writable
 	// answer names the pod the /active-site answers address (ActivePod).
+	// Publish probe starts with their answers on the current holder,
+	// even when a handover or promotion supersedes the tracker update.
+	// A slow sibling can put the batch end well past a clear deadline.
 	identifiedPods := make([]string, len(tm.sites))
-	for i := range tm.sites {
-		if id := results[i].identity; id != nil {
-			identifiedPods[i] = tm.observeSQL(tm.sites[i].name, *id, results[i].start, results[i].end)
+	h := tm.lockGrantHolder()
+	for i, r := range results {
+		if r.err != nil || r.deferred {
+			continue
 		}
+		site := tm.sites[i].name
+		if r.identity != nil {
+			identifiedPods[i] = h.observeSQLLocked(site, *r.identity, r.start, r.end)
+		}
+		h.noteReleaseProbeLocked(site, identifiedPods[i], r.start, !r.readOnly)
 	}
+	h.fence.mu.Unlock()
+	h.mu.RUnlock()
 
 	now := tm.clock.Now()
 
@@ -3105,9 +3117,6 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// on it to tell an unreachable or read-only site that answered
 	// writable.
 	answerChanged := false
-	// Publish probe starts with the matching answers. A slow sibling
-	// can put the batch end (lastSeen) well past a clear deadline.
-	tm.fence.mu.Lock()
 	for i := range tm.sites {
 		overdueBefore := tm.classificationOverdueLocked(&tm.sites[i])
 		if !results[i].deferred {
@@ -3117,7 +3126,6 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			if tm.sites[i].lastSeen.IsZero() || tm.sites[i].lastAnswerWritable == results[i].readOnly {
 				answerChanged = true
 			}
-			tm.noteReleaseProbeLocked(tm.sites[i].name, results[i].start, !results[i].readOnly)
 			tm.sites[i].lastSeen = now
 			tm.sites[i].lastAnswerWritable = !results[i].readOnly
 		}
@@ -3140,7 +3148,11 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 				"site", tm.sites[i].name, "probes", tm.sites[i].probes)
 		}
 	}
-	tm.fence.mu.Unlock()
+	if tm.currentActiveSiteLocked() != "" {
+		tm.fence.mu.Lock()
+		tm.clearReassertDeferralsLocked("clear|")
+		tm.fence.mu.Unlock()
+	}
 	tm.mu.Unlock()
 
 	// Emergency promotion attempts whose outcome this process does not know

@@ -531,8 +531,8 @@ type fenceGate struct {
 	// peerClearsUntil also covers unmarked and unaccepted answers naming
 	// an active site. Only grants that rely on a peer staying fenced use it.
 	peerClearsUntil map[string]time.Time
-	// releaseProofs belongs to the gate so a spec edit keeps proof of a
-	// site which has since become unreachable.
+	// releaseProofs moves with the gate on a spec edit, including open
+	// per-pod answers and direct reads of sites now unreachable.
 	releaseProofs     map[string]releaseProof
 	updateFloorLogged bool
 	reassertBarrier   *reassertBarrier
@@ -1147,8 +1147,9 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 			if tm.fence.peerClearsUntil == nil {
 				tm.fence.peerClearsUntil = make(map[string]time.Time)
 			}
-			tm.noteClearPodLocked(answerActive, activePod)
-			if until := now.Add(tm.maxSafetyNetClearBound()); until.After(tm.fence.peerClearsUntil[answerActive]) {
+			until := now.Add(tm.maxSafetyNetClearBound())
+			tm.noteClearPodLocked(answerActive, activePod, until)
+			if until.After(tm.fence.peerClearsUntil[answerActive]) {
 				tm.fence.peerClearsUntil[answerActive] = until
 			}
 		}
@@ -1308,6 +1309,7 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 		// A sidecar with no observation of its MySQL yet (a restarted
 		// container) proves nothing, and says the pod runs.
 		pod.observe(fenceObservation{state: sidecar.FenceStateUnknown, at: now.Add(-rtt), seen: now})
+		tm.noteReleaseRunningLocked(r.Site, now, false)
 	}
 
 	for _, p := range r.Peers {
@@ -1359,6 +1361,9 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 // member's fence, and reopens a proven member when one of its pods was
 // observed writable at or after its proof. Callers hold tm.fence.mu.
 func (tm *TopologyManager) afterObservationLocked(site string, st sidecar.FenceState, seen time.Time) {
+	if !stopsMySQLD(st) {
+		tm.noteReleaseRunningLocked(site, seen, st == sidecar.FenceStateWritable)
+	}
 	m := tm.fence.intent.member(site)
 	if m == nil {
 		return
@@ -1403,7 +1408,9 @@ func (tm *TopologyManager) reopenMemberLocked(m *demotionMember, seen time.Time)
 func (tm *TopologyManager) observeSQL(site string, probe mysql.IdentityProbe, start, end time.Time) string {
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
-	return h.observeSQLLocked(site, probe, start, end)
+	pod := h.observeSQLLocked(site, probe, start, end)
+	h.noteReleaseProbeLocked(site, pod, start, !probe.ReadOnly)
+	return pod
 }
 
 func (tm *TopologyManager) observeSQLLocked(site string, probe mysql.IdentityProbe, start, end time.Time) string {
@@ -1593,6 +1600,7 @@ func (tm *TopologyManager) recordLegacyReadBack(site string, probe mysql.Identit
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
 	host := tm.observeSQLLocked(site, probe, start, end)
+	tm.noteReleaseProbeLocked(site, host, start, !probe.ReadOnly)
 	m := tm.fence.intent.member(site)
 	if host == "" || m == nil || !probe.SuperReadOnly {
 		return
@@ -2228,10 +2236,12 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 		p.proven = true
 		cp := p
 		m.proof, m.provenAt = &cp, now
-		// A latched verdict keeps its original time. The legacy deadline
-		// deliberately permits promotion without proving the old fence.
-		if p.path != legacyPathDeadline {
-			tm.noteReleaseProofLocked(site, now)
+		// A latched verdict keeps its original time. Only a non-legacy
+		// proof settles a deadline by time. A stopped site proves itself.
+		if p.path == "" {
+			tm.noteReleaseProofLocked(site, now, p.mysqldGone)
+		} else if p.mysqldGone {
+			tm.noteReleaseProofLocked(site, time.Time{}, true)
 		}
 		return p
 	}

@@ -117,6 +117,8 @@ type HandoffOptions struct {
 	// ObservePromoted receives the identity of the pod the promotion made
 	// writable, read on the promotion's own connection (V8).
 	ObservePromoted func(probe mysql.IdentityProbe, start, end time.Time)
+	// ProbePeer publishes the abort's direct candidate read for later grants.
+	ProbePeer func(context.Context, string, mysql.Checker) (bool, error)
 	// ReleaseCheck is the topology manager's snapshot of writable
 	// observations and pending clears right before an abort's release.
 	ReleaseCheck func() ReleaseBlockers
@@ -537,7 +539,11 @@ func (f *FailoverController) writableBesideSource(ctx context.Context, candidate
 	var readOnly bool
 	err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
 		var err error
-		readOnly, err = candidate.CheckReadOnly(c)
+		if opts.ProbePeer != nil {
+			readOnly, err = opts.ProbePeer(c, candidateSite, candidate)
+		} else {
+			readOnly, err = candidate.CheckReadOnly(c)
+		}
 		return err
 	})
 	var b ReleaseBlockers
@@ -607,6 +613,7 @@ type fenceReleaseText struct {
 	// the sites, %s) returned, when another site answers writable right
 	// before the release (releaseFenceUnless): nothing is unfenced.
 	otherWritableLog, otherWritableErr string
+	pendingClearsErr                   string
 }
 
 var (
@@ -627,6 +634,7 @@ var (
 		anotherServerErr: "%w; source not unfenced: its address now reaches another server than the one the handoff fenced",
 		otherWritableLog: "maintenance handoff: source left fenced: another site answers writable",
 		otherWritableErr: "%w; source left fenced: %s answers writable",
+		pendingClearsErr: "%w; source left fenced: safety-net clears pending on %s",
 	}
 	// emergencyFenceRelease is the abort of an emergency failover whose
 	// candidate did not catch up with the old primary it fenced.
@@ -646,6 +654,7 @@ var (
 		anotherServerErr: "%w; old primary not unfenced: its address now reaches another server than the one the failover fenced",
 		otherWritableLog: "emergency failover: old primary left fenced: another site answers writable",
 		otherWritableErr: "%w; old primary left fenced: %s answers writable",
+		pendingClearsErr: "%w; old primary left fenced: safety-net clears pending on %s",
 	}
 )
 
@@ -776,7 +785,7 @@ func (f *FailoverController) releaseFenceUnless(ctx context.Context, budget time
 			if sites != "" {
 				return fmt.Errorf(t.otherWritableErr, cause, sites)
 			}
-			return fmt.Errorf("%w; source left fenced: safety-net clears pending on %s", cause, pending)
+			return fmt.Errorf(t.pendingClearsErr, cause, pending)
 		}
 	}
 	if before != nil {

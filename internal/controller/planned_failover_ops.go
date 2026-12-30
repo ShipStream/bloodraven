@@ -567,7 +567,7 @@ func (tm *TopologyManager) plannedProbeSites(ctx context.Context, skip ...string
 			var ro bool
 			err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 				var err error
-				ro, err = site.mysql.CheckReadOnly(probeCtx)
+				ro, err = tm.probeReleasePeer(probeCtx, site.name, site.mysql)
 				return err
 			})
 			mu.Lock()

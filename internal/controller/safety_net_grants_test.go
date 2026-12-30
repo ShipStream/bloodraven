@@ -108,7 +108,7 @@ func TestReleaseGrantsWaitForPendingSafetyNetClears(t *testing.T) {
 			if phase == "settled" {
 				tm.sites[1].lastSeen = clk.Now()
 				tm.fence.mu.Lock()
-				tm.noteReleaseProbeLocked("dc2", clk.Now(), false)
+				tm.noteReleaseProbeLocked("dc2", gatePod("dc2"), clk.Now(), false)
 				tm.fence.mu.Unlock()
 			}
 			return phase == "settled"

@@ -456,9 +456,14 @@ func (tm *TopologyManager) peerAnswerDeadlineLocked(site string) time.Time {
 }
 
 func (tm *TopologyManager) peerClearsSettledAt(site string) time.Time {
-	h := tm.lockFenceHolder()
+	h := tm.lockGrantHolder()
+	defer h.mu.RUnlock()
 	defer h.fence.mu.Unlock()
-	return laterClearTime(h.clearFloorLocked(), h.peerAnswerDeadlineLocked(site))
+	answer := h.peerAnswerDeadlineLocked(site)
+	if s := h.getSite(site); s != nil && !h.floorAppliesLocked(s, h.fence.releaseProofs[site]) {
+		return answer
+	}
+	return laterClearTime(h.clearFloorLocked(), answer)
 }
 
 // A re-assert owns the naming barrier from before it checks the peers'

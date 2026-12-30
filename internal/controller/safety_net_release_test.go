@@ -129,6 +129,13 @@ func TestReleaseProof_StraddlingProbe(t *testing.T) {
 			db[1].setError(nil)
 			db[1].setReadOnly(true)
 			pollN(tm, 1)
+			if path != "identity" {
+				if released, _ := releaseHandoff(t, tm, "dc1"); released {
+					t.Fatal("a probe without pod identity discharged the addressed answer")
+				}
+				tm.sites[1].mysql = db[1]
+				pollN(tm, 1)
+			}
 			if released, log := releaseHandoff(t, tm, "dc1"); !released {
 				t.Fatalf("still held after fresh probe: %s", log)
 			}
@@ -258,6 +265,8 @@ func TestReleaseProof_RestartFloor(t *testing.T) {
 				case "handoff":
 					released, _ = releaseHandoff(t, f.tm, "dc1")
 				case "rollback":
+					// The rollback itself takes a fresh read of dc2.
+					want = phase != "before"
 					released = releaseRollback(t, f).Unfenced
 				case "emergency":
 					released, _ = releaseEmergency(t, f.tm, "dc1", "dc1")

@@ -21,6 +21,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -1520,4 +1521,47 @@ func TestDSTRegression_DivergedAttemptLetsTheRecordedTargetBeReasserted(t *testi
 	if got := rec.last(); got.LastFailoverTarget == "dc2" {
 		t.Fatalf("the diverged attempt was recorded as a failover: %+v", got)
 	}
+}
+
+// Planned seed 53. After a handoff the old writer's pod disappears
+// without a termination report. The new writer restarts fenced. A read
+// of the replacement alone cannot release it, but a witness can prove
+// that the addressed pod's lease expired even after the writer set moved.
+func TestDSTRegression_ReassertAfterNamedPeerReplacement(t *testing.T) {
+	h := newFenceGateHarness(t)
+	if a := h.tm.SidecarActiveSite(nil); a.ActivePod != "mysql-dc1-a" {
+		t.Fatalf("setup: no answer naming the old writer: %+v", a)
+	}
+	ctx := context.Background()
+	if err := h.dc1MySQL.SetSuperReadOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.dc2MySQL.SetReadOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	h.tm.SetLastFailoverTarget("dc2")
+	h.pollN(3)
+	if got := h.tm.Status().ActiveSite; got != "dc2" {
+		t.Fatalf("setup: expected dc2 writer, got %q", got)
+	}
+	h.dc1MySQL.mu.Lock()
+	h.dc1MySQL.hostname = "mysql-dc1-replacement"
+	h.dc1MySQL.mu.Unlock()
+	if err := h.dc2MySQL.SetSuperReadOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	for range 50 {
+		h.tick()
+		if h.dc2Granted() {
+			t.Fatal("replacement answered, but no witness bounded the old pod's lease")
+		}
+	}
+	for range 5 {
+		h.ask("dc2", "mysql-dc2-a", sidecar.FenceStateFenced, "", false)
+		h.tick()
+		if h.dc2Granted() {
+			return
+		}
+	}
+	t.Fatal("the former writer's witnessed lease expiry did not let dc2 re-assert")
 }

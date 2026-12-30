@@ -344,10 +344,12 @@ func (tm *TopologyManager) noteEndedLocked(site, pod, reason string, at time.Tim
 // endedNeededLocked reports whether a decision rests on k having ended: it
 // is in the writer set, the candidate pod of an unresolved attempt, a pod a
 // promotion that was never recorded sent its clears to, one heard after an
-// administrator said that it has stopped, or one that failed to fence.
+// administrator said that it has stopped, one that failed to fence, or
+// one whose end settles an otherwise outstanding safety-net clear.
 func (tm *TopologyManager) endedNeededLocked(k podKey) bool {
 	g, noted := tm.fence.unrecorded[k.site]
-	return (tm.fence.writer.site == k.site && slices.Contains(tm.fence.writer.pods, k.pod)) ||
+	return !tm.fence.releaseProofs[k.site].pods[k.pod].until.IsZero() ||
+		(tm.fence.writer.site == k.site && slices.Contains(tm.fence.writer.pods, k.pod)) ||
 		slices.Contains(tm.fence.attemptCandidatePods[k.site], k.pod) || (noted && !g.out && g.pod == k.pod) ||
 		slices.Contains(tm.heardSinceGoneLocked(k.site, ""), k.pod) || tm.fenceFailedLocked(k)
 }
@@ -360,6 +362,7 @@ func (tm *TopologyManager) voidEndedLocked(site, pod, why string) {
 		return
 	}
 	delete(tm.fence.ended, k)
+	tm.noteReleaseRunningLocked(site, tm.clock.Now(), false)
 	tm.fence.writerWake = true
 	tm.fence.wake = true
 	tm.logger.Warn("last primary pod: a pod that had ended was heard again; it may hold writes",
@@ -433,6 +436,19 @@ func (tm *TopologyManager) expireWritersLocked(now time.Time) {
 		if _, may := tm.unrecordedGrantLocked(site, now); !may {
 			g.out = true
 			tm.fence.unrecorded[site] = g
+		}
+	}
+	// A handoff can move the writer set before a pod named in an
+	// answer disappears. Its clear still needs the same witnessed lease
+	// bound. A read of the replacement cannot supply that evidence.
+	for site, proof := range tm.fence.releaseProofs {
+		for pod, record := range proof.pods {
+			if pod == "" || record.until.IsZero() || now.Before(record.until) || tm.endedLocked(site, pod) {
+				continue
+			}
+			if tm.podOutLocked(site, pod, now) {
+				tm.noteEndedLocked(site, pod, endedLeaseExpired, now)
+			}
 		}
 	}
 	if w.site == "" {
@@ -638,6 +654,7 @@ func (tm *TopologyManager) forgetOtherUnrecordedGrants(granted string) {
 // at: it may renew its lease from then, and an end from before it is no end of
 // the pod. Callers hold tm.fence.mu.
 func (tm *TopologyManager) noteGrantContactLocked(site, pod string, at time.Time) {
+	tm.noteReleaseRunningLocked(site, at, true)
 	if pod == "" {
 		if tm.fence.unaddressedAt == nil {
 			tm.fence.unaddressedAt = make(map[string]time.Time)

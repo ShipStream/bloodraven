@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -94,11 +95,12 @@ func (tm *TopologyManager) writableElsewhereLocked(grant string, now time.Time, 
 		if skip(s.name) {
 			continue
 		}
-		// Until a successor polls the site, preserve the matching answer
-		// with its inherited probe time, even on a flags-only checker.
+		// A permanent end retires only the observations of that pod.
+		// The direct probe record also survives a manager handover.
 		p := tm.fence.releaseProofs[s.name]
-		inheritedWritable := s.lastSeen.IsZero() && p.probeWritable && !p.probeStart.Before(from)
-		if inheritedWritable || s.state == state.StateWritable || (s.lastAnswerWritable && !s.lastSeen.IsZero() && !s.lastSeen.Before(from)) {
+		if (p.probeWritable && !p.probeStart.Before(from) && !tm.stoppedLocked(s.name, p.probePod)) ||
+			(s.state == state.StateWritable && !tm.stoppedLocked(s.name, s.writablePod)) ||
+			(s.lastAnswerWritable && !s.lastSeen.IsZero() && !s.lastSeen.Before(from) && !tm.stoppedLocked(s.name, s.polledPod)) {
 			add(s.name)
 		}
 	}
@@ -112,8 +114,8 @@ func (tm *TopologyManager) writableElsewhereLocked(grant string, now time.Time, 
 		if skip(site) {
 			continue
 		}
-		for _, p := range pods {
-			if writable(p) {
+		for name, p := range pods {
+			if writable(p) && !tm.stoppedLocked(site, name) {
 				add(site)
 				break
 			}
@@ -146,6 +148,7 @@ func (tm *TopologyManager) writableElsewhereLocked(grant string, now time.Time, 
 func (tm *TopologyManager) noteFlagsWritable(site string, at time.Time) {
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
+	h.noteReleaseRunningLocked(site, at, true)
 	if h.fence.flagsWritable == nil {
 		h.fence.flagsWritable = make(map[string]time.Time)
 	}
@@ -154,16 +157,32 @@ func (tm *TopologyManager) noteFlagsWritable(site string, at time.Time) {
 	}
 }
 
-// releaseProof is per site, under fence.mu. A successful probe covers a
-// deadline only from the start of its read, even when another probe held
-// up publication. A failed or skipped probe changes nothing.
+// releaseProof travels with the fence gate. The latest successful probe
+// (including a release's own read) records reachability even when the next
+// probe fails. Answers are addressed separately: reading one pod says
+// nothing about a clear another pod can still take.
 type releaseProof struct {
 	probeStart    time.Time
+	probePod      string
 	probeWritable bool
-	provenAt      time.Time
-	// The pod named by all outstanding answers. Empty if untellable or
-	// several, in which case one pod's end cannot prove the whole site.
-	namedPod string
+	everWriter    bool
+	pods          map[string]releasePod
+	provenAt      time.Time // non-legacy site-wide proof
+	mysqldGone    bool
+}
+
+// A read at or after until retires this pod's outstanding answers. Its
+// start also proves the floor while the API still lists the pod, even
+// after the ordinary fence-gate contact window expires.
+type releasePod struct {
+	until, probeStart time.Time
+}
+
+func (p *releaseProof) setPod(name string, pod releasePod) {
+	if p.pods == nil {
+		p.pods = make(map[string]releasePod)
+	}
+	p.pods[name] = pod
 }
 
 func (tm *TopologyManager) putReleaseProofLocked(site string, proof releaseProof) {
@@ -173,31 +192,91 @@ func (tm *TopologyManager) putReleaseProofLocked(site string, proof releaseProof
 	tm.fence.releaseProofs[site] = proof
 }
 
-func (tm *TopologyManager) noteReleaseProbeLocked(site string, start time.Time, writable bool) {
-	p := tm.fence.releaseProofs[site]
-	p.probeStart, p.probeWritable = start, writable
-	tm.putReleaseProofLocked(site, p)
-}
-
-func (tm *TopologyManager) noteClearPodLocked(site, pod string) {
-	p := tm.fence.releaseProofs[site]
-	previous := tm.fence.peerClearsUntil[site]
-	if previous.IsZero() || !p.probeStart.Before(previous) || !p.provenAt.Before(previous) {
-		p.namedPod = pod
-	} else if p.namedPod != pod {
-		p.namedPod = ""
+// probeReleasePeer uses one SQL observation for both identity and flags.
+// Publish a successful read even if the operation itself must retry.
+func (tm *TopologyManager) probeReleasePeer(ctx context.Context, site string, c mysql.Checker) (bool, error) {
+	start := tm.clock.Now()
+	var id mysql.IdentityProbe
+	var err error
+	prober, identified := c.(mysql.IdentityProber)
+	if identified {
+		id, err = prober.ProbeIdentity(ctx)
+		identified = !errors.Is(err, mysql.ErrSessionUnsupported)
 	}
+	if !identified {
+		id.ReadOnly, err = c.CheckReadOnly(ctx)
+	}
+	if err != nil {
+		return false, err
+	}
+	end := tm.clock.Now()
+	h := tm.lockGrantHolder()
+	defer h.mu.RUnlock()
+	defer h.fence.mu.Unlock()
+	var pod string
+	if identified {
+		pod = h.observeSQLLocked(site, id, start, end)
+	}
+	h.noteReleaseProbeLocked(site, pod, start, !id.ReadOnly)
+	return id.ReadOnly, nil
+}
+
+// All evidence below is protected by fence.mu. Use the start of each
+// read, even if a slow sibling delayed publication of the whole poll.
+func (tm *TopologyManager) noteReleaseProbeLocked(site, pod string, start time.Time, writable bool) {
+	p := tm.fence.releaseProofs[site]
+	if !start.Before(p.probeStart) {
+		p.probeStart, p.probePod, p.probeWritable = start, pod, writable
+	}
+	p.everWriter = p.everWriter || writable
+	if !start.Before(p.provenAt) {
+		p.mysqldGone = false
+	}
+	record, known := p.pods[pod]
+	if !known && pod != "" {
+		// On replacement discard only old reads with no outstanding
+		// answers and no listing or contact left to prove.
+		for name, prev := range p.pods {
+			if prev.until.IsZero() && tm.fence.listed[name].site != site && tm.fence.pods[site][name] == nil {
+				delete(p.pods, name)
+			}
+		}
+	}
+	if !start.Before(record.until) {
+		record.until = time.Time{}
+	}
+	record.probeStart = laterClearTime(record.probeStart, start)
+	p.setPod(pod, record)
 	tm.putReleaseProofLocked(site, p)
 }
 
-func (tm *TopologyManager) noteReleaseProofLocked(site string, at time.Time) {
+func (tm *TopologyManager) noteReleaseRunningLocked(site string, seen time.Time, writable bool) {
 	p := tm.fence.releaseProofs[site]
-	p.provenAt = at
+	if !p.mysqldGone && (!writable || p.everWriter) {
+		return
+	}
+	p.mysqldGone = p.mysqldGone && seen.Before(p.provenAt)
+	p.everWriter = p.everWriter || writable
+	tm.putReleaseProofLocked(site, p)
+}
+
+func (tm *TopologyManager) noteClearPodLocked(site, pod string, until time.Time) {
+	p := tm.fence.releaseProofs[site]
+	p.everWriter, p.mysqldGone = true, false
+	record := p.pods[pod]
+	record.until = laterClearTime(record.until, until)
+	p.setPod(pod, record)
+	tm.putReleaseProofLocked(site, p)
+}
+
+func (tm *TopologyManager) noteReleaseProofLocked(site string, at time.Time, gone bool) {
+	p := tm.fence.releaseProofs[site]
+	p.provenAt, p.mysqldGone = at, gone
 	tm.putReleaseProofLocked(site, p)
 }
 
 func (tm *TopologyManager) forgetReleaseProofLocked(site string) {
-	tm.noteReleaseProofLocked(site, time.Time{})
+	tm.noteReleaseProofLocked(site, time.Time{}, false)
 }
 
 // ReleaseBlockers keeps positive observations distinct from a missing
@@ -222,18 +301,22 @@ func (tm *TopologyManager) releaseCheck(grant string, started time.Time, fenced 
 		tm.afterReleaseReadForTest()
 	}
 	b.PendingClears = h.pendingClearsLocked(grant, now, started)
-	// Fencing excuses a stale observation, never a new writable probe
-	// after the clear deadline and the start of this attempt.
+	// Fencing excuses a stale observation, never a writable probe
+	// taken during this attempt, even while its clear is pending.
 	for _, site := range fenced {
 		p := h.fence.releaseProofs[site]
-		if site != grant && p.probeWritable && !p.probeStart.Before(started) &&
-			!p.probeStart.Before(h.peerAnswerDeadlineLocked(site)) && !p.probeStart.Before(h.clearFloorLocked()) {
+		since := started
+		if since.IsZero() {
+			since = laterClearTime(h.peerAnswerDeadlineLocked(site), h.clearFloorLocked())
+		}
+		if site != grant && p.probeWritable && !p.probeStart.Before(since) {
 			b.Writable = append(b.Writable, site)
 		}
 	}
 	h.fence.mu.Unlock()
 	h.mu.RUnlock()
 	slices.Sort(b.Writable)
+	b.Writable = slices.Compact(b.Writable)
 	return b
 }
 
@@ -244,29 +327,78 @@ func (tm *TopologyManager) safetyNetClearsPending(grant string) []string {
 	return h.pendingClearsLocked(grant, h.clock.Now(), time.Time{})
 }
 
+// The restart floor covers sites a predecessor could have named. As in
+// possibleOldPrimariesLocked, changing a writer's role cannot retire it.
+// Callers hold mu and fence.mu.
+func (tm *TopologyManager) floorAppliesLocked(s *siteTracker, p releaseProof) bool {
+	site := s.name
+	_, grant := tm.fence.unrecorded[site]
+	return s.isPromotable() || p.everWriter || s.state == state.StateWritable ||
+		site == tm.lastFailoverTarget || site == tm.lastPrimarySite || site == tm.lastActiveSite ||
+		site == tm.promotedSite || site == tm.fence.writer.site || grant ||
+		tm.fence.intent.member(site) != nil || slices.ContainsFunc(tm.possibleWriterAttemptsLocked(), func(a EmergencyAttempt) bool {
+		return a.Candidate.Site == site
+	})
+}
+
+// A predecessor's answer could address any listed pod. One read through
+// the Service cannot prove a second live pod during a replacement.
+func (tm *TopologyManager) floorProvenLocked(site string, p releaseProof, floor time.Time) bool {
+	if p.mysqldGone || !p.provenAt.Before(floor) {
+		return true
+	}
+	if p.probeStart.IsZero() && tm.peerAnswerDeadlineLocked(site).IsZero() {
+		return true // never named and unreachable since start
+	}
+	for pod, lp := range tm.fence.listed {
+		if lp.site != site || tm.stoppedLocked(site, pod) {
+			continue
+		}
+		if p.pods[pod].probeStart.Before(floor) {
+			return false
+		}
+	}
+	// An empty listing cannot retire the evidence of a successful
+	// pre-floor read. The addressed pods are checked independently.
+	return p.probeStart.IsZero() || !p.probeStart.Before(floor) || tm.stoppedLocked(site, p.probePod)
+}
+
+func (tm *TopologyManager) answersProvenLocked(site string, p releaseProof) bool {
+	if p.mysqldGone {
+		return true
+	}
+	for pod, record := range p.pods {
+		until := record.until
+		// Test standing ends each time: hearing the pod again voids
+		// the end and reopens its obligation. Lease expiry is timed.
+		if until.IsZero() || !p.provenAt.Before(until) || tm.stoppedLocked(site, pod) {
+			continue
+		}
+		if end, ok := tm.fence.ended[podKey{site, pod}]; ok && !end.at.Before(until) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (tm *TopologyManager) pendingClearsLocked(grant string, now, started time.Time) []string {
 	floor := tm.clearFloorLocked()
 	var pending []string
 	for i := range tm.sites {
-		site := tm.sites[i].name
-		if site == grant {
+		s := &tm.sites[i]
+		if s.name == grant {
 			continue
 		}
-		answer := tm.peerAnswerDeadlineLocked(site)
-		until := laterClearTime(floor, answer)
-		p := tm.fence.releaseProofs[site]
-		// A never-named reader that has been unreachable since start
-		// needs no extra poll. A site we have reached or named needs a
-		// fresh poll, a site-wide fence proof or the addressed pod's end.
-		needProof := !answer.IsZero() || !p.probeStart.IsZero()
-		proved := laterClearTime(p.probeStart, p.provenAt)
-		if p.namedPod != "" {
-			if end, ok := tm.fence.ended[podKey{site, p.namedPod}]; ok {
-				proved = laterClearTime(proved, end.at)
-			}
+		p := tm.fence.releaseProofs[s.name]
+		until := tm.peerAnswerDeadlineLocked(s.name)
+		checkFloor := tm.floorAppliesLocked(s, p)
+		if checkFloor {
+			until = laterClearTime(floor, until)
 		}
-		if now.Before(until) || (!started.IsZero() && started.Before(until)) || (needProof && proved.Before(until)) {
-			pending = append(pending, site)
+		if now.Before(until) || (!started.IsZero() && started.Before(until)) ||
+			!tm.answersProvenLocked(s.name, p) || (checkFloor && !tm.floorProvenLocked(s.name, p, floor)) {
+			pending = append(pending, s.name)
 		}
 	}
 	slices.Sort(pending)
@@ -276,8 +408,12 @@ func (tm *TopologyManager) pendingClearsLocked(grant string, now, started time.T
 func (tm *TopologyManager) clearReassertDeferrals(target string) {
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
+	tm.clearReassertDeferralsLocked("clear|" + target + "|")
+}
+
+func (tm *TopologyManager) clearReassertDeferralsLocked(prefix string) {
 	for key := range tm.fence.reassertLogged {
-		if strings.HasPrefix(key, "clear|"+target+"|") {
+		if strings.HasPrefix(key, prefix) {
 			delete(tm.fence.reassertLogged, key)
 		}
 	}
