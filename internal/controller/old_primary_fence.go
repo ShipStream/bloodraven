@@ -1677,11 +1677,18 @@ func (tm *TopologyManager) prunePodsLocked(now time.Time) {
 			from = m.added
 		}
 	}
-	from = from.Add(-tm.fenceGateWindowLocked())
+	window := tm.fenceGateWindowLocked()
 	for site, pods := range tm.fence.pods {
+		// A source proof uses the demotion's original window too.
+		// Retain the source's census while that token is published.
+		since := from
+		if h := tm.fence.holds[site]; h != nil && h.added.Before(since) {
+			since = h.added
+		}
+		cutoff := since.Add(-window)
 		contradicted := tm.heardSinceGoneLocked(site, "")
 		for name, p := range pods {
-			if p.heard.Before(from) && p.failedSeen.IsZero() && !slices.Contains(contradicted, name) {
+			if p.heard.Before(cutoff) && p.failedSeen.IsZero() && !slices.Contains(contradicted, name) {
 				delete(pods, name)
 			}
 		}
@@ -3515,6 +3522,7 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 	if rerr != nil {
 		return peer, rerr, nil
 	}
+	pod := tm.publishReleaseProbe(s.name, id.probe, id.identified, start)
 	if !id.probe.ReadOnly {
 		return peer, fmt.Errorf("peer %s reads read_only=0", s.name), nil
 	}
@@ -3533,10 +3541,9 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 		return peer, fmt.Errorf("peer %s reads super_read_only=0: not proven read-only", s.name), nil
 	}
 	if id.identified {
-		pod := tm.observeSQL(s.name, id.probe, start, tm.clock.Now())
-		tm.fence.mu.Lock()
-		ok, writable := tm.peerPodsNotWritableLocked(s.name, pod, tm.clock.Now())
-		tm.fence.mu.Unlock()
+		h := tm.lockFenceHolder()
+		ok, writable := h.peerPodsNotWritableLocked(s.name, pod, h.clock.Now())
+		h.fence.mu.Unlock()
 		if !ok {
 			return peer, fmt.Errorf("pods %s of the site answer writable", strings.Join(writable, ", ")), nil
 		}
@@ -3556,10 +3563,12 @@ func (tm *TopologyManager) reproveReassertPeer(ctx context.Context, peer reasser
 	if until := tm.peerClearsSettledAt(peer.site); until.After(peer.readAt) {
 		return fmt.Errorf("a safety-net clear could land until %s after the peer read", until.UTC().Format(time.RFC3339Nano))
 	}
+	start := tm.clock.Now()
 	id, err := probeSessionIdentity(ctx, peer.session)
 	if err != nil {
 		return err
 	}
+	tm.publishReleaseProbe(peer.site, id.probe, id.identified, start)
 	if id.sroKnown && !id.probe.SuperReadOnly {
 		tm.raiseReassertPeerFence(ctx, peer.site, peer.session)
 		return errors.New("peer reads super_read_only=0")

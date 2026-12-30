@@ -1537,6 +1537,12 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 	answers := maps.Clone(prev.fence.safetyNetAnswered)
 	deadlines := maps.Clone(prev.fence.peerClearsUntil)
 	proofs := maps.Clone(prev.fence.releaseProofs)
+	var sources []string
+	for site, hold := range prev.fence.holds {
+		if hold.owner == holdOwnerPromotion || hold.owner == holdOwnerProof {
+			sources = append(sources, site)
+		}
+	}
 	for site, proof := range proofs {
 		proof.pods = maps.Clone(proof.pods)
 		proofs[site] = proof
@@ -1568,6 +1574,19 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 	tm.takeWriterLocked(from)
 	tm.fence.safetyNetAnswered, tm.fence.peerClearsUntil = answers, deadlines
 	tm.fence.releaseProofs = proofs
+	// Resume outstanding source proofs, never the publication itself.
+	// Answers stopped during the gap, so both token and clock start here.
+	for _, site := range sources {
+		if tm.getSite(site) == nil || !tm.standingWritableLocked(site) || !tm.fenceGateEnabled() ||
+			tm.fence.holds[site] != nil || site == tm.promotedSite || (w.foreign && site == tm.fence.writer.site) {
+			continue
+		}
+		if tm.fence.holds == nil {
+			tm.fence.holds = make(map[string]*fenceHold)
+		}
+		now := tm.clock.Now()
+		tm.fence.holds[site] = &fenceHold{owner: holdOwnerProof, token: newDemoteToken(now), added: now}
+	}
 	// Preserve failures even if the retired manager could not publish
 	// them. No witness observations cross the gap.
 	for site, pods := range known {

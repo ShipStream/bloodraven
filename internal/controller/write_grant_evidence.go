@@ -102,12 +102,8 @@ func (tm *TopologyManager) writableElsewhereLocked(grant string, now time.Time, 
 		if skip(s.name) {
 			continue
 		}
-		proof := tm.fence.releaseProofs[s.name]
-		for pod, r := range proof.pods {
-			if r.writable && !proof.mysqldGone && !tm.stoppedLocked(s.name, pod) {
-				add(s.name)
-				break
-			}
+		if tm.standingWritableLocked(s.name) {
+			add(s.name)
 		}
 		if (s.state == state.StateWritable && !tm.stoppedLocked(s.name, s.writablePod) && !fenced(s.name, s.writablePod)) ||
 			(s.lastAnswerWritable && !s.lastSeen.IsZero() && !s.lastSeen.Before(from) && !tm.stoppedLocked(s.name, s.polledPod) && !fenced(s.name, s.polledPod)) {
@@ -150,6 +146,21 @@ func (tm *TopologyManager) writableElsewhereLocked(grant string, now time.Time, 
 	}
 	sort.Strings(out)
 	return out
+}
+
+// A lease expiry alone cannot retire a writable SQL read. This also
+// applies to observations compacted out of the per-pod history.
+func (tm *TopologyManager) standingWritableLocked(site string) bool {
+	p := tm.fence.releaseProofs[site]
+	if p.mysqldGone {
+		return false
+	}
+	for pod, r := range p.pods {
+		if r.writable && !tm.stoppedLocked(site, pod) {
+			return true
+		}
+	}
+	return p.compactedWritable
 }
 
 // noteFlagsWritable records that a read of site's flags outside the poll's
@@ -266,6 +277,13 @@ func (tm *TopologyManager) probeReleasePeer(ctx context.Context, site string, c 
 	if err != nil {
 		return false, err
 	}
+	tm.publishReleaseProbe(site, id, identified, start)
+	return id.ReadOnly, nil
+}
+
+// Resolve the hostname and record the result together on the current
+// holder. A flags-only read supplies no identity for a named pod.
+func (tm *TopologyManager) publishReleaseProbe(site string, id mysql.IdentityProbe, identified bool, start time.Time) string {
 	end := tm.clock.Now()
 	h := tm.lockGrantHolder()
 	defer h.mu.RUnlock()
@@ -275,7 +293,7 @@ func (tm *TopologyManager) probeReleasePeer(ctx context.Context, site string, c 
 		pod = h.observeSQLLocked(site, id, start, end)
 	}
 	h.noteReleaseProbeLocked(site, pod, start, !id.ReadOnly)
-	return id.ReadOnly, nil
+	return pod
 }
 
 // All evidence below is protected by fence.mu. Use the start of each
@@ -373,9 +391,8 @@ func (tm *TopologyManager) checkRelease(grant string, started time.Time, skip st
 	defer h.fence.mu.Unlock()
 	now := h.clock.Now()
 	var except []string
-	if skip != "" {
-		except = append(except, skip)
-	}
+	// The cloning reader skips only pending waits in checkClearsLocked.
+	// A positive observation still blocks both snapshots of the lift.
 	for _, member := range fenced {
 		site, host, identified := strings.Cut(member, "/")
 		if !identified {

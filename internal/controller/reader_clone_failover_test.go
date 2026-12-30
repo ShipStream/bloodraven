@@ -260,6 +260,17 @@ func TestCloningReaderSite(t *testing.T) {
 // INSTANCE restart and its GTID set is unreadable. Re-asserting the promoted
 // primary must still fire, because that is what returns the group to service.
 func TestPrimaryReassert_ProceedsDuringReaderClone(t *testing.T) {
+	tm, dc1, _ := reassertDuringReaderClone(t)
+	if !tm.checkPrimaryReassert(context.Background()) {
+		t.Fatal("re-assert must heal the wedge while a reader clone is in flight")
+	}
+	if ro, _ := dc1.CheckReadOnly(context.Background()); ro {
+		t.Error("target should be writable after re-assert")
+	}
+}
+
+func reassertDuringReaderClone(t *testing.T) (*TopologyManager, *mockMySQL, *mockMySQL) {
+	t.Helper()
 	tm := newReaderCloneTopology(t)
 	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	dc1 := tm.sites[0].mysql.(*mockMySQL)
@@ -286,13 +297,7 @@ func TestPrimaryReassert_ProceedsDuringReaderClone(t *testing.T) {
 	tm.bootstrapPhase = BootstrapPhaseCloning
 	tm.bootstrapRecipient = "reader"
 	tm.mu.Unlock()
-
-	if !tm.checkPrimaryReassert(context.Background()) {
-		t.Fatal("re-assert must heal the wedge while a reader clone is in flight")
-	}
-	if ro, _ := dc1.CheckReadOnly(context.Background()); ro {
-		t.Error("target should be writable after re-assert")
-	}
+	return tm, dc1, readerMySQL
 }
 
 // TestPrimaryReassert_BlockedDuringCandidateClone is the other half of the

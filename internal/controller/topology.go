@@ -8406,11 +8406,10 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		undoRetry = true
 	}
 
-	// The one reader whose clone this cycle tolerates is excluded from the
-	// peer checks below: it is unreachable across its CLONE INSTANCE restart
-	// and its GTID set is unreadable mid-clone, so consulting it would
-	// re-block the wedge-healing path the carve-out exists to keep open. Any
-	// errant transactions it held are being overwritten by the clone anyway.
+	// The cloning reader can be unreachable during the CLONE INSTANCE
+	// restart and its GTIDs are being overwritten. Skip its pinned reads,
+	// GTID comparison and pending clear waits. Both grant checks still
+	// count any evidence that the reader is writable.
 	skipCloningReader := tm.cloningReaderSite()
 
 	var targetSite *siteTracker

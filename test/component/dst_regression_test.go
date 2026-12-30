@@ -1572,6 +1572,13 @@ func TestDSTRegression_ReassertAfterNamedPeerReplacement(t *testing.T) {
 // source is later demoted for a successful planned failover, and the new
 // primary returns fenced. Preserve the proof under the source hold.
 func TestDSTRegression_PromotionHoldCoversReplacedWriter(t *testing.T) {
+	for _, timing := range []string{"early witness", "late witness", "recent replacement"} {
+		t.Run(timing, func(t *testing.T) { promotionHoldRecovery(t, timing) })
+	}
+}
+
+func promotionHoldRecovery(t *testing.T, timing string) {
+	t.Helper()
 	h := newPFHarness(t, pfOpts{})
 	h.cfg.SidecarFence = gateTiming
 	h.src.hostname, h.tgt.hostname = "mysql-dc1-old", "mysql-dc2-a"
@@ -1583,7 +1590,9 @@ func TestDSTRegression_PromotionHoldCoversReplacedWriter(t *testing.T) {
 		t.Fatalf("setup: active=%q", got)
 	}
 	h.src.hostname = "mysql-dc1-new"
-	h.clk.Advance(2 * time.Minute)
+	if timing != "recent replacement" {
+		h.clk.Advance(2 * time.Minute)
+	}
 	h.tick()
 	report := func(site, pod, token string) sidecar.ActiveSiteAnswer {
 		return h.tm.SidecarActiveSite(&sidecar.SidecarReport{Site: site, Pod: pod, Protocol: sidecar.FenceProtocol, ReachableForMs: time.Hour.Milliseconds(), DemoteToken: token, Fence: sidecar.FenceReport{State: sidecar.FenceStateFenced}})
@@ -1593,7 +1602,12 @@ func TestDSTRegression_PromotionHoldCoversReplacedWriter(t *testing.T) {
 	for range 60 {
 		h.pass()
 		if h.src.isSuperReadOnly() {
-			a := report("dc2", h.tgt.hostname, "")
+			var a sidecar.ActiveSiteAnswer
+			if timing == "late witness" {
+				a = h.tm.SidecarActiveSite(nil)
+			} else {
+				a = report("dc2", h.tgt.hostname, "")
+			}
 			if tok, ok := a.DemotionOf("dc1"); ok && tok != "" {
 				report("dc1", h.src.hostname, tok)
 				confirmed = true
@@ -1610,9 +1624,17 @@ func TestDSTRegression_PromotionHoldCoversReplacedWriter(t *testing.T) {
 	if err := h.tgt.SetSuperReadOnly(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
-	for range 90 {
+	// The target first reports after the promotion in the late case.
+	// Both sidecars are now reachable and every current server is fenced.
+	for range 1200 {
+		a := report("dc2", h.tgt.hostname, "")
+		token, _ := a.DemotionOf("dc1")
+		report("dc1", h.src.hostname, token)
 		h.tick()
 		if !h.tgt.isReadOnly() {
+			if !h.src.isReadOnly() {
+				t.Fatal("source writable beside the re-asserted target")
+			}
 			return
 		}
 	}
