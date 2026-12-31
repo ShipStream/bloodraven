@@ -45,6 +45,15 @@ func TestConfirmPodGone(t *testing.T) {
 		want                 string // the annotation written
 		errText, outText     string
 	}{
+		{name: "empty grant origin", record: `{"v":1,"groupUID":"u1","site":"pdx","pods":[{"pod":"orders-pdx-b"}],"grants":[{"site":"iad","pod":""}]}`,
+			o: confirmPodGoneOptions{site: "iad", pod: "lost"}, errText: "nothing written", outText: "Unrecorded write grant for site iad, pod (unidentified)\n"},
+		{name: "active site sibling under unnamed grant", active: "pdx", record: `{"v":1,"groupUID":"u1","site":"pdx","pods":[{"pod":"orders-pdx-b"}],"grants":[{"site":"pdx","pod":""}]}`,
+			pods: []client.Object{old, replacement}, o: confirmPodGoneOptions{site: "pdx", pod: "orders-pdx-a", yes: true}, want: "pdx:pod=orders-pdx-a:id=*:confirm=orders:uid=u1", outText: "Unrecorded write grant for site pdx, pod (unidentified)\n"},
+		{name: "active survivor under unnamed grant", active: "pdx", record: `{"v":1,"groupUID":"u1","generation":4,"site":"pdx","pods":[{"pod":"orders-pdx-b"}],"grants":[{"site":"pdx","pod":"orders-pdx-b","previousPods":[""]}]}`,
+			pods: []client.Object{replacement}, o: confirmPodGoneOptions{unknown: true, survivor: "orders-pdx-b", yes: true},
+			want: "pdx:survivor=orders-pdx-b:record=4:id=*:confirm=orders:uid=u1"},
+		{name: "grant on another site", record: `{"v":1,"groupUID":"u1","site":"pdx","pods":[{"pod":"orders-pdx-a"}],"grants":[{"site":"iad","pod":"orders-iad-b","by":"planned:r"}]}`,
+			o: confirmPodGoneOptions{site: "iad", pod: "orders-iad-b"}, errText: "nothing written", outText: "Unrecorded write grant for site iad, pod orders-iad-b (planned:r)"},
 		{name: "without --yes nothing is written", record: known, pods: []client.Object{old, replacement}, o: confirmPodGoneOptions{pod: "orders-pdx-a"},
 			errText: "nothing written", outText: "orders-pdx-a: Terminating since 2026-12-01T00:00:00Z, node n1 (NotReady"},
 		{name: "confirmed", record: known, pods: []client.Object{old, replacement}, o: confirmPodGoneOptions{pod: "orders-pdx-a", yes: true},

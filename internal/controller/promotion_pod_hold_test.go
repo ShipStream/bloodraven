@@ -68,7 +68,7 @@ func runTMHandoff(t *testing.T, tm *TopologyManager, uc *UpdateController, sourc
 		UpdateTarget{Name: "dc1", Host: "primary-internal", Checker: source, Drifted: true},
 		[]UpdateTarget{{Name: "dc2", Host: "standby-internal", Checker: candidate, Promotable: true, ExpectedSource: "primary-internal"}},
 		func(context.Context, string) error { return nil },
-		func(target, gtid string) { tm.recordHandoffPromotion(ctx, "dc1", target, gtid) })
+		func(target, gtid string) error { return tm.recordHandoffPromotion(ctx, "dc1", target, gtid) })
 	if err != nil && !strings.Contains(err.Error(), "old active") {
 		t.Fatalf("ExecuteTargets: %v", err)
 	}

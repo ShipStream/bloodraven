@@ -114,6 +114,9 @@ type releaseProof struct {
 	// Unknown hosts need not be the same server across two SQL reads.
 	// Only a covering site verdict can retire this observation.
 	anonymousWritable time.Time
+	// Even a cached list adds possible writers until the site grant is
+	// settled. Only the current grantCheck can attest to a fresh list.
+	keepGrantPods bool
 	// A possibly truncated SQL hostname can be assigned retrospectively
 	// only if a single listed incarnation brackets every such read.
 	anonymousHost string
@@ -132,6 +135,8 @@ type releasePod struct {
 	until, probeStart time.Time
 	writable, listed  bool
 	updated           time.Time
+	grantReadAt       time.Time // verified pinned read for a grant
+	firstListed       time.Time // start of silence for a pod known only from a list
 }
 
 func (r releasePod) needsFloor(floor time.Time) bool {
@@ -153,7 +158,7 @@ func (p *releaseProof) setPod(name string, pod releasePod, now time.Time) {
 	var oldest string
 	var at time.Time
 	for n, r := range p.pods {
-		if r.until.IsZero() && !r.writable && p.floorDone {
+		if r.until.IsZero() && !r.writable && p.floorDone && (!r.listed || !p.keepGrantPods) {
 			delete(p.pods, n)
 			return
 		}
@@ -172,14 +177,24 @@ func (p *releaseProof) setPod(name string, pod releasePod, now time.Time) {
 // its own pod, but never vouches for other pods on the same site.
 func (tm *TopologyManager) listReleasePodLocked(site, pod string, at time.Time) {
 	p := tm.fence.releaseProofs[site]
-	if site == "" || pod == "" || p.floorDone {
+	g, granted := tm.fence.unrecorded[site]
+	if site == "" || pod == "" || (p.floorDone && !(granted && !g.taken && g.siteWide())) {
 		return
 	}
 	p.listed = true
+	p.keepGrantPods = granted && !g.taken && g.siteWide()
 	if !tm.stoppedLocked(site, pod) {
 		r := p.pods[pod]
 		if !r.listed {
 			r.listed = true
+			r.firstListed = at
+			// A lease expiry can move the original listing into the end
+			// record. When that expiry predates the grant's deadline,
+			// recheck the witness without restarting the silence window.
+			if end := tm.fence.ended[podKey{site, pod}]; end.reason == endedLeaseExpired &&
+				!end.clear.firstListed.IsZero() && end.clear.firstListed.Before(at) {
+				r.firstListed = end.clear.firstListed
+			}
 			p.setPod(pod, r, at)
 		}
 	}
@@ -272,6 +287,9 @@ func (tm *TopologyManager) noteReleaseProbeLocked(site, pod string, start time.T
 	r := p.pods[pod]
 	if !start.Before(r.probeStart) && !start.Before(p.provenAt) {
 		r.probeStart, r.writable = start, writable
+		if writable {
+			r.grantReadAt = time.Time{}
+		}
 		if !writable && !start.Before(r.until) {
 			r.until = time.Time{}
 		}
@@ -295,6 +313,15 @@ func (tm *TopologyManager) noteClearPodLocked(site, pod string, until time.Time)
 	p.everWriter, p.mysqldGone = true, false
 	record := p.pods[pod]
 	record.until = laterClearTime(record.until, until)
+	// A later ordinary probe may discharge the answer, but cannot
+	// refresh a grant's pinned read from before the answer.
+	record.grantReadAt = time.Time{}
+	if pod == "" && p.keepGrantPods {
+		for name, r := range p.pods {
+			r.grantReadAt = time.Time{}
+			p.pods[name] = r
+		}
+	}
 	p.setPod(pod, record, tm.clock.Now())
 	tm.putReleaseProofLocked(site, p)
 }
@@ -316,7 +343,7 @@ func (tm *TopologyManager) noteReleaseProofLocked(site string, at time.Time, gon
 			if !at.Before(r.probeStart) {
 				r.writable = false
 			}
-			if !r.writable && r.until.IsZero() && (p.floorDone || !at.Before(tm.clearFloorLocked())) {
+			if !r.writable && r.until.IsZero() && (p.floorDone || !at.Before(tm.clearFloorLocked())) && (!r.listed || !p.keepGrantPods) {
 				delete(p.pods, name)
 			} else {
 				p.pods[name] = r
@@ -380,7 +407,15 @@ func (h *TopologyManager) checkReleaseLocked(grant string, started time.Time, sk
 	entries := h.possibleWritersLocked(now)
 	var b ReleaseBlockers
 	if barrier != nil && h.fence.reassertBarrier == barrier {
-		entries, b.legacyPeers = h.legacyReleaseLocked(entries, grant)
+		entries, b.legacyPeers = h.legacyReleaseLocked(entries, grant, skip)
+		if barrier.replaced != nil {
+			site := h.lastFailoverTarget
+			g := h.fence.unrecorded[site]
+			if !h.legacyGrantReplacedLocked() || grant != h.lastPrimarySite || g.sender != barrier.replaced ||
+				!slices.Contains(b.legacyPeers, site+"/"+g.pod) {
+				b.PendingClears = append(b.PendingClears, site)
+			}
+		}
 		settle = settle && len(b.legacyPeers) == 0
 	}
 	b.Writable = writableSites(entries, grant, except...)
@@ -482,10 +517,14 @@ func (tm *TopologyManager) checkClearsLocked(b *ReleaseBlockers, entries []write
 	pending := make(map[string]bool)
 	floorOpen := make(map[string]bool)
 	for _, e := range entries {
-		if e.site == grant {
+		if e.site == grant && e.kind != grantWait && e.kind != grantStorageWait {
 			continue
 		}
 		switch e.kind {
+		case grantWait, grantStorageWait:
+			// A cloning exception or a fence of a different pod cannot
+			// cover a write-ahead record. Only settlement can remove it.
+			b.PendingClears = append(b.PendingClears, e.site)
 		case sqlWriter:
 			// Positive evidence counts even for a cloning reader.
 		case clearWait, floorWait:
@@ -530,6 +569,7 @@ func (tm *TopologyManager) checkClearsLocked(b *ReleaseBlockers, entries []write
 		}
 	}
 	slices.Sort(b.PendingClears)
+	b.PendingClears = slices.Compact(b.PendingClears)
 	slices.Sort(b.PendingProofs)
 	b.PendingProofs = slices.Compact(b.PendingProofs)
 }

@@ -419,7 +419,9 @@ type fenceGate struct {
 	// unrecorded is, by site, the pod a planned failover or a maintenance
 	// handoff sent its clears to, until its promotion is recorded there or
 	// they are excluded (noteUnrecordedGrantLocked).
-	unrecorded map[string]unrecordedGrant
+	unrecorded   map[string]unrecordedGrant
+	grantRetry   map[string]time.Time
+	grantWarning unprovenWait
 	// podGone is the administrator's confirmation being served, unproven the
 	// wait it would end (confirm_pod_gone.go).
 	podGone  podGoneTrack
@@ -1091,8 +1093,18 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 	if barrier := tm.fence.reassertBarrier; barrier != nil && (!barrier.approved || answerActive != barrier.target) {
 		answerActive, activePod = "", ""
 	}
-	if (unnamed && tm.fence.sqlIdentified[answerActive]) ||
-		(activePod != "" && (tm.endedLocked(answerActive, activePod) || tm.fence.writer.mayBeStoredWithout(answerActive, activePod))) {
+	if (unnamed && tm.fence.sqlIdentified[answerActive]) || (activePod != "" && tm.endedLocked(answerActive, activePod)) {
+		answerActive, activePod = "", ""
+	}
+	protected := answerActive
+	if activePod != "" && tm.fence.writer.mayBeStoredWithout(answerActive, activePod) {
+		// The poll can observe a new writer before its identity is
+		// durable. Stop the evidence demotion of its unnamed grant,
+		// but withhold both names and keep every grant exclusion.
+		g, ok := tm.fence.unrecorded[answerActive]
+		if answerActive != observed || !ok || !g.writeAhead || g.taken || !g.includes("") {
+			protected = ""
+		}
 		answerActive, activePod = "", ""
 	}
 	answer := sidecar.ActiveSiteAnswer{
@@ -1108,7 +1120,7 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 	// The sites whose fence the operator holds are members too, under the
 	// hold's token (operator_fence_hold.go): their sidecars neither renew
 	// a lease nor clear the fence through a safety net while it stands.
-	for _, site := range tm.holdsLocked(observed, answerActive) {
+	for _, site := range tm.holdsLocked(observed, protected) {
 		if !slices.ContainsFunc(members, func(m *demotionMember) bool { return m.site == site }) {
 			answer.Demotes = append(answer.Demotes, sidecar.Demotion{Site: site, Token: tm.fence.holds[site].token})
 		}
@@ -1310,7 +1322,7 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 					// report until it is. A pod that is not listed any more
 					// (force-deleted) will not be: only the demotion can use
 					// its report.
-				case m != nil && pod.terminatedFor(m) && pod.failedSeen.IsZero():
+				case m != nil && pod.terminatedFor(m) && pod.failedSeen.IsZero() && tm.grantEndStoredLocked(r.Site, r.Pod):
 					ackTerminated = r.Pod
 				}
 			}
@@ -2645,7 +2657,7 @@ func (tm *TopologyManager) fenceGateFor(candidate string, last *fenceProof, self
 			p = fenceProof{retryAt: until, reason: "an unresolved emergency promotion attempt's clears may still apply to its candidate"}
 		}
 		if p.proven {
-			if wait, retryAt, reason := tm.candidatePodsWait(candidate, selfPod, selfWritable); wait {
+			if wait, retryAt, reason := tm.candidatePodsWait(candidate, selfPod, selfWritable, &p); wait {
 				p = fenceProof{retryAt: retryAt, reason: reason}
 				if last != nil {
 					*last = p
@@ -2667,15 +2679,17 @@ func (tm *TopologyManager) fenceGateFor(candidate string, last *fenceProof, self
 
 // candidatePodGateFor is fenceGateFor for a failover without a member: only
 // the candidate's own site is asked (candidatePodsWait).
-func (tm *TopologyManager) candidatePodGateFor(candidate string, selfWritable bool) func(selfPod string) fenceProof {
+func (tm *TopologyManager) candidatePodGateFor(candidate string, selfWritable bool, last *fenceProof) func(selfPod string) fenceProof {
 	if !tm.fenceGateEnabled() {
 		return nil
 	}
 	return func(selfPod string) fenceProof {
-		if wait, retryAt, reason := tm.candidatePodsWait(candidate, selfPod, selfWritable); wait {
+		p := fenceProof{proven: true}
+		if wait, retryAt, reason := tm.candidatePodsWait(candidate, selfPod, selfWritable, &p); wait {
 			return fenceProof{retryAt: retryAt, reason: reason}
 		}
-		return fenceProof{proven: true}
+		*last = p
+		return p
 	}
 }
 
@@ -2980,8 +2994,12 @@ func (tm *TopologyManager) FenceGateView() FenceGateView {
 // in the same process (a spec edit): the coverage start C, every contact,
 // pod and failure, and the publication. prev is stopped. Called before Run.
 func (tm *TopologyManager) inheritFenceGate(prev *TopologyManager) {
+	tm.inheritFenceGateFrom(prev, true)
+}
+
+func (tm *TopologyManager) inheritFenceGateFrom(prev *TopologyManager, foreignRead bool) bool {
 	if prev == nil || prev == tm {
-		return
+		return true
 	}
 	// The split-brain winner whose promotion the gate held back goes with
 	// the publication that names it the candidate (Sol-7): the successor
@@ -3003,7 +3021,9 @@ func (tm *TopologyManager) inheritFenceGate(prev *TopologyManager) {
 			tm.armCrossSiteRetryFor(CrossSiteRetryFenceGate)
 		}
 	}
-	tm.takeFenceGate(prev)
+	if !tm.takeFenceGateFrom(prev, foreignRead) {
+		return false
+	}
 	// A promotion prev recorded that no poll of prev has observed yet is
 	// pending here too (adoptRecordedPromotion): its hold came with the
 	// gate. Read after prev.heir is set, so a promotion prev records
@@ -3021,13 +3041,23 @@ func (tm *TopologyManager) inheritFenceGate(prev *TopologyManager) {
 	// objects: a marker write or promotion of prev that ends later updates
 	// them here (emergency_attempt.go).
 	tm.inheritAttempts(prev)
+	return true
 }
 
 // takeFenceGate is inheritFenceGate's hand-over of prev's gate under both
 // managers' fence.mu.
 func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
+	tm.takeFenceGateFrom(prev, true)
+}
+
+func (tm *TopologyManager) takeFenceGateFrom(prev *TopologyManager, foreignRead bool) bool {
 	prev.fence.mu.Lock()
 	defer prev.fence.mu.Unlock()
+	// A refusal racing the GET can invalidate even a direct read that
+	// started before it. Leave the predecessor intact for a fresh start.
+	if prev.fence.writer.foreign && !foreignRead {
+		return false
+	}
 	// From here prev answers no /active-site request (AnswerActiveSite
 	// checks this under prev.fence.mu): its gate is this manager's now. An
 	// operation still running on prev (an ordered update's handoff) reaches
@@ -3052,6 +3082,19 @@ func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 	g.listingSeen = p.listingSeen
 	g.remoteMatch, p.remoteMatch = p.remoteMatch, remoteMatchWindow{}
 	g.legacyInMemory = g.legacyInMemory || p.legacyInMemory
+	foreign := p.writer.foreign
+	if foreign {
+		// Only the fresh record can have seen this grant. A warm
+		// predecessor's coverage cannot predate it on the new gate.
+		for site, at := range g.unaddressedAt {
+			if at.After(p.unaddressedAt[site]) {
+				if p.unaddressedAt == nil {
+					p.unaddressedAt = make(map[string]time.Time)
+				}
+				p.unaddressedAt[site] = at
+			}
+		}
+	}
 	g.unaddressedAt, p.unaddressedAt = p.unaddressedAt, nil
 	g.sqlWritable, p.sqlWritable = p.sqlWritable, nil
 	g.identityWarned, p.identityWarned = p.identityWarned, nil
@@ -3069,6 +3112,8 @@ func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 	g.armedLogged = p.armedLogged
 	g.podGone, g.unproven = p.podGone, p.unproven
 	g.podsGone, p.podsGone = p.podsGone, nil
+	g.grantRetry, p.grantRetry = p.grantRetry, nil
+	g.grantWarning = p.grantWarning
 	tm.takeWriterLocked(prev)
 	// Pods: the predecessor's, and what was restored from status for a pod
 	// the predecessor does not track. A pod it tracks keeps its precise
@@ -3084,11 +3129,22 @@ func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 			if g.pods[site] == nil {
 				g.pods[site] = make(map[string]*podContact)
 			}
-			if g.pods[site][name] == nil {
+			if c := g.pods[site][name]; c == nil {
 				g.pods[site][name] = rc
+			} else if grant, ok := g.unrecorded[site]; foreign && ok && grant.includes(name) {
+				// A foreign record can supply a grant even for a pod
+				// that the predecessor had heard before the grant.
+				c.goneAt = time.Time{}
+				if rc.grantedAt.After(c.grantedAt) {
+					c.grantedAt = rc.grantedAt
+				}
+				if rc.heard.After(c.heard) {
+					c.heard = rc.heard
+				}
 			}
 		}
 	}
+	return true
 }
 
 // Re-assert pod-check results (reassertPodVerdict.podCheck).
@@ -3105,6 +3161,9 @@ const (
 // site's only possible writer.
 type reassertPodVerdict struct {
 	ok bool
+	// The emergency marker and Event must include the candidate's
+	// own site when it crossed a retained grant at the deadline.
+	legacyGrant bool
 	// podCheck says how the other pods were excluded: samePod (the pod is
 	// the last primary's) or ghostFree (no unheard pod can hold a lease).
 	podCheck string
@@ -3251,15 +3310,21 @@ func (tm *TopologyManager) reassertPodCheckLocked(site, pod, lastSite, lastPod s
 //
 // It reports whether the promotion must wait, until when at the latest
 // before it is asked again, and why, and logs the deferral.
-func (tm *TopologyManager) candidatePodsWait(candidate, selfPod string, selfWritable bool) (wait bool, retryAt time.Time, reason string) {
+func (tm *TopologyManager) candidatePodsWait(candidate, selfPod string, selfWritable bool, grant *fenceProof) (wait bool, retryAt time.Time, reason string) {
 	now := tm.clock.Now()
 	tm.mu.RLock()
 	lastSite, lastPod := tm.lastPrimarySite, tm.lastPrimaryPod
-	tm.mu.RUnlock()
 	tm.fence.mu.Lock()
 	v := tm.candidatePodCheckLocked(candidate, selfPod, lastSite, lastPod, now, selfWritable)
 	tm.fence.mu.Unlock()
+	tm.mu.RUnlock()
 	if v.ok {
+		if v.legacyGrant {
+			if grant.members == nil {
+				grant.members = make(map[string]fenceProof)
+			}
+			grant.members[candidate] = fenceProof{proven: true, path: legacyPathDeadline}
+		}
 		return false, time.Time{}, ""
 	}
 	tm.logCandidateDeferred(candidate, v)
@@ -3277,7 +3342,7 @@ func (tm *TopologyManager) candidatePodsWait(candidate, selfPod string, selfWrit
 }
 
 // candidatePodCheckLocked is candidatePodsWait's verdict. Callers hold
-// tm.fence.mu.
+// tm.mu for reading and tm.fence.mu.
 func (tm *TopologyManager) candidatePodCheckLocked(site, selfPod, lastSite, lastPod string, now time.Time, selfWritable bool) reassertPodVerdict {
 	from := now.Add(-tm.fenceGateWindowLocked())
 	tm.prunePodsLocked(now)
@@ -3337,6 +3402,10 @@ func (tm *TopologyManager) candidatePodCheckLocked(site, selfPod, lastSite, last
 		return v
 	}
 	w := tm.writersExcludedLocked(site, selfPod, lastSite, lastPod, now)
+	if !w.ok && tm.legacyReplacementLocked(site, selfPod) {
+		w = tm.checkWritersLocked(site, selfPod, lastSite, lastPod, now, true)
+		v.legacyGrant = w.ok
+	}
 	v.ok, v.podCheck, v.armedAt, v.waitPods = w.ok, w.podCheck, w.armedAt, w.open
 	return v
 }
@@ -3396,9 +3465,15 @@ func (tm *TopologyManager) peerPodsNotWritableLocked(site, readPod string, now t
 // planned failover or a handoff sent its clears to (fenceGate.unrecorded). No
 // other site is granted any then.
 func (tm *TopologyManager) otherGrantOutstanding(site, pod string) error {
-	h := tm.lockFenceHolder()
+	return tm.checkPeerGrant(site, pod, false)
+}
+
+func (tm *TopologyManager) checkPeerGrant(site, pod string, reassert bool) error {
+	h := tm.lockGrantHolder()
+	defer h.mu.RUnlock()
 	defer h.fence.mu.Unlock()
-	if v := h.writersExcludedLocked(site, pod, "", "", h.clock.Now()); !v.ok {
+	b := h.fence.reassertBarrier
+	if v := h.checkWritersLocked(site, pod, "", "", h.clock.Now(), reassert && b != nil && b.target != site); !v.ok {
 		return fmt.Errorf("site %s reads read-only on pod %q, and another pod of it, which may be writable, is not proven stopped or out of its lease (%s)",
 			site, pod, strings.Join(writerOpenText(v.open), ", "))
 	}
@@ -3484,9 +3559,11 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 		if !ok {
 			return peer, fmt.Errorf("pods %s of the site answer writable", strings.Join(writable, ", ")), nil
 		}
-		if err := tm.otherGrantOutstanding(s.name, pod); err != nil {
+		if err := tm.checkPeerGrant(s.name, pod, true); err != nil {
 			return peer, err, nil
 		}
+	} else if err := tm.checkPeerGrant(s.name, "", true); err != nil {
+		return peer, err, nil
 	}
 	snap, gerr := peer.snapshot(ctx)
 	id.serverUUID = snap.ServerUUID
@@ -3515,6 +3592,16 @@ func (tm *TopologyManager) reproveReassertPeer(ctx context.Context, peer reasser
 	}
 	if id.identified != peer.id.identified || id.probe.Hostname != peer.id.probe.Hostname {
 		return fmt.Errorf("peer hostname changed from %q to %q", peer.id.probe.Hostname, id.probe.Hostname)
+	}
+	// A previously excluded sibling may have been heard during the lift.
+	h := tm.lockFenceHolder()
+	pod := ""
+	if id.identified {
+		pod = h.sqlPodLocked(peer.site, id.probe.Hostname)
+	}
+	h.fence.mu.Unlock()
+	if err := tm.checkPeerGrant(peer.site, pod, true); err != nil {
+		return err
 	}
 	snap, err := peer.snapshot(ctx)
 	if err != nil {

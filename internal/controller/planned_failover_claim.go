@@ -397,6 +397,9 @@ func (tm *TopologyManager) plannedClaimRefusalLocked(req PlannedClaimRequest) (d
 	case slices.Contains(tm.keyringRotationReserved, req.Target):
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitKeyringRotation, "a keyring rotation of %q is being admitted", req.Target), "", true
 	}
+	if why := tm.blockedByGrantLocked(); why != "" {
+		return claimDecisionWait(v1beta1.PlannedFailoverWaitPromotionInFlight, "%s", why), "", true
+	}
 	if rec := tm.recovery[req.Target]; rec != nil && rec.state == v1beta1.RecoveryStateBlocked {
 		return claimDecisionReject(v1beta1.PlannedFailoverReasonDivergentTarget,
 			"site %q has %d transactions the primary lacks (%s)", req.Target, rec.divergentCount, truncateGtidSet(rec.divergentGtid)), "", true
@@ -1196,24 +1199,29 @@ func (tm *TopologyManager) carryNamedActiveSite(old *TopologyManager) bool {
 	return true
 }
 
-// plannedFailoverView is the start's uncached read of the group, for the
-// planned-failover hydration. Without an uncached reader (tests) it is fg.
-// A read error fails the start unless the group's slot already holds a
-// claim or a predecessor of this process is being replaced: hydration
-// only ever fills an empty slot, and this process's runs hold theirs.
+// The start's uncached read also supplies the writer set. A shared claim
+// cannot establish whether another sender invalidated a stored receipt.
+// Only a continuous handover of this process's own writer set can proceed
+// without the read. A claim alone cannot bridge a failed start.
 func (r *TopologyManagerRunner) plannedFailoverView(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, prev *managedTopology) (*v1beta1.MysqlFailoverGroup, error) {
 	if r.apiReader == nil {
+		// Only test runners omit the direct reader. They may supply a
+		// group with no writer record, never evidence for a reload.
+		if fg.Annotations[v1beta1.LastWriterAnnotation] != "" ||
+			prev != nil && prev.tm != nil && prev.tm.RehydrationRequested() != "" {
+			return nil, errWriterHydration
+		}
 		return fg, nil
 	}
 	nn := FailoverGroupNamespacedName(fg)
 	var fresh v1beta1.MysqlFailoverGroup
 	if err := r.apiReader.Get(ctx, nn, &fresh); err != nil {
-		if prev != nil || r.Slot(nn).Held() {
+		if prev != nil && prev.tm != nil && sameIncarnation(prev.uid, fg.UID) && !prev.tm.foreignWriter() {
 			r.logger.Warn("could not read the group uncached; the new topology manager shares its predecessor's planned-failover claim",
 				"fg", nn.String(), "error", err)
 			return nil, nil
 		}
-		return nil, fmt.Errorf("read the group uncached to hydrate its planned-failover claim: %w", err)
+		return nil, fmt.Errorf("%w: %w", errWriterHydration, err)
 	}
 	return &fresh, nil
 }

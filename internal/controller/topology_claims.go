@@ -154,6 +154,10 @@ func (tm *TopologyManager) beginAutoPromotionOf(target string) (began, rotationB
 // orderedUpdateClaimRefusedLocked reports whether an ordered update planned
 // at authority epoch against active may not claim now. Must hold tm.mu.
 func (tm *TopologyManager) orderedUpdateClaimRefusedLocked(epoch uint64, active string) bool {
+	if _, blocked := tm.updateGrantRestrictionLocked(active); blocked {
+		tm.blockedByGrantLocked()
+		return true
+	}
 	return tm.retired || tm.awaitingPrimaryObservation || tm.authorityEpoch != epoch || tm.activeSiteLocked() != active ||
 		tm.deploymentChanging > 0 || tm.promotionUnobservedLocked() || tm.topologyFrozen ||
 		tm.plannedClaimHeldLocked() || !bootstrapIdlePhase(tm.bootstrapPhase) || tm.predecessorUpdateInFlight ||

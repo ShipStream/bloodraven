@@ -80,6 +80,11 @@ type FailoverOptions struct {
 	// CandidatePodGate is the part of that verdict about the candidate's own
 	// site, asked instead of OldPrimaryFenceGate when there is no member.
 	CandidatePodGate func(selfPod string) fenceProof
+	// When a candidate depends on a retained grant, refresh its lookup
+	// before the gate and withdraw its evidence hold only on the final
+	// pinned check. No I/O follows that check before leadership.
+	refreshCandidate func()
+	admitCandidate   func(selfPod string) error
 	// CandidatePod is the candidate's own pod as the decision knew it (a
 	// split-brain winner's writable pod, or the pod the last poll read), for
 	// the gate's checks before the promotion identified the candidate itself;

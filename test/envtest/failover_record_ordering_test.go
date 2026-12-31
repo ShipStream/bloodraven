@@ -434,6 +434,8 @@ func TestEnvtest_LastWriterRecord(t *testing.T) {
 		return controller.FailoverRecord{LastFailover: at.Add(time.Duration(seq) * time.Minute), LastFailoverTarget: "dc2",
 			PromotionGtidExecuted: envLargeGTIDSet(3, int(seq)), Sequence: seq}
 	}
+	grant := fmt.Sprintf(`{"v":1,"groupUID":%q,"generation":1,"site":"dc1","pods":[{"pod":"a"}],"grants":[{"site":"dc2","pod":"b","at":%q,"by":"handoff"}]}`, fg.UID, at.Format(time.RFC3339))
+	settled := fmt.Sprintf(`{"v":1,"groupUID":%q,"generation":2,"site":"dc2","pods":[{"pod":"b"}]}`, fg.UID)
 	for _, tc := range []struct {
 		name       string
 		rec        controller.FailoverRecord
@@ -442,11 +444,12 @@ func TestEnvtest_LastWriterRecord(t *testing.T) {
 		wantWriter string
 		wantRec    controller.FailoverRecord
 	}{
-		{name: "a promotion", rec: promotion(1), write: controller.LastWriterWrite{Value: "w1"}, wantWriter: "w1", wantRec: promotion(1)},
-		{name: "a re-assert", write: controller.LastWriterWrite{Value: "w2", Accept: []string{"w1"}}, wantWriter: "w2", wantRec: promotion(1)},
-		{name: "a stale re-assert", write: controller.LastWriterWrite{Value: "w3", Accept: []string{"w1"}}, refused: true,
+		{name: "write ahead", write: controller.LastWriterWrite{Value: grant}, wantWriter: grant},
+		{name: "settlement", rec: promotion(1), write: controller.LastWriterWrite{Value: settled, Accept: []string{grant}}, wantWriter: settled, wantRec: promotion(1)},
+		{name: "a re-assert", write: controller.LastWriterWrite{Value: "w2", Accept: []string{settled}}, wantWriter: "w2", wantRec: promotion(1)},
+		{name: "a stale re-assert", write: controller.LastWriterWrite{Value: "w3", Accept: []string{settled}}, refused: true,
 			wantWriter: "w2", wantRec: promotion(1)},
-		{name: "a promotion of a stale process", rec: promotion(2), write: controller.LastWriterWrite{Value: "w3", Accept: []string{"w1"}}, refused: true,
+		{name: "a promotion of a stale process", rec: promotion(2), write: controller.LastWriterWrite{Value: "w3", Accept: []string{settled}}, refused: true,
 			wantWriter: "w2", wantRec: promotion(2)},
 	} {
 		werr, rerr := rec.RecordLastWriter(ctx, tc.rec, tc.write)
@@ -463,6 +466,14 @@ func TestEnvtest_LastWriterRecord(t *testing.T) {
 		got, err := controller.FailoverRecordFromAnnotations(stored.Annotations)
 		if err != nil {
 			t.Fatal(err)
+		}
+		grants := controller.LastWriterGrants(&stored)
+		if tc.wantWriter == grant {
+			if len(grants) != 1 || grants[0].Site != "dc2" || grants[0].Pod != "b" || !grants[0].At.Equal(at) {
+				t.Fatalf("grant round trip: %+v", grants)
+			}
+		} else if len(grants) > 0 {
+			t.Fatalf("grant survived settlement: %+v", grants)
 		}
 		if w := stored.Annotations[v1beta1.LastWriterAnnotation]; w != tc.wantWriter || got != tc.wantRec {
 			t.Fatalf("%s: stored %q with failover %d to %q, want %q with %d", tc.name, w, got.Sequence, got.LastFailoverTarget, tc.wantWriter, tc.wantRec.Sequence)

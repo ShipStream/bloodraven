@@ -174,7 +174,9 @@ func TestWritePause_HandoffPromotionAwaitingItsFirstPoll(t *testing.T) {
 	dc2.mu.Lock()
 	dc2.readOnly, dc2.err = false, errors.New("i/o timeout")
 	dc2.mu.Unlock()
-	tm.recordHandoffPromotion(ctx, "dc1", "dc2", "")
+	if err := tm.recordHandoffPromotion(ctx, "dc1", "dc2", ""); err != nil {
+		t.Fatal(err)
+	}
 	u.setPhase(v1beta1.UpdatePhaseUpdateOldPrimary)
 	tm.Poll(ctx)
 	requireVerdict(t, tm, v1beta1.ReasonPlannedWritePause, "promotion of dc2")

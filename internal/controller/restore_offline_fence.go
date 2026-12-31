@@ -682,6 +682,8 @@ func (r *TopologyManagerRunner) prepareRestoreRepair(ctx context.Context, nn typ
 		var pod string
 		if id.identified {
 			pod = tm.observeSQL(site, id.probe, start, tm.clock.Now())
+		}
+		if id.identified || tm.pendingGrantSite("") != "" {
 			if err := tm.writerAdmits(c, site, pod); err != nil {
 				return fmt.Errorf("repair of %s: %w", site, err)
 			}

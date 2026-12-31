@@ -307,6 +307,9 @@ func groupPods(ctx context.Context, reader client.Reader, fg *v1beta1.MysqlFailo
 		client.MatchingLabels{labelAppName: "mysql", labelInstance: fg.Name}); err != nil {
 		return nil, err
 	}
+	if pods.Continue != "" {
+		return nil, fmt.Errorf("incomplete pod list for group %s/%s", fg.Namespace, fg.Name)
+	}
 	return pods.Items, nil
 }
 

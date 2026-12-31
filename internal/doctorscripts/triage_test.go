@@ -25,6 +25,7 @@ for a in "$@"; do [[ "$a" == json ]] && { echo '{}'; exit 0; }; done
 expr=$(printf '%s\n' "$@" | sed -n 's/^jsonpath=//p')
 case "$expr" in
   *planned-failover-terminal*) st marker ;;
+  *last-writer*) st writer ;;
   *'type=="AutomaticFailoverHeld"'*) st cond ;;
   '{.status.plannedFailoverHold.runID}{" reason="'*) h=$(st holdrun); [[ -n "$h" ]] && printf '%s reason=PromotionUnconfirmed a->b ambiguousSites=' "$h" ;;
   '{.status.plannedFailoverHold.runID}') st holdrun ;;
@@ -48,6 +49,7 @@ exit 0
 `
 
 type triageCase struct {
+	writer                                             string
 	marker, cond, holdRun, phase, pfRun, outcome, wait string
 	idAssignment, failedCreate                         string
 	// mysqlExits is what the pods' mysql container exit query prints.
@@ -72,7 +74,7 @@ func runTriage(t *testing.T, c triageCase, withJQ bool) string {
 	if err := os.WriteFile(filepath.Join(bin, "kubectl"), []byte(fakeTriageKubectl), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for name, v := range map[string]string{"marker": c.marker, "cond": c.cond, "holdrun": c.holdRun,
+	for name, v := range map[string]string{"writer": c.writer, "marker": c.marker, "cond": c.cond, "holdrun": c.holdRun,
 		"phase": c.phase, "pfrun": c.pfRun, "outcome": c.outcome, "wait": c.wait, "mysqlexits": c.mysqlExits,
 		"idassign": c.idAssignment, "failedcreate": c.failedCreate,
 		"rcpods": c.rcPods, "rclast": c.rcLast, "rcsql": c.rcSQL, "rcsqlfail": c.rcSQLFail, "updatephase": c.updatePhase} {
@@ -673,5 +675,15 @@ func TestTriageReportsRestartCost(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTriageLastWriterGrants(t *testing.T) {
+	c := triageCase{writer: `{"v":1,"site":"dc1","pods":[{"pod":"a"}],"grants":[{"site":"dc2","pod":"lost","by":"handoff"},{"site":"dc3","pod":"","by":"planned:r"}]}`}
+	for _, jq := range []bool{true, false} {
+		out := runTriage(t, c, jq)
+		if !strings.Contains(out, "Unrecorded write grants") || !strings.Contains(out, "lost") || !strings.Contains(out, "planned:r") {
+			t.Errorf("missing grant details (jq=%v)", jq)
+		}
 	}
 }

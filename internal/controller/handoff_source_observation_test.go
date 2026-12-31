@@ -31,7 +31,9 @@ func TestHandoffPromotion_UnreadableFencedSourceIsNotWritable(t *testing.T) {
 	dc2.mu.Lock()
 	dc2.readOnly = false
 	dc2.mu.Unlock()
-	tm.recordHandoffPromotion(ctx, "dc1", "dc2", "")
+	if err := tm.recordHandoffPromotion(ctx, "dc1", "dc2", ""); err != nil {
+		t.Fatal(err)
+	}
 
 	tm.Poll(ctx)
 
@@ -74,7 +76,9 @@ func TestHandoffPromotion_AnsweringSourceKeepsItsAnswer(t *testing.T) {
 	dc2.readOnly = false
 	dc2.mu.Unlock()
 	// Something made dc1 writable again after the handoff's fence.
-	tm.recordHandoffPromotion(ctx, "dc1", "dc2", "")
+	if err := tm.recordHandoffPromotion(ctx, "dc1", "dc2", ""); err != nil {
+		t.Fatal(err)
+	}
 	tm.Poll(ctx)
 
 	tm.mu.RLock()
@@ -268,7 +272,9 @@ func TestHandoffPromotion_PollFromBeforeTheFenceDoesNotConsumeTheMarker(t *testi
 	dc2.mu.Lock()
 	dc2.readOnly = false
 	dc2.mu.Unlock()
-	tm.recordHandoffPromotion(ctx, "dc1", "dc2", "")
+	if err := tm.recordHandoffPromotion(ctx, "dc1", "dc2", ""); err != nil {
+		t.Fatal(err)
+	}
 	close(blocking.release)
 	<-done
 

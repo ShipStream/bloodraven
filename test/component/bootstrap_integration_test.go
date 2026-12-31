@@ -468,6 +468,10 @@ func TestFreshDeploy_SeedAuthoritySupersededByNewPrimary(t *testing.T) {
 		t.Fatalf("active site = %q, want dc2", got)
 	}
 
+	// The manual move can start a clone back into dc1. Re-assertion
+	// waits for a promotable peer's clone, so let it finish before
+	// testing which site recovers in the next three polls.
+	waitForPhase(t, h.tm, controller.BootstrapPhaseDone, 2*time.Second)
 	_ = dc2.SetSuperReadOnly(context.Background(), true)
 	expirePendingPromotion(h)
 	h.pollN(3)

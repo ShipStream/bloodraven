@@ -239,6 +239,9 @@ func (f *FailoverController) executeEmergency(ctx context.Context, candidate mys
 	}
 	// No write is granted unless the gate proves every member.
 	gate := func(selfPod string) error {
+		if opts.refreshCandidate != nil {
+			opts.refreshCandidate()
+		}
 		if len(members) == 0 && opts.CandidatePodGate != nil {
 			// No other site to fence: the candidate's own site may still
 			// hold another writable pod.
@@ -287,10 +290,18 @@ func (f *FailoverController) executeEmergency(ctx context.Context, candidate mys
 		return "", err
 	}
 	return f.promote(ctx, candidate, candidateSite, promoteOptions{
-		observe:      opts.ObservePromoted,
-		before:       opts.ObserveCandidate,
-		required:     required,
-		gate:         gate,
+		observe:  opts.ObservePromoted,
+		before:   opts.ObserveCandidate,
+		required: required,
+		gate: func(selfPod string) error {
+			if err := gate(selfPod); err != nil {
+				return err
+			}
+			if opts.admitCandidate != nil {
+				return opts.admitCandidate(selfPod)
+			}
+			return nil
+		},
 		candidatePod: opts.CandidatePod,
 		onlyPod:      opts.OnlyPod,
 		attempt:      attempt,
@@ -782,11 +793,13 @@ func (f *FailoverController) promoteVerifiedWith(ctx context.Context, candidate 
 // The maintenance handoff passes its gate (the pinned re-proof of its
 // source's fence) and its confirmation hook.
 type promoteHooks struct {
-	// before runs immediately before each statement, with the stage it
-	// sends; the planned failover records it in its promotion memo.
+	// before and after bracket the statement for the simulator. A yield
+	// in before can invalidate the grant before dispatch.
 	before func(promoteMemoStage)
-	// after runs after each statement returns.
-	after func()
+	after  func()
+	// sending advances the planned promotion memo after the last local
+	// refusal point. Once we call MySQL even a lost reply counts as sent.
+	sending func(promoteMemoStage)
 	// gate runs immediately before SET super_read_only=OFF; an error
 	// stops the promotion with nothing written by this attempt.
 	gate func(ctx context.Context) error
@@ -808,8 +821,11 @@ type promoteHooks struct {
 	// most once per run and process. nil sends it on every attempt.
 	flush func(send func())
 	// granting, when set, is asked right before the clears, after gate, with
-	// the session they run on (HandoffOptions.Granting).
-	granting func(ctx context.Context, sess mysql.Session) (withdraw func(), err error)
+	// the session they run on. Repeat gate after waiting for storage.
+	granting func(ctx context.Context, sess mysql.Session, recheck func(context.Context) error) (*grantDispatch, error)
+	// checkClear repeats the local exclusions before each clear and at
+	// dispatch. A sibling can return while the first clear waits on MySQL.
+	checkClear func() error
 	// confirmed, when set, receives the pod of the server the clears made
 	// writable: read on sess right after them (V8), so it names the pod
 	// the promotion reached, never one an earlier observation left. A read
@@ -824,21 +840,32 @@ func (h promoteHooks) send(ctx context.Context, s promoteMemoStage, stmt func(co
 			return err
 		}
 	}
+	clear := s == promoteMemoSROClearSent || s == promoteMemoROClearSent
+	if clear && h.checkClear != nil {
+		if err := h.checkClear(); err != nil {
+			return err
+		}
+	}
 	if h.before != nil {
 		h.before(s)
 	}
-	var err error
-	if h.statementTimeout > 0 {
-		stmtCtx, cancel := context.WithTimeout(ctx, h.statementTimeout)
-		err = stmt(stmtCtx)
-		cancel()
-	} else {
-		err = stmt(ctx)
-	}
 	if h.after != nil {
-		h.after()
+		defer h.after()
 	}
-	return err
+	if h.statementTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, h.statementTimeout)
+		defer cancel()
+	}
+	if clear && h.checkClear != nil {
+		if err := h.checkClear(); err != nil {
+			return err
+		}
+	}
+	if h.sending != nil {
+		h.sending(s)
+	}
+	return stmt(ctx)
 }
 
 // promoteVerifiedFrom resumes the staged pinned promotion on sess from the
@@ -921,29 +948,43 @@ func (f *FailoverController) promoteVerifiedFrom(ctx context.Context, sess mysql
 			return "", reached, err
 		}
 	}
-	withdraw := func() {}
+	var dispatch *grantDispatch
 	if h.granting != nil {
-		w, err := h.granting(ctx, sess)
+		w, err := h.granting(ctx, sess, h.gate)
 		if err != nil {
 			return "", reached, err
 		}
-		withdraw = w
+		dispatch = w
 	}
-	if err := h.send(ctx, promoteMemoSROClearSent, func(c context.Context) error { return sess.SetSuperReadOnly(c, false) }); err != nil {
-		withdraw()
+	sendClear := func(stage promoteMemoStage, set func(context.Context, bool) error) (bool, error) {
+		sent := false
+		err := h.send(ctx, stage, func(c context.Context) error {
+			sent = true
+			return set(c, false)
+		})
+		if !sent {
+			f.logger.Warn("promotion clear refused before dispatch", "site", candidateSite, "statement", stage.statement(), "error", err)
+		}
+		return sent, err
+	}
+	// Only a refusal before the first dispatch proves neither clear
+	// reached the server in this attempt. Never withdraw an earlier send.
+	if sent, err := sendClear(promoteMemoSROClearSent, sess.SetSuperReadOnly); err != nil {
+		if !sent && dispatch != nil {
+			dispatch.withdraw()
+		}
 		return "", reached, err
 	}
-	sent := false
-	if err := h.send(ctx, promoteMemoROClearSent, func(c context.Context) error {
-		sent = true
-		return sess.SetReadOnly(c, false)
-	}); err != nil {
-		if !sent {
-			withdraw()
-		}
-		// The statement may have applied: the proven set comes back with
-		// the error, so a caller that confirms the candidate writable can
-		// record the promotion it made.
+	sent, err := sendClear(promoteMemoROClearSent, sess.SetReadOnly)
+	// The first statement was acknowledged. Only a refusal or a
+	// successful reply bounds the second. A timeout cannot bound a SET
+	// that may still be executing inside MySQL.
+	if dispatch != nil && (!sent || err == nil) {
+		dispatch.acknowledged()
+	}
+	if err != nil {
+		// The first clear was sent even if the second was refused. Keep
+		// the grant and the proven set for a caller confirming the writer.
 		return promotionGtid, promoteStageWriteAttempted, err
 	}
 	if h.confirmed != nil {

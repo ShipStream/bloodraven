@@ -439,10 +439,26 @@ func TestRegistry_SlotSharedByGenerationsAndDroppedByRestart(t *testing.T) {
 	}
 }
 
+// The grant patch changes the interleavings that reach two completed
+// promotions before a scheduled late write. Pin this coverage independently
+// of the random range. Both the stale call and its original patch must run.
+func TestPlannedTrial_ReplaysEarlierPromotionAfterGrant(t *testing.T) {
+	tr := twoSiteHandTrial(15, true, 115)
+	tr.Actors = Actors{Enabled: true, Ops: []Op{
+		{At: 30, Kind: OpPlannedFailover, Site: "beta"},
+		{At: 70, Kind: OpPlannedFailover, Site: "alpha"},
+		{At: 110, Kind: OpOOBLateWrite},
+	}}
+	r := RunTrial(tr, true, nil)
+	if r.Failed() || r.Planned.Counts["oobReplayed"] != 1 || r.Planned.Counts["oobLateRefused"] != 1 {
+		t.Fatalf("expected an earlier promotion replay and a refused stale patch: %v, outcomes %v, counts %v", r.Violations, r.Planned.Outcomes, r.Planned.Counts)
+	}
+}
+
 // TestPlannedTrial_ExercisesTheActorOps: over a fixed range the actors
 // reach every part of the machinery: runs of every outcome class through the
 // production engine, ordered updates, manager replacements with an in-flight
-// window, pod replacements (some regressed), late out-of-band replays and
+// window, pod replacements (some regressed) and
 // restarted promoted targets. A generator or harness change that quietly
 // drops one fails here.
 func TestPlannedTrial_ExercisesTheActorOps(t *testing.T) {
@@ -469,7 +485,7 @@ func TestPlannedTrial_ExercisesTheActorOps(t *testing.T) {
 			}
 		}
 	}
-	for _, k := range []string{"enginePasses", "updatesStarted", "managersReplaced", "oobReplayed", "promotedTargetRestarted"} {
+	for _, k := range []string{"enginePasses", "updatesStarted", "managersReplaced", "promotedTargetRestarted"} {
 		if counts[k] == 0 {
 			t.Errorf("counter %s never moved (counts %v)", k, counts)
 		}

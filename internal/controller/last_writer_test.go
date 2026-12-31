@@ -603,7 +603,7 @@ func TestTargetPodGate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = tm.targetPodGate(ctx, "dc2", sess)
+		_, err = tm.targetPodGate(ctx, "dc2", holdOwnerHandoff, sess, nil)
 		return err
 	}
 	setup := func(t *testing.T) (*TopologyManager, *mockMySQL) {
@@ -935,20 +935,24 @@ func TestAttemptSessionsEnded_WhenThePodsStopped(t *testing.T) {
 func TestLastWriter_RunnerStartsAgainFromAnothersRecord(t *testing.T) {
 	ctx := context.Background()
 	r, c, fg, _ := lifecycleRunner(t)
+	r.SetAPIReader(c)
 	nn := FailoverGroupNamespacedName(fg)
 	mustSync(t, r)
 	first := registeredManager(r, nn)
-	first.tm.fence.mu.Lock()
-	first.tm.fence.writer.site, first.tm.fence.writer.pods, first.tm.fence.writer.mustStore = "dc1", []string{"a"}, true
-	first.tm.fence.mu.Unlock()
+	// The live runner can write status between GET and PATCH. Install
+	// only the foreign annotation before making the local set dirty.
 	stored := getFGByKey(t, c, nn)
+	base := stored.DeepCopy()
 	if stored.Annotations == nil {
 		stored.Annotations = map[string]string{}
 	}
 	stored.Annotations[v1beta1.LastWriterAnnotation] = writerJSON(t, string(fg.UID), FailoverRecord{}, nil, "dc1", "z")
-	if err := c.Update(ctx, stored); err != nil {
+	if err := c.Patch(ctx, stored, client.MergeFrom(base)); err != nil {
 		t.Fatal(err)
 	}
+	first.tm.fence.mu.Lock()
+	first.tm.fence.writer.site, first.tm.fence.writer.pods, first.tm.fence.writer.mustStore = "dc1", []string{"a"}, true
+	first.tm.fence.mu.Unlock()
 	if err := first.tm.flushLastWriter(ctx); !errors.Is(err, errLastWriterForeign) || first.tm.RehydrationRequested() == "" {
 		t.Fatalf("flush = %v, rehydration %q", err, first.tm.RehydrationRequested())
 	}
@@ -975,7 +979,7 @@ func TestLastWriter_UnrecordedGrantHoldsOtherSitesBack(t *testing.T) {
 	note := func() {
 		tm.fence.mu.Lock()
 		defer tm.fence.mu.Unlock()
-		tm.noteUnrecordedGrantLocked("dc2", lost, tm.clock.Now())
+		tm.noteWriteGrantLocked("dc2", lost, holdOwnerHandoff, tm.clock.Now())
 	}
 	note()
 	for range 5 {
@@ -1011,7 +1015,7 @@ func TestTargetGrantSettled(t *testing.T) {
 	note := func(pod string) {
 		tm.fence.mu.Lock()
 		defer tm.fence.mu.Unlock()
-		tm.noteUnrecordedGrantLocked("dc2", pod, clk.Now())
+		tm.noteWriteGrantLocked("dc2", pod, holdOwnerHandoff, clk.Now())
 	}
 	if err := tm.targetGrantSettled(ctx, tgt); err != nil {
 		t.Errorf("nothing was granted: %v", err)
@@ -1058,7 +1062,7 @@ func TestOtherGrantOutstanding_UnnamedPodNobodyHeard(t *testing.T) {
 	replacement := gatePod("dc2")
 	tm.fence.mu.Lock()
 	tm.fence.pods["dc2"] = nil
-	tm.noteUnrecordedGrantLocked("dc2", "", clk.Now())
+	tm.noteWriteGrantLocked("dc2", "", holdOwnerHandoff, clk.Now())
 	tm.fence.mu.Unlock()
 	outstanding := func() error {
 		podReport{site: "dc1", pod: gatePod("dc1"), state: sidecar.FenceStateFenced}.ask(tm)
@@ -1095,12 +1099,12 @@ func testEndAfterThePoll(t *testing.T, named bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tm.targetPodGate(context.Background(), "dc2", sess); err != nil {
+	if _, err := tm.targetPodGate(context.Background(), "dc2", holdOwnerHandoff, sess, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !named {
 		tm.fence.mu.Lock()
-		tm.noteUnrecordedGrantLocked("dc2", "", clk.Now())
+		tm.noteWriteGrantLocked("dc2", "", holdOwnerHandoff, clk.Now())
 		tm.fence.mu.Unlock()
 		tm.notePromotionConfirmed("dc2", mysql.IdentityProbe{Hostname: pod}, clk.Now(), clk.Now())
 		tm.fence.mu.Lock()
@@ -1198,7 +1202,7 @@ func TestLastWriter_EndBetweenTheClearsAndTheRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tm.targetPodGate(context.Background(), "dc2", sess); err != nil {
+	if _, err := tm.targetPodGate(context.Background(), "dc2", holdOwnerHandoff, sess, nil); err != nil {
 		t.Fatal(err)
 	}
 	clk.Advance(5 * time.Second)
@@ -1218,13 +1222,14 @@ func TestLastWriter_EndBetweenTheClearsAndTheRecord(t *testing.T) {
 	}
 }
 
-// read_only was never cleared, so nothing is left to exclude.
-func TestTargetPodGate_WithdrawnWhenNothingWasGranted(t *testing.T) {
+// Restore the earlier note only when neither statement was dispatched.
+func TestTargetPodGate_WithdrawnOnlyBeforeDispatch(t *testing.T) {
 	refused := errors.New("the pass lost its claim")
 	for name, tc := range map[string]struct {
 		clearErr error
 		refuseAt int // the statement before which the guard refuses
 	}{
+		"refused before either clear":                {refuseAt: 1},
 		"the super_read_only clear failed":           {clearErr: errors.New("connection lost")},
 		"refused before the read_only clear is sent": {refuseAt: 2},
 	} {
@@ -1233,7 +1238,7 @@ func TestTargetPodGate_WithdrawnWhenNothingWasGranted(t *testing.T) {
 			tm, _, db, clk := newGateTopologyManager(t)
 			pollN(tm, 2)
 			tm.fence.mu.Lock()
-			tm.noteUnrecordedGrantLocked("dc2", gatePod("dc2"), clk.Now())
+			tm.noteWriteGrantLocked("dc2", gatePod("dc2"), holdOwnerHandoff, clk.Now())
 			tm.fence.mu.Unlock()
 			before := tm.fence.unrecorded["dc2"]
 			clk.Advance(time.Second)
@@ -1246,7 +1251,9 @@ func TestTargetPodGate_WithdrawnWhenNothingWasGranted(t *testing.T) {
 			}
 			statements := 0
 			if _, _, err := tm.failover.promoteVerifiedFrom(ctx, sess, nil, "dc2", nil, PromotionStageReplicaReset, promoteHooks{
-				granting: func(ctx context.Context, s mysql.Session) (func(), error) { return tm.targetPodGate(ctx, "dc2", s) },
+				granting: func(ctx context.Context, s mysql.Session, recheck func(context.Context) error) (*grantDispatch, error) {
+					return tm.targetPodGate(ctx, "dc2", holdOwnerHandoff, s, recheck)
+				},
 				guard: func() error {
 					if statements++; statements == tc.refuseAt {
 						return refused
@@ -1256,8 +1263,18 @@ func TestTargetPodGate_WithdrawnWhenNothingWasGranted(t *testing.T) {
 			}); err == nil {
 				t.Fatal("setup: the promotion did not fail")
 			}
-			if got := tm.fence.unrecorded["dc2"]; got != before {
-				t.Errorf("the note is %+v, want the earlier one %+v", got, before)
+			got, want := tm.fence.unrecorded["dc2"], before
+			if tc.refuseAt != 1 {
+				want.at = clk.Now()
+				// A new dispatch cannot acknowledge the earlier grant,
+				// even if this attempt's first statement succeeded.
+				if got.sender == nil || got.sender == before.sender || !got.sender.acknowledgedAt.IsZero() {
+					t.Fatalf("expected a fresh, unacknowledged sender, got %+v", got.sender)
+				}
+				want.sender = got.sender
+			}
+			if got != want {
+				t.Errorf("the note is %+v, want %+v", got, want)
 			}
 		})
 	}

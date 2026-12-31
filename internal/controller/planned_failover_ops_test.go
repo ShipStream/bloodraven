@@ -485,7 +485,7 @@ func TestPromoteVerifiedFrom_StatementSequence(t *testing.T) {
 			m := &opsMySQL{uuid: opsUUIDB, ro: true, sro: true, repl: tc.repl, gtid: tc.gtid}
 			var memo []promoteMemoStage
 			hooks := promoteHooks{
-				before: func(s promoteMemoStage) { memo = append(memo, s) },
+				sending: func(s promoteMemoStage) { memo = append(memo, s) },
 				gate: func(context.Context) error {
 					m.mu.Lock()
 					m.stmts = append(m.stmts, "gate")

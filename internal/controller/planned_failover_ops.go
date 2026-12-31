@@ -1274,10 +1274,10 @@ func (p *runnerPlannedTopology) RecordPlannedPromotion(ctx context.Context, ref 
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
 		return 0, err
 	}
-	return tm.recordPlannedPromotion(ctx, ref, confirmedAt, watermark), nil
+	return tm.recordPlannedPromotion(ctx, ref, confirmedAt, watermark)
 }
 
-func (tm *TopologyManager) recordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) int64 {
+func (tm *TopologyManager) recordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) (int64, error) {
 	tm.mu.Lock()
 	done := tm.lastPlannedRunRecorded == ref.RunID
 	tm.lastPlannedRunRecorded = ref.RunID
@@ -1291,13 +1291,21 @@ func (tm *TopologyManager) recordPlannedPromotion(ctx context.Context, ref Plann
 		// as after a maintenance handoff. With the target no longer
 		// debounced (promotionAwaitingPoll), a stale Writable source would
 		// otherwise read as a split brain for FailureThreshold polls.
-		seq = tm.recordPromotion(ctx, confirmedAt, ref.Target, watermark, ref.Source)
+		var err error
+		seq, err = tm.recordPromotionBy(ctx, confirmedAt, confirmedAt, ref.Target, watermark, ref.Source, "")
+		if err != nil {
+			tm.mu.Lock()
+			tm.lastPlannedRunRecorded = ""
+			tm.mu.Unlock()
+			slot.update(ref.RunID, func(c *plannedClaim) { c.promotion = nil })
+			return 0, err
+		}
 		tm.mu.Lock()
 		tm.lastPlannedRunSequence = seq
 		tm.mu.Unlock()
 	}
 	slot.update(ref.RunID, func(c *plannedClaim) { c.promotion = &recordedPromotion{confirmedAt: confirmedAt, sequence: seq} })
-	return seq
+	return seq, nil
 }
 
 // ApplyDNS points DNS at the confirmed target while the claim is held.
@@ -1854,6 +1862,29 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	// none of their sets.
 	holders := tm.plannedSourceHolders(ctx, ref, live, liveErr)
 
+	// A replacement can have the same UUID and GTID set while the pod
+	// the clears went to still runs. Check before any channel repair or
+	// unfence. A decision to leave the source fenced (notably beside an
+	// already writable target) can finish without either operation.
+	restoreChannel := func(trust plannedSourceTrust) bool {
+		tm.settleReleaseGrant(ctx, ref.Source, ref.Target, holdOwnerPlanned+ref.RunID)
+		err := tm.targetGrantSettled(ctx, tgt)
+		if site := tm.pendingGrantSite(ref.Target); site != "" {
+			err = fmt.Errorf("site %q still has an unrecorded write grant", site)
+		}
+		if err != nil {
+			if res.Outcome != "" {
+				res.Warnings = append(res.Warnings, v1beta1.PlannedFailoverWarningTargetReplicationNotRestored)
+			} else {
+				tm.logger.Warn("planned failover: rollback waits before it unfences the source",
+					"runId", ref.RunID, "site", ref.Source, "reason", err)
+			}
+			return false
+		}
+		tm.restorePlannedTargetChannel(ctx, p, ref, src, tgt, live, liveErr, F, fErr, trust, &res)
+		return true
+	}
+
 	// The source as it is now.
 	id, idErr := readSourceIdentity(ctx, pooledIdentity{src.mysql})
 	if idErr == nil && !id.readOnly {
@@ -1916,8 +1947,8 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 		// set and everything the target holds, or the target is not pointed
 		// at it (plannedSourceTrustFor).
 		trust := tm.plannedSourceTrustFor(ref.Source, attributed, id.uuid, id.gtid, F, fErr, live, liveErr, holders)
-		tm.restorePlannedTargetChannel(ctx, p, ref, src, tgt, live, liveErr, F, fErr, trust, &res)
 		res.Outcome = v1beta1.PlannedFailoverOutcomeRolledBack
+		restoreChannel(trust)
 		return res, nil
 	}
 	// The target must read super_read_only=ON before its channel is
@@ -1951,7 +1982,7 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 		}
 		// The target's channel is not re-pointed at a source whose
 		// identity cannot be verified; one this run removed is reported.
-		tm.restorePlannedTargetChannel(ctx, p, ref, src, tgt, live, liveErr, F, fErr, leftTrust, &res)
+		restoreChannel(leftTrust)
 		return res, nil
 	}
 	if len(peers.writable) > 0 {
@@ -1994,7 +2025,7 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	case pinned.uuid != id.uuid:
 		res.Outcome = v1beta1.PlannedFailoverOutcomeSourceLeftFenced
 		res.Warnings = append(res.Warnings, v1beta1.PlannedFailoverWarningFenceNotAttributable)
-		tm.restorePlannedTargetChannel(ctx, p, ref, src, tgt, live, liveErr, F, fErr, trust, &res)
+		restoreChannel(trust)
 		return res, nil
 	case !lost.IsEmpty() && !pinned.readOnly:
 		// Made writable between the pooled read and this one: a second
@@ -2018,20 +2049,13 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 			"sourceGtid", truncateGtidSet(pinned.gtid), "targetGtid", truncateGtidSet(live.gtidRaw),
 			"lostTransactions", lost.TransactionCount(), "lostGtid", truncateGtidSet(lost.String()))
 		res.Outcome = v1beta1.PlannedFailoverOutcomeSourceLeftFenced
-		tm.restorePlannedTargetChannel(ctx, p, ref, src, tgt, live, liveErr, F, fErr, trust, &res)
+		restoreChannel(trust)
 		return res, nil
 	}
-	tm.restorePlannedTargetChannel(ctx, p, ref, src, tgt, live, liveErr, F, fErr, trust, &res)
 	if !pinned.readOnly {
 		res.Outcome = v1beta1.PlannedFailoverOutcomeRolledBack
-		return res, nil
 	}
-	if err := tm.targetGrantSettled(ctx, tgt); err != nil {
-		// The target was fenced above, on a pod the run's clears did not go
-		// to: retried until rollbackDeadline, and the source stays fenced
-		// then.
-		tm.logger.Warn("planned failover: rollback waits before it unfences the source",
-			"runId", ref.RunID, "site", ref.Source, "reason", err)
+	if !restoreChannel(trust) || !pinned.readOnly {
 		return res, nil
 	}
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
@@ -2080,7 +2104,7 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	}); err != nil || ro {
 		return res, nil
 	}
-	tm.forgetOtherUnrecordedGrants(ref.Source)
+	tm.forgetOtherUnrecordedGrants(ref.Source, ref.Target)
 	res.Outcome, res.Unfenced = v1beta1.PlannedFailoverOutcomeRolledBack, true
 	return res, nil
 }
@@ -2641,18 +2665,31 @@ func (tm *TopologyManager) promotePlannedRun(ctx context.Context, p *runnerPlann
 		}
 		return *verdict, nil
 	}
-	if stage == PromotionStageNotStarted || stage == PromotionStageReplicaStopped {
-		// A configured channel proves no process ever cleared the target's
-		// super_read_only for this run (RESET REPLICA ALL precedes it), so
-		// a re-run with no memo starts one here: from now on it proves no
-		// write until this process sends the clear, and a failed STOP or
-		// RESET is not reported as a possible write.
-		p.startPromoteMemo(ref.RunID)
+	if !haveMemo && (stage == PromotionStageNotStarted || stage == PromotionStageReplicaStopped) {
+		// RESET precedes the clears, but a replacement can have a
+		// configured channel, the same UUID and the same GTIDs. An
+		// outstanding grant still covers the original server. Preserve
+		// the missing memo's uncertainty across STOP, RESET and retries.
+		h := tm.lockFenceHolder()
+		g := h.fence.unrecorded[ref.Target]
+		h.fence.mu.Unlock()
+		if !g.writeAhead {
+			p.startPromoteMemo(ref.RunID)
+		}
 	}
 	if stage == PromotionStageWritable {
-		// Writable with F and only own extras: the clears already ran
-		// (in an earlier pass or process). Authority moves as on the path
-		// that sends them, before the confirm.
+		// The channel and UUID identify the stage, not the pod. A
+		// replacement can serve the same data on a different node.
+		if tm.fenceGateEnabled() {
+			ok, err := tm.bindWritableResume(ctx, ref, sess)
+			if err != nil {
+				return unconfirmed(stage), nil
+			}
+			if !ok {
+				return PromoteOutcome{Stage: stage, Kind: PromoteInconsistent, Reason: v1beta1.PlannedFailoverReasonForeignWritable,
+					Sites: []string{ref.Target}, TargetServerUUID: U, TargetReachable: true, MayHaveWritten: true}, nil
+			}
+		}
 		tm.deploymentPromotionExecuted(ref.Target)
 		out := tm.confirmPlannedPromotion(ctx, p, ref, pf, sess, F, U)
 		out.Stage = PromotionStageWritable
@@ -2668,22 +2705,23 @@ func (tm *TopologyManager) promotePlannedRun(ctx context.Context, p *runnerPlann
 	lastStmt := ""
 	hooks := promoteHooks{
 		before: func(s promoteMemoStage) {
-			p.notePromoteSent(ref.RunID, s)
 			lastStmt = s.statement()
 			p.hooks.stmt(true, ref.Target, lastStmt)
 		},
-		after: func() { p.hooks.stmt(false, ref.Target, lastStmt) },
+		after:   func() { p.hooks.stmt(false, ref.Target, lastStmt) },
+		sending: func(s promoteMemoStage) { p.notePromoteSent(ref.RunID, s) },
 		gate: func(gateCtx context.Context) error {
 			w, gtid, err := tm.plannedPreWriteGate(gateCtx, p, ref, pf, sess, F, U, stage == PromotionStageWasWritable)
 			gateWarnings, gateGtid = w, gtid
 			return err
 		},
-		granting: func(gateCtx context.Context, sess mysql.Session) (func(), error) {
-			withdraw, err := tm.targetPodGate(gateCtx, ref.Target, sess)
+		checkClear: func() error { return tm.checkTargetClear(ref.Target) },
+		granting: func(gateCtx context.Context, sess mysql.Session, recheck func(context.Context) error) (*grantDispatch, error) {
+			dispatch, err := tm.targetPodGate(gateCtx, ref.Target, holdOwnerPlanned+ref.RunID, sess, recheck)
 			if err != nil {
 				return nil, fmt.Errorf("planned failover: the target %w", err)
 			}
-			return withdraw, nil
+			return dispatch, nil
 		},
 		// The claim and the leader are re-checked immediately before
 		// every statement, including the SRO clear right after the
@@ -2732,12 +2770,10 @@ func (tm *TopologyManager) promotePlannedRun(ctx context.Context, p *runnerPlann
 	case errors.Is(err, errLeaderLost) || errors.Is(err, errClaimLost) || errors.Is(err, errSiteNotFound):
 		return PromoteOutcome{}, err
 	case errors.Is(err, errCandidateGTIDMismatch) || errors.As(err, &divergent):
-		// The GTID proofs run only on the configured-channel stages
-		// (NotStarted, ReplicaStopped), before the gate and the SRO clear:
-		// the channel proved no SRO clear ever ran on this server (RESET
-		// REPLICA ALL precedes it), cross process too.
+		// This attempt stopped before the clears. An earlier attempt
+		// may still have sent them to another pod.
 		return PromoteOutcome{Kind: PromoteAborted, Stage: stage, Reason: v1beta1.PlannedFailoverReasonTargetChanged,
-			TargetServerUUID: U, TargetReachable: true}, nil
+			TargetServerUUID: U, TargetReachable: true, MayHaveWritten: !p.memoProvesNoWrite(ref.RunID)}, nil
 	case err != nil:
 		return unconfirmed(stage, gateWarnings...), nil
 	}
@@ -2760,6 +2796,59 @@ func (tm *TopologyManager) promotePlannedRun(ctx context.Context, p *runnerPlann
 		tm.failover.logger.Info("failover complete", "promotedSite", ref.Target, "promotionGtid", promotionGtid)
 	}
 	return out, nil
+}
+
+// bindWritableResume reads the identity on the session that proved U
+// and F and will confirm the promotion. On disagreement, preserve the
+// writable observation alongside the grant without publishing authority.
+func (tm *TopologyManager) bindWritableResume(ctx context.Context, ref PlannedRunRef, sess mysql.Session) (bool, error) {
+	start := tm.clock.Now()
+	id, err := probeSessionIdentity(ctx, sess)
+	if err != nil {
+		return false, err
+	}
+	pod := tm.observeGrantProbe(ref.Target, id, start)
+	if !id.probe.Writable() {
+		return false, errors.New("the resumed target is no longer writable")
+	}
+	tm.mu.Lock()
+	tm.fence.mu.Lock()
+	if tm.retired || tm.heir.Load() != nil || tm.stopped.Load() || ctx.Err() != nil {
+		tm.fence.mu.Unlock()
+		tm.mu.Unlock()
+		return false, errPlannedManagerReplaced
+	}
+	now := tm.clock.Now()
+	g, noted := tm.fence.unrecorded[ref.Target]
+	excluded := tm.writersExcludedLocked(ref.Target, pod, "", "", now)
+	quiet, _ := tm.peerPodsNotWritableLocked(ref.Target, pod, now)
+	ok := pod != "" && excluded.ok && quiet && !tm.fence.writer.foreign && tm.pendingGrantSiteLocked(ref.Target, now) == ""
+	disagrees := noted && pod != "" && g.pod != "" && g.pod != pod && !tm.stoppedLocked(ref.Target, g.pod)
+	if disagrees {
+		ok = false
+	}
+	if !ok {
+		tm.observeWriterLocked(ref.Target, pod, tm.inMemoryFailoverRecordLocked(), now)
+	} else {
+		// Bind the later record to this pin, including across a manager
+		// handover between confirmation and the record pass.
+		if !noted || g.pod != pod {
+			tm.noteWriteGrantLocked(ref.Target, pod, holdOwnerPlanned+ref.RunID, now)
+		}
+		tm.getSite(ref.Target).writablePod = pod
+		tm.promotedPodNoted = ref.Target
+	}
+	tm.fence.mu.Unlock()
+	tm.mu.Unlock()
+	if !ok {
+		tm.flushLastWriterSoon(ctx)
+		if disagrees {
+			tm.logger.Error("promotion not recorded: the writable pod disagrees with the write grant", "fg", tm.cfg.Name, "site", ref.Target, "pod", g.pod, "writablePod", pod)
+		} else {
+			tm.logger.Error("promotion not recorded: the resumed writer could not be verified", "fg", tm.cfg.Name, "site", ref.Target, "writablePod", pod)
+		}
+	}
+	return ok, nil
 }
 
 // errPlannedManagerReplaced: the topology manager that classified the
@@ -2859,14 +2948,15 @@ func (tm *TopologyManager) plannedPreWriteGate(ctx context.Context, p *runnerPla
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
 		return nil, "", err
 	}
+	mayHaveWritten := wasWritable || !p.memoProvesNoWrite(ref.RunID)
 	refuse := func(kind PromoteOutcomeKind, reason v1beta1.PlannedFailoverReason, terminal v1beta1.PlannedFailoverOutcome, sites []string) error {
 		tm.logger.Warn("planned failover: pre-write gate refused", "runId", ref.RunID, "reason", string(reason), "sites", sites)
 		return &plannedGateRefusal{out: PromoteOutcome{Kind: kind, Reason: reason, Terminal: terminal, TargetServerUUID: U,
-			TargetReachable: true, MayHaveWritten: wasWritable, Sites: slices.Clone(sites)}}
+			TargetReachable: true, MayHaveWritten: mayHaveWritten, Sites: slices.Clone(sites)}}
 	}
 	// The target's role, per the current manager's configuration, right
 	// before the write (I001): nothing has been written by this attempt.
-	if err := tm.checkPlannedPromotionManager(p, ref, U, wasWritable); err != nil {
+	if err := tm.checkPlannedPromotionManager(p, ref, U, mayHaveWritten); err != nil {
 		var refusal *plannedGateRefusal
 		if errors.As(err, &refusal) {
 			return nil, "", refuse(PromoteAborted, v1beta1.PlannedFailoverReasonTargetNotPromotable, "", []string{ref.Target})

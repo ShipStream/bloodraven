@@ -474,7 +474,7 @@ func TestExecuteTargets_KeyringHeldFollowerIsNotRolled(t *testing.T) {
 				ExpectedSource: "primary-internal", KeyringRollBlocked: func(context.Context) error { return nil }},
 		},
 		func(_ context.Context, site string) error { applied = append(applied, site); return nil },
-		func(site, _ string) { t.Errorf("authority moved to %s", site) })
+		func(site, _ string) error { t.Errorf("authority moved to %s", site); return nil })
 	keyringHeld(t, err, "standby")
 	if got := strings.Join(applied, ","); got != "reader" || !slices.Equal(processed, []string{"reader"}) {
 		t.Fatalf("applied = %q, processed = %v, want only the reader rolled", got, processed)
@@ -494,7 +494,7 @@ func TestExecuteTargets_KeyringHeldStandbyKeepsTheActiveSite(t *testing.T) {
 				return &KeyringRollRefusedError{Site: "standby", Reason: "keys only its pod has"}
 			}}},
 		func(_ context.Context, site string) error { t.Errorf("rolled %s", site); return nil },
-		func(site, _ string) { t.Errorf("authority moved to %s", site) })
+		func(site, _ string) error { t.Errorf("authority moved to %s", site); return nil })
 	keyringHeld(t, err, "standby")
 	if len(processed) != 0 || fenced(active) || standby.Promoted {
 		t.Fatalf("processed = %v, active fenced = %v, standby promoted = %v; want nothing done", processed, fenced(active), standby.Promoted)
@@ -516,7 +516,7 @@ func TestExecuteTargets_KeyringHeldActiveSiteIsNotHandedOff(t *testing.T) {
 		[]UpdateTarget{{Name: "standby", Host: "standby-internal", Checker: standby, Promotable: true, Drifted: true,
 			ExpectedSource: "primary-internal", KeyringRollBlocked: func(context.Context) error { return nil }}},
 		func(_ context.Context, site string) error { applied = append(applied, site); return nil },
-		func(site, _ string) { t.Errorf("authority moved to %s", site) })
+		func(site, _ string) error { t.Errorf("authority moved to %s", site); return nil })
 	keyringHeld(t, err, "primary")
 	if got := strings.Join(applied, ","); got != "standby" || !slices.Equal(processed, []string{"standby"}) {
 		t.Fatalf("applied = %q, processed = %v, want the standby rolled", got, processed)

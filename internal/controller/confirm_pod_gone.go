@@ -107,6 +107,20 @@ func LastWriterPods(fg *v1beta1.MysqlFailoverGroup) (site string, open []string,
 	return "", nil, 0
 }
 
+// LastWriterGrant describes a possible writer outside the recorded
+// promotion. An empty pod means its session could not identify the pod.
+type LastWriterGrant = lastWriterGrantJSON
+
+// LastWriterGrants lists the write-ahead entries separately from the
+// last primary's pods, including grants at other sites.
+func LastWriterGrants(fg *v1beta1.MysqlFailoverGroup) []LastWriterGrant {
+	j, err := decodeLastWriter(fg.Annotations[v1beta1.LastWriterAnnotation])
+	if err != nil || (j.GroupUID != "" && j.GroupUID != string(fg.UID)) {
+		return nil
+	}
+	return j.Grants
+}
+
 // ConfirmPodGoneValue is the ConfirmPodGoneAnnotation value for a named pod
 // of site.
 func ConfirmPodGoneValue(fg *v1beta1.MysqlFailoverGroup, site, pod string) (string, error) {
@@ -213,6 +227,9 @@ func (tm *TopologyManager) podGoneView(site string) podGoneView {
 		v.polled = s.polledPod
 		v.fenced = !s.probeFailed && !s.lastAnswerWritable && s.superReadOnlyKnown && s.superReadOnly
 		v.seen = s.lastSeen
+		if v.active == site && (s.probeFailed || !s.lastAnswerWritable || s.polledPod != s.writablePod) {
+			v.polled = "" // cannot identify a sibling of the serving pod
+		}
 	}
 	return v
 }
@@ -297,6 +314,9 @@ func (tm *TopologyManager) settlePodGone(ctx context.Context, req confirmPodGone
 // podGoneStoredLocked reports whether every durable copy a restart reads says
 // that req's pod has ended. Callers hold tm.fence.mu.
 func (tm *TopologyManager) podGoneStoredLocked(req confirmPodGoneRequest) bool {
+	if tm.writerDurable() && !tm.grantEndStoredLocked(req.Site, req.Pod) {
+		return false
+	}
 	w := &tm.fence.writer
 	if w.storedEnded(req.Site, req.Pod) {
 		return true
@@ -325,7 +345,15 @@ func (tm *TopologyManager) decidePodGoneLocked(raw string, req confirmPodGoneReq
 	w := &tm.fence.writer
 	unrecorded, noted := tm.fence.unrecorded[req.Site]
 	proof := tm.fence.releaseProofs[req.Site]
-	unknown := (w.site == req.Site && slices.Contains(w.pods, "")) || (noted && !unrecorded.out && unrecorded.pod == "") || proof.unknownRelease()
+	unnamedGrant := noted && unrecorded.writeAhead && !unrecorded.taken && unrecorded.withdrawal == nil && unrecorded.includes("")
+	unknown := (w.site == req.Site && slices.Contains(w.pods, "")) || unnamedGrant ||
+		(noted && !unrecorded.writeAhead && !unrecorded.out && unrecorded.pod == "") || proof.unknownRelease()
+	sibling := req.Pod != "" && noted && !unrecorded.taken && unrecorded.siteWide() && view.polled != "" &&
+		req.Pod != view.polled && tm.grantPodListedLocked(req.Site, req.Pod)
+	// A named confirmation cannot account for unheard siblings. Only
+	// accept the broader statement with the verified writer as survivor.
+	serving := req.Pod == "" && unnamedGrant && !proof.unknownRelease() && w.site == req.Site && view.polled != "" &&
+		view.polled == req.Survivor && slices.Contains(w.pods, req.Survivor)
 	switch {
 	case req.Pod != "" && tm.stoppedLocked(req.Site, req.Pod):
 		if !tm.podGoneStoredLocked(req) {
@@ -334,7 +362,7 @@ func (tm *TopologyManager) decidePodGoneLocked(raw string, req confirmPodGoneReq
 		return podGoneDone, fmt.Sprintf("%s of site %s is recorded as stopped", name, req.Site)
 	case req.Pod != "" && w.site == req.Site && slices.Contains(w.excluded, req.Pod) && !tm.endedNeededLocked(podKey{req.Site, req.Pod}):
 		return podGoneDone, fmt.Sprintf("%s of site %s is excluded already; nothing waits for it", name, req.Site)
-	case view.active == req.Site:
+	case view.active == req.Site && !sibling && !serving:
 		return podGoneRefused, fmt.Sprintf("site %s is the active site; no decision waits for %s", req.Site, name)
 	case (req.Pod != "" && !tm.endedNeededLocked(podKey{req.Site, req.Pod})) || (req.Pod == "" && !unknown):
 		return podGoneRefused, fmt.Sprintf("%s of site %s is not one that may hold the last primary's writes (recorded: site %q, pods %s)",
@@ -349,6 +377,9 @@ func (tm *TopologyManager) decidePodGoneLocked(raw string, req confirmPodGoneReq
 	later(tm.fence.unaddressedAt[req.Site])
 	pods := []string{req.Pod}
 	if req.Pod == "" {
+		if unrecorded.withdrawal != nil {
+			return podGoneWaiting, "waiting for the pending write grant withdrawal to be stored"
+		}
 		if j, err := decodeLastWriter(w.stored); !stored && (err != nil || j.Generation != req.Record) {
 			return podGoneRefused, fmt.Sprintf("the record of the last primary's pods changed since the confirmation (it names record %d); look again", req.Record)
 		}
@@ -419,7 +450,16 @@ func (tm *TopologyManager) podGoneNamesLocked(req confirmPodGoneRequest) []strin
 	if req.Pod != "" {
 		return []string{req.Pod}
 	}
-	names := append([]string{tm.fence.unrecorded[req.Site].pod}, tm.fence.attemptCandidatePods[req.Site]...)
+	g, noted := tm.fence.unrecorded[req.Site]
+	names := append([]string{g.pod}, g.previousPods()...)
+	names = append(names, tm.fence.attemptCandidatePods[req.Site]...)
+	if noted && g.writeAhead && g.includes("") {
+		for name, r := range tm.fence.releaseProofs[req.Site].pods {
+			if r.listed {
+				names = append(names, name)
+			}
+		}
+	}
 	if w := &tm.fence.writer; w.site == req.Site {
 		names = append(names, w.pods...)
 	}
@@ -454,6 +494,32 @@ func (tm *TopologyManager) podGoneContentLocked(req confirmPodGoneRequest) lastW
 		}
 		j.Pods = []lastWriterPodJSON{{Pod: req.Survivor}}
 	}
+	// A confirmation of all but the survivor transfers an unnamed
+	// grant to it, unless the writer set above already names it.
+	for i, g := range j.Grants {
+		if g.Site != req.Site || (req.Pod != "" && !g.covers(req.Pod)) {
+			continue
+		}
+		switch {
+		case req.Pod == "" && !g.covers("") && g.covers(req.Survivor):
+			// An anonymous release observation can coexist with an
+			// independent grant to the survivor. Keep that grant intact.
+			j.Grants[i].Pod = req.Survivor
+			j.Grants[i].PreviousPods = nil
+		case req.Pod == "" && g.covers("") && req.Site != w.site:
+			j.Grants[i].Pod = req.Survivor
+			j.Grants[i].PreviousPods = nil
+			j.Grants[i].ClearsAcknowledgedForUID = ""
+		case req.Pod != "" && g.Pod != req.Pod:
+			j.Grants[i].PreviousPods = slices.DeleteFunc(g.PreviousPods, func(name string) bool { return name == req.Pod })
+		case req.Pod != "" && len(g.PreviousPods) > 0:
+			last := len(g.PreviousPods) - 1
+			j.Grants[i].Pod, j.Grants[i].PreviousPods = g.PreviousPods[last], g.PreviousPods[:last]
+		default:
+			j.Grants = slices.Delete(j.Grants, i, i+1)
+		}
+		break
+	}
 	confirmed := tm.confirmedEndsLocked()
 	for _, p := range tm.podGoneNamesLocked(req) {
 		if !tm.stoppedLocked(req.Site, p) {
@@ -473,12 +539,13 @@ func (tm *TopologyManager) podGoneLocked(req confirmPodGoneRequest) {
 	for _, p := range tm.podGoneNamesLocked(req) {
 		tm.noteEndedLocked(req.Site, p, endedConfirmed, now)
 	}
+	delete(tm.fence.grantRetry, req.Site)
 	if req.Pod != "" {
 		return
 	}
-	// Reaching this point with an unknown request required a fresh,
-	// fenced survivor and a full quiet window. Do not manufacture a
-	// site verdict, a permanent end for the survivor or a new grant.
+	// Clearing anonymous release evidence required a fresh, fenced
+	// survivor and a full quiet window. It supplies no site verdict,
+	// permanent end for the survivor or new grant.
 	if p := tm.fence.releaseProofs[req.Site]; p.unknownRelease() {
 		p.clearAnonymous()
 		p.compactedUntil, p.compactedWritable = time.Time{}, false
@@ -497,10 +564,15 @@ func (tm *TopologyManager) podGoneLocked(req confirmPodGoneRequest) {
 			}
 		}
 		w.pods = []string{req.Survivor}
-		delete(tm.fence.unrecorded, req.Site)
-	} else if noted && g.pod != req.Survivor {
-		g.pod = req.Survivor
-		tm.fence.unrecorded[req.Site] = g
+	}
+	if noted && !g.taken && g.withdrawal == nil && g.includes("") {
+		tm.dropGrantLocked(req.Site)
+		if w.site != req.Site {
+			// The attestation excludes every sibling, but says nothing
+			// about clears on the survivor. Keep that possibility open.
+			g.pod, g.previous, g.sender = req.Survivor, nil, nil
+			tm.fence.unrecorded[req.Site] = g
+		}
 	}
 	if tm.fence.podsGone == nil {
 		tm.fence.podsGone = make(map[string]podsGone)
@@ -738,6 +810,13 @@ func (tm *TopologyManager) unprovenPodsLocked(polled map[string]string, now time
 	}
 	for _, s := range sites {
 		if polled[s] == "" {
+			// A lost target blocks the source even with no replacement
+			// answering yet. Name the grant in the administrator's exit.
+			if pod, may := tm.unrecordedGrantLocked(s, now); may {
+				if _, armedAt, _ := tm.ghostFreeLocked(s, now, now); !tm.boundComesLocked(armedAt) {
+					return s, []string{pod}
+				}
+			}
 			continue
 		}
 		if v := tm.writersExcludedLocked(s, polled[s], "", "", now); !v.ok && len(v.open) > 0 && !tm.boundComesLocked(v.armedAt) {
@@ -769,7 +848,11 @@ func (tm *TopologyManager) noteUnprovenWriters() {
 	tm.mu.RUnlock()
 	tm.fence.mu.Lock()
 	u := &tm.fence.unproven
-	site, open := tm.unprovenPodsLocked(polled, now)
+	var site string
+	var open []string
+	if active == "" {
+		site, open = tm.unprovenPodsLocked(polled, now)
+	}
 	if site == "" {
 		u.since = time.Time{}
 		tm.fence.mu.Unlock()

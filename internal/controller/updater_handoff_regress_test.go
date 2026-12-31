@@ -99,7 +99,7 @@ func TestExecuteTargets_OldActiveIsRejoinedThroughTheGateAndTheCheck(t *testing.
 		_, err := uc.ExecuteTargets(ctx,
 			UpdateTarget{Name: "primary", Host: "primary-internal", Checker: src, Drifted: true},
 			[]UpdateTarget{{Name: "standby", Host: "standby-internal", Checker: candidate.Checker(), Promotable: true, ExpectedSource: "primary-internal"}},
-			func(context.Context, string) error { return nil }, func(string, string) {})
+			func(context.Context, string) error { return nil }, func(string, string) error { return nil })
 		return err, src, asked
 	}
 

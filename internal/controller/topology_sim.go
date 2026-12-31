@@ -11,6 +11,13 @@ import (
 	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
+// SetGrantPodListForSim supplies the current API snapshot to grant recovery.
+func (tm *TopologyManager) SetGrantPodListForSim(uid types.UID, pods []ListedPod) {
+	tm.listGrantPods = func(context.Context) (types.UID, []ListedPod, error) {
+		return uid, pods, nil
+	}
+}
+
 // Hooks for the deterministic simulation's step model of an ordered update
 // (internal/dst update actor). They drive the real claim API: the same
 // preconditions and the same claim as startUpdate and its goroutine, with
@@ -70,6 +77,9 @@ func (u *SimOrderedUpdate) ClaimOrderedUpdateForSim(ctx context.Context) (bool, 
 // not receive the handoff (mid-keyring-rotation, awaiting its post-restore
 // reclone, lacking transactions it issued itself, divergent).
 func (u *SimOrderedUpdate) HandoffRefusalForSim(site string) error {
+	if u.tm.pendingGrantSite("") != "" {
+		return errOrderedUpdateRefused
+	}
 	return u.tm.liveHandoffRefusal(site)()
 }
 
@@ -77,7 +87,7 @@ func (u *SimOrderedUpdate) HandoffRefusalForSim(site string) error {
 // site to target as the update's goroutine does (recordHandoffPromotion):
 // recordFailover, DNS, and the fenced source for the next poll.
 func (u *SimOrderedUpdate) RecordHandoffForSim(ctx context.Context, target, promotionGTID string) {
-	u.tm.recordHandoffPromotion(ctx, u.active, target, promotionGTID)
+	_ = u.tm.recordHandoffPromotion(ctx, u.active, target, promotionGTID)
 }
 
 // RotateSourceBinlogForSim is ExecuteHandoff's best-effort rotation of the
@@ -321,11 +331,17 @@ func (u *SimRealUpdate) Run(ctx context.Context,
 		u.tm.deploymentUpdateRunning = false
 		u.tm.mu.Unlock()
 	}()
-	_, err = u.tm.updater.ExecuteTargets(ctx, u.active, u.followers, applyUpdate, func(target, promotionGTID string) {
-		u.tm.recordHandoffPromotion(ctx, u.active.Name, target, promotionGTID)
+	if u.tm.pendingGrantSite("") != "" {
+		u.active.Drifted = false
+	}
+	_, err = u.tm.updater.ExecuteTargets(ctx, u.active, u.followers, applyUpdate, func(target, promotionGTID string) error {
+		if err := u.tm.recordHandoffPromotion(ctx, u.active.Name, target, promotionGTID); err != nil {
+			return err
+		}
 		if onPromoted != nil {
 			onPromoted(target, promotionGTID)
 		}
+		return nil
 	})
 	return err
 }

@@ -106,9 +106,11 @@ type HandoffHooks struct {
 	AfterSourceRelease    func(source string)
 	LeaveSourceHeld       func(source string)
 	SourceClearsSettledAt func(source string) time.Time
-	Granting              func(ctx context.Context, site string, sess mysql.Session) (withdraw func(), err error)
+	Granting              func(ctx context.Context, site string, sess mysql.Session, recheck func(context.Context) error) (*grantDispatch, error)
+	CheckClear            func(site string) error
 	ObservePromoted       func(site string, probe mysql.IdentityProbe, start, end time.Time)
 	ProbePeer             func(context.Context, string, mysql.Checker) (bool, error)
+	SettleGrant           func(ctx context.Context, source, candidate string)
 	ReleaseCheck          func(source string) ReleaseBlockers
 }
 
@@ -517,7 +519,7 @@ func (u *UpdateController) Execute(ctx context.Context,
 // handed off nor rolled. The update then returns a *KeyringRollHeldError
 // (unless it stopped for another reason first), and their drift stays.
 func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarget, followers []UpdateTarget,
-	applyUpdate func(context.Context, string) error, onPromoted func(string, string)) (processed []string, err error) {
+	applyUpdate func(context.Context, string) error, onPromoted func(string, string) error) (processed []string, err error) {
 	u.mu.Lock()
 	if u.updating {
 		u.mu.Unlock()
@@ -766,7 +768,9 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 			// later failover is not held by the anti-flap cooldown.
 			u.logger.Warn("ordered update: handoff promotion returned an error but the standby is writable; recording the handoff",
 				"site", handoff.Name, "error", attempted.Err)
-			onPromoted(handoff.Name, attempted.PromotionGtid)
+			if recordErr := onPromoted(handoff.Name, attempted.PromotionGtid); recordErr != nil {
+				return processed, errors.Join(err, recordErr)
+			}
 		}
 		return processed, fmt.Errorf("failover during update: %w", err)
 	}
@@ -774,7 +778,11 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 	// before the confirmation probe so a transient probe failure cannot leave
 	// controller status pointing at the old primary.
 	if onPromoted != nil {
-		onPromoted(handoff.Name, promotionGTID)
+		// A pooled writable read could reach a replacement. A disputed
+		// identity must stop the rollout while the old primary is fenced.
+		if err := onPromoted(handoff.Name, promotionGTID); err != nil {
+			return processed, err
+		}
 	}
 	readOnly, err := handoff.Checker.CheckReadOnly(ctx)
 	if err != nil || readOnly {
@@ -944,15 +952,24 @@ func (u *UpdateController) withHandoffHooks(opts HandoffOptions, source, candida
 		opts.SourceClearsSettledAt = func() time.Time { return h.SourceClearsSettledAt(source) }
 	}
 	if h.Granting != nil && opts.Granting == nil {
-		opts.Granting = func(ctx context.Context, sess mysql.Session) (func(), error) {
-			return h.Granting(ctx, candidate, sess)
+		opts.Granting = func(ctx context.Context, sess mysql.Session, recheck func(context.Context) error) (*grantDispatch, error) {
+			return h.Granting(ctx, candidate, sess, recheck)
 		}
+	}
+	if h.CheckClear != nil && opts.CheckClear == nil {
+		opts.CheckClear = func() error { return h.CheckClear(candidate) }
 	}
 	if h.ObservePromoted != nil && opts.ObservePromoted == nil {
 		opts.ObservePromoted = func(probe mysql.IdentityProbe, start, end time.Time) { h.ObservePromoted(candidate, probe, start, end) }
 	}
-	if opts.ProbePeer == nil {
-		opts.ProbePeer = h.ProbePeer
+	if opts.ProbePeer == nil && h.ProbePeer != nil {
+		opts.ProbePeer = func(ctx context.Context, site string, db mysql.Checker) (bool, error) {
+			ro, err := h.ProbePeer(ctx, site, db)
+			if err == nil && ro && h.SettleGrant != nil {
+				h.SettleGrant(ctx, source, site)
+			}
+			return ro, err
+		}
 	}
 	if h.ReleaseCheck != nil && opts.ReleaseCheck == nil {
 		opts.ReleaseCheck = func() ReleaseBlockers { return h.ReleaseCheck(source) }

@@ -162,7 +162,7 @@ func (r rollout) run(t *testing.T) handoffRun {
 			}
 			return nil
 		},
-		func(site, gtid string) { run.promoted, run.gtid = site, gtid })
+		func(site, gtid string) error { run.promoted, run.gtid = site, gtid; return nil })
 	return run
 }
 

@@ -8,6 +8,7 @@ package component
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"slices"
@@ -19,11 +20,125 @@ import (
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/controller"
+	"github.com/shipstream/bloodraven/internal/dst"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
+
+// #444. Both runs lost their grant at dispatch. Treating the unsent
+// clear as a possible write left the source fenced until a later recovery.
+func TestDSTRegression_PlannedClearRefused(t *testing.T) {
+	for _, seed := range []uint64{808, 7228} {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			result := dst.RunTrial(dst.GeneratePlannedTrial(seed), false, nil)
+			for _, v := range result.Violations {
+				t.Errorf("planned seed %d: %v", seed, v)
+			}
+			if got := result.Planned.Outcomes; len(got) == 0 || got[0] != string(v1beta1.PlannedFailoverOutcomeRolledBack) {
+				t.Fatalf("outcomes %v, want the first run to roll back", got)
+			}
+		})
+	}
+}
+
+// #444. Cat, ant and bee respectively stalled with a fenced source and a
+// live read-only handoff target. Replay the fleet schedules and separately
+// pin the crash images below so a generator edit cannot erase the case.
+func TestDSTRegression_InterruptedHandoffRollout(t *testing.T) {
+	for _, tc := range []struct {
+		group string
+		seed  uint64
+	}{{"cat", 4}, {"ant", 10}, {"bee", 28}} {
+		t.Run(tc.group, func(t *testing.T) {
+			result := dst.RunTrial(dst.GenerateRolloutTrial(tc.seed), false, nil)
+			for _, v := range result.Violations {
+				t.Errorf("rollout seed %d: %v", tc.seed, v)
+			}
+		})
+	}
+}
+
+func TestDSTRegression_InterruptedHandoffGrant(t *testing.T) {
+	for _, stage := range []string{"before grant", "before first clear", "between clears", "after second clear", "after record"} {
+		for _, pod := range []string{"live", "replacement", "unnamed"} {
+			t.Run(stage+"/"+pod, func(t *testing.T) {
+				h := newPFHarness(t, pfOpts{podGate: true})
+				at := h.clk.Now()
+				if err := h.src.SetSuperReadOnly(t.Context(), true); err != nil {
+					t.Fatal(err)
+				}
+				h.tgt.replicaStatus = nil // RESET REPLICA ALL preceded admission
+				name := h.tgt.hostname
+				if pod == "unnamed" {
+					name = ""
+				}
+				raw := grantSnapshot("stable-group", name, at)
+				applied := stage == "after second clear" || stage == "after record"
+				if stage == "before grant" {
+					raw = `{"v":1,"groupUID":"stable-group","generation":1,"site":"dc1","pods":[{"pod":"mysql-dc1-a"}]}`
+				}
+				if stage == "after record" {
+					raw = `{"v":1,"groupUID":"stable-group","generation":3,"site":"dc2","pods":[{"pod":"mysql-dc2-a"}]}`
+				}
+				if stage == "between clears" || applied {
+					h.tgt.superReadOnly = false
+				}
+				if applied {
+					h.tgt.readOnly = false
+				}
+				if pod == "replacement" {
+					// Same UUID and GTIDs. The original pod is silent.
+					h.tgt = newPFMock(pfUUIDB, true, "")
+					h.tgt.hostname = "mysql-dc2-b"
+				}
+				h.store.SetAnnotations(map[string]string{v1beta1.LastWriterAnnotation: raw})
+				h.newProcess()
+				if stage == "after record" {
+					h.tm.SetLastFailoverTarget("dc2")
+				}
+				h.tm.SetFenceGateCoverageForTest(at)
+				list := []controller.ListedPod{{Site: "dc1", Name: h.src.hostname}, {Site: "dc2", Name: h.tgt.hostname}}
+				h.tm.SetGrantPodListForSim("stable-group", list)
+				// An applied clear with no reply can leave a real writer.
+				// With a replacement, give no witness for the old one at first.
+				waitWitness := pod == "replacement" && stage != "before grant"
+				before := h.src.writableGrants() + h.tgt.writableGrants()
+				for i := range 180 {
+					h.tm.NoteLegacyEvidence(controller.LegacyEvidence{Listed: list})
+					if !waitWitness || i >= 75 {
+						state := sidecar.FenceStateFenced
+						if !h.src.isReadOnly() {
+							state = sidecar.FenceStateWritable
+						}
+						h.tm.SidecarActiveSite(&sidecar.SidecarReport{Site: "dc1", Pod: h.src.hostname, Protocol: sidecar.FenceProtocol,
+							ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: state}})
+					}
+					h.tick()
+					a, b := !h.src.isReadOnly(), !h.tgt.isReadOnly()
+					if a && b || waitWitness && i < 75 && (a || b || h.src.writableGrants()+h.tgt.writableGrants() > before) {
+						t.Fatalf("unsafe writer at poll %d: source=%t target=%t", i, a, b)
+					}
+					if !a && !b {
+						continue
+					}
+					if applied && pod != "replacement" && !b || !applied && !a {
+						t.Fatalf("wrong writer at poll %d: source=%t target=%t", i, a, b)
+					}
+					if !applied && stage != "before grant" && pod != "replacement" &&
+						(i < 21 || len(controller.LastWriterGrants(h.store.Object())) != 0) {
+						t.Fatalf("source released before the bound or durable retirement at poll %d", i)
+					}
+					if h.tm.Status().ActiveSite != "" {
+						return
+					}
+				}
+				t.Fatalf("no primary after recovery: %+v", h.tm.Status())
+			})
+		}
+	}
+}
 
 func newQuietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))

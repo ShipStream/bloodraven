@@ -123,7 +123,7 @@ func TestUpdateController_ExecuteTargetsSkipsRotationBlockedHandoff(t *testing.T
 			active.ReplicaStatusVal = &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "sealed-internal"}
 		}
 		return nil
-	}, func(target, _ string) { promoted = target })
+	}, func(target, _ string) error { promoted = target; return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestUpdateController_ExecuteTargetsLiveBlockSkipsHandoffTarget(t *testing.T
 			active.ReplicaStatusVal = &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "sealed-internal"}
 		}
 		return nil
-	}, func(target, _ string) { promoted = target })
+	}, func(target, _ string) error { promoted = target; return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestUpdateController_ExecuteTargetsLiveBlockOnOnlyStandbyFencesNothing(t *t
 	}, []UpdateTarget{
 		{Name: "standby", Host: "standby-internal", Checker: standby, Promotable: true, ExpectedSource: "primary-internal",
 			HandoffBlocked: func() error { return errors.New("standby mid-keyring-rotation (UnsealReason=Rotation)") }},
-	}, func(context.Context, string) error { return nil }, func(string, string) { promoted = true })
+	}, func(context.Context, string) error { return nil }, func(string, string) error { promoted = true; return nil })
 	if err == nil || !strings.Contains(err.Error(), "UnsealReason=Rotation") {
 		t.Fatalf("err = %v, want the live rotation reason", err)
 	}
@@ -307,9 +307,7 @@ func TestUpdateController_ExecuteTargetsRecordsPromotionBeforeConfirmation(t *te
 	}, []UpdateTarget{{
 		Name: "standby", Host: "standby-internal", Checker: standby, Promotable: true,
 		ExpectedSource: "primary-internal",
-	}}, func(context.Context, string) error { return nil }, func(site, _ string) {
-		promoted = site
-	})
+	}}, func(context.Context, string) error { return nil }, func(site, _ string) error { promoted = site; return nil })
 	if err == nil || !strings.Contains(err.Error(), "not confirmed writable") {
 		t.Fatalf("ExecuteTargets() error = %v, want confirmation failure", err)
 	}
@@ -1419,7 +1417,7 @@ func TestUpdateController_ExecuteTargetsNeverHandsOffToSelectorRefusedFollower(t
 	}, []UpdateTarget{
 		{Name: "refused", Host: "refused-internal", Checker: refused, Promotable: true, SelectorRefused: true, ExpectedSource: "primary-internal",
 			PodReady: func(context.Context) (PodReadiness, error) { probed = true; return PodReadiness{Ready: true}, nil }},
-	}, func(context.Context, string) error { return nil }, func(string, string) { promoted = true })
+	}, func(context.Context, string) error { return nil }, func(string, string) error { promoted = true; return nil })
 	if err == nil || !strings.Contains(err.Error(), "WorkloadSelectorMismatch") {
 		t.Fatalf("err = %v, want the selector refusal", err)
 	}

@@ -334,14 +334,14 @@ func (tm *TopologyManager) endHoldLocked(site, why string) {
 	tm.logger.Info("operator fence hold ended", "site", site, "reason", why)
 }
 
-// holdsLocked separates a published grant from a tracker observation.
-// An evidence-only demotion must end as soon as its own site is named,
-// even before a poll observes the lift. An operation's hold of a different
+// An evidence-only demotion ends when the site is named, or a poll
+// observes the writer while its unnamed grant still prevents publishing
+// that identity. An operation's hold of a different
 // site still needs the poll to observe the writer. An attempt's hold is
 // not ended here: it stands for a session the resolution read alive, which
 // another site's writes say nothing of, and settleAttemptHolds alone ends
 // it. Callers hold tm.fence.mu.
-func (tm *TopologyManager) holdsLocked(observed, named string) []string {
+func (tm *TopologyManager) holdsLocked(observed, protected string) []string {
 	if len(tm.fence.holds) == 0 {
 		return nil
 	}
@@ -351,7 +351,7 @@ func (tm *TopologyManager) holdsLocked(observed, named string) []string {
 			tm.releaseHoldLocked(site, "another site is the active site")
 		}
 		// Releasing the operation may have left only its evidence.
-		if cur.owner == "" && named == site {
+		if cur.owner == "" && protected == site {
 			tm.endHoldLocked(site, "the source is active again")
 		}
 		if tm.fence.holds[site] == nil {
@@ -485,9 +485,12 @@ func (tm *TopologyManager) peerClearsSettledAt(site string) time.Time {
 type reassertBarrier struct {
 	target   string
 	approved bool // final peer proof and the name were published together
+	// Non-nil when the last primary was selected because the named
+	// failover target is an unrecorded grant to a replaced pod.
+	replaced *grantSender
 }
 
-func (tm *TopologyManager) beginReassertBarrier(target string) *reassertBarrier {
+func (tm *TopologyManager) beginReassertBarrier(target string, replaced *grantSender) *reassertBarrier {
 	if tm.predecessorMutating() {
 		return nil
 	}
@@ -503,7 +506,7 @@ func (tm *TopologyManager) beginReassertBarrier(target string) *reassertBarrier 
 		return nil
 	}
 	tm.reassertNamed = reassertNaming{}
-	b := &reassertBarrier{target: target}
+	b := &reassertBarrier{target: target, replaced: replaced}
 	tm.fence.reassertBarrier = b
 	// An abandoned emergency can otherwise reserve a peer until the
 	// publication TTL, or forever if no sidecar reads a legacy group's

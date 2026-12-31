@@ -50,7 +50,7 @@ import (
 // promotion makes. A grant without such a record (a re-assert, the seed of a
 // new group, a restore repair) to a pod that is not the only entry writes
 // the set first and is not made without it (writerAhead). A planned failover
-// and a maintenance handoff note the pod they are about to send their clears
+// and a maintenance handoff first store the pod they will send their clears
 // to (targetPodGate, fenceGate.unrecorded): when the promotion is never
 // confirmed, that pod is excluded like an entry before another pod of its site
 // gets writes, and before another site does.
@@ -151,6 +151,31 @@ type lastWriterJSON struct {
 	// Confirmed are the other pods an administrator said have stopped: the
 	// candidate of an attempt, or one that failed to fence.
 	Confirmed []lastWriterConfirmedJSON `json:"confirmed,omitempty"`
+	Grants    []lastWriterGrantJSON     `json:"grants,omitempty"`
+}
+
+// A grant may be on a different site from the last recorded writer. By
+// identifies the operation for diagnostics only.
+type lastWriterGrantJSON struct {
+	Site string    `json:"site"`
+	Pod  string    `json:"pod"`
+	At   time.Time `json:"at"`
+	By   string    `json:"by"`
+	// The listed pod UID for which every dispatched clear returned
+	// success. A retry must durably remove this before sending again.
+	ClearsAcknowledgedForUID types.UID `json:"clearsAcknowledgedForUID,omitempty"`
+	// A replacement's write-ahead must not erase a predecessor
+	// excluded only by a local lease proof. After a crash both remain
+	// possible until the site is proven. Usually absent.
+	PreviousPods []string `json:"previousPods,omitempty"`
+}
+
+func (g lastWriterGrantJSON) covers(pod string) bool {
+	return g.Pod == pod || slices.Contains(g.PreviousPods, pod)
+}
+
+func (j lastWriterJSON) hasGrant(site, pod string) bool {
+	return slices.ContainsFunc(j.Grants, func(g lastWriterGrantJSON) bool { return g.Site == site && g.Pod == pod })
 }
 
 type lastWriterConfirmedJSON struct {
@@ -223,10 +248,10 @@ func (j *lastWriterJSON) setConfirmed(ends []lastWriterConfirmedJSON) {
 func decodeLastWriter(raw string) (lastWriterJSON, error) {
 	var j lastWriterJSON
 	if err := json.Unmarshal([]byte(raw), &j); err != nil {
-		return lastWriterJSON{}, fmt.Errorf("%s annotation: %w", v1beta1.LastWriterAnnotation, err)
+		return j, fmt.Errorf("%s annotation: %w", v1beta1.LastWriterAnnotation, err)
 	}
 	if j.V != lastWriterVersion || j.Site == "" || len(j.Pods) == 0 {
-		return lastWriterJSON{}, fmt.Errorf("%s annotation: version %d, site %q, %d pods is no record this operator writes",
+		return j, fmt.Errorf("%s annotation: version %d, site %q, %d pods is no record this operator writes",
 			v1beta1.LastWriterAnnotation, j.V, j.Site, len(j.Pods))
 	}
 	return j, nil
@@ -306,11 +331,24 @@ func (tm *TopologyManager) podOutLocked(site, pod string, now time.Time) bool {
 	if failed, _ := tm.failedLocked(site); failed {
 		return false
 	}
-	if c := tm.fence.pods[site][pod]; c != nil && !c.heard.Before(now.Add(-tm.fenceGateWindowLocked())) {
+	if !tm.podSilentLocked(site, pod, now) {
 		return false
 	}
 	ok, _, _ := tm.ghostFreeLocked(site, now, now)
 	return ok
+}
+
+// Check contact independently of cached lease exclusions. A later grant
+// proof may have a deadline beyond the original expiry.
+func (tm *TopologyManager) podSilentLocked(site, pod string, now time.Time) bool {
+	from := now.Add(-tm.fenceGateWindowLocked())
+	if c := tm.fence.pods[site][pod]; c != nil && !c.heard.IsZero() {
+		return c.heard.Before(from)
+	}
+	// A sibling first discovered by listing needs a chance to report.
+	// Repeating the list does not refresh its silence interval.
+	p := tm.fence.releaseProofs[site]
+	return !p.keepGrantPods || p.pods[pod].firstListed.Before(from)
 }
 
 // noteEndedLocked records that pod of site has ended. Callers hold
@@ -387,9 +425,10 @@ func (tm *TopologyManager) endedNeededLocked(k podKey) bool {
 	if e, ok := tm.fence.ended[k]; ok && e.reason == endedLeaseExpired && p.provenAt.Before(e.clear.until) && !tm.endedLocked(k.site, k.pod) {
 		blocking = true
 	}
-	return blocking ||
+	granted := noted && !g.taken && (g.includes(k.pod) || (g.siteWide() && tm.grantPodListedLocked(k.site, k.pod)))
+	return blocking || granted ||
 		(tm.fence.writer.site == k.site && slices.Contains(tm.fence.writer.pods, k.pod)) ||
-		slices.Contains(tm.fence.attemptCandidatePods[k.site], k.pod) || (noted && !g.out && g.pod == k.pod) ||
+		slices.Contains(tm.fence.attemptCandidatePods[k.site], k.pod) ||
 		slices.Contains(tm.heardSinceGoneLocked(k.site, ""), k.pod) || tm.fenceFailedLocked(k)
 }
 
@@ -415,6 +454,16 @@ func (tm *TopologyManager) voidEndedLocked(site, pod, why string) {
 		tm.putReleaseProofLocked(site, p)
 	}
 	tm.noteReleaseRunningLocked(site, tm.clock.Now(), false)
+	if g, ok := tm.fence.unrecorded[site]; ok && g.includes(pod) {
+		if !g.taken {
+			g.out = false
+			tm.fence.unrecorded[site] = g
+		} else if w := &tm.fence.writer; w.site == site && !slices.Contains(w.pods, pod) {
+			// A poll may have folded the note and pruned this name
+			// while its lease exclusion still stood.
+			w.pods = append(slices.Clone(w.pods), pod)
+		}
+	}
 	tm.fence.writerWake = true
 	tm.fence.wake = true
 	tm.logger.Warn("last primary pod: a pod that had ended was heard again; it may hold writes",
@@ -485,7 +534,15 @@ func (tm *TopologyManager) expireWritersLocked(now time.Time) {
 		return
 	}
 	for site, g := range tm.fence.unrecorded {
-		if _, may := tm.unrecordedGrantLocked(site, now); !may {
+		if _, may := tm.unrecordedGrantLocked(site, now); may {
+			if g.out {
+				g.out = false
+				tm.fence.unrecorded[site] = g
+			}
+		} else if !g.out {
+			if g.pod != "" && !tm.endedLocked(site, g.pod) {
+				tm.noteEndedLocked(site, g.pod, endedLeaseExpired, now)
+			}
 			g.out = true
 			tm.fence.unrecorded[site] = g
 		}
@@ -513,7 +570,7 @@ func (tm *TopologyManager) expireWritersLocked(now time.Time) {
 			// A latched expiry may predate this obligation. Recompute
 			// from the live census and witness, without the ended shortcut
 			// in podOutLocked. A failure still vetoes noteEndedLocked.
-			if c := tm.fence.pods[site][pod]; c != nil && !c.heard.Before(now.Add(-tm.fenceGateWindowLocked())) {
+			if !tm.podSilentLocked(site, pod, now) {
 				continue
 			}
 			if ok, _, _ := tm.ghostFreeLocked(site, now, now); ok {
@@ -557,11 +614,34 @@ func (tm *TopologyManager) endAcknowledgedLocked(site, pod string) bool {
 		// Whether it is the candidate of an attempt is not known.
 		return false
 	}
-	if g, ok := tm.fence.unrecorded[site]; ok && !g.taken && g.pod == pod {
-		// Its promotion is about to be recorded, with the pod's end.
+	if !tm.grantEndStoredLocked(site, pod) {
 		return false
 	}
 	return !slices.Contains(tm.fence.attemptCandidatePods[site], pod) || tm.fence.attemptEndedStored[podKey{site, pod}]
+}
+
+// A termination and an administrator's confirmation both wait for
+// removal from every copy a successor could restore.
+func (tm *TopologyManager) grantEndStoredLocked(site, pod string) bool {
+	g, noted := tm.fence.unrecorded[site]
+	current := noted && g.writeAhead && !g.taken && g.includes(pod)
+	w := &tm.fence.writer
+	if (current && !tm.writerDurable()) || (w.foreign && noted && g.includes(pod)) {
+		return false
+	}
+	// An observation can fold or replace the note before any write
+	// lands. Only the actual serialized copies can acknowledge removal.
+	absent := func(raw string) bool {
+		if raw == "" {
+			return !current
+		}
+		j, err := decodeLastWriter(raw)
+		if err != nil {
+			return !current
+		}
+		return !slices.ContainsFunc(j.Grants, func(g lastWriterGrantJSON) bool { return g.Site == site && g.covers(pod) })
+	}
+	return absent(w.stored) && !slices.ContainsFunc(w.attempted, func(a writerAttempt) bool { return !absent(a.value) })
 }
 
 // writerDurable reports whether this manager can store the writer set.
@@ -602,6 +682,19 @@ func (w *lastWriter) mayBeStoredWithout(site, pod string) bool {
 	return without(w.stored) || slices.ContainsFunc(w.attempted, func(a writerAttempt) bool { return without(a.value) })
 }
 
+// A sender needs an open dispatch in every copy a successor might read,
+// including a patch still in flight. A completed dispatch still protects
+// the pod but cannot cover a retry.
+func (w *lastWriter) mayBeStoredWithoutGrant(site, pod string) bool {
+	without := func(raw string) bool {
+		j, err := decodeLastWriter(raw)
+		return err != nil || !j.hasGrant(site, pod) || slices.ContainsFunc(j.Grants, func(g lastWriterGrantJSON) bool {
+			return g.Site == site && g.ClearsAcknowledgedForUID != ""
+		})
+	}
+	return without(w.stored) || slices.ContainsFunc(w.attempted, func(a writerAttempt) bool { return without(a.value) })
+}
+
 func valueSaysEnded(raw, site, pod string) bool {
 	if raw == "" {
 		return false
@@ -613,13 +706,69 @@ func valueSaysEnded(raw, site, pod string) bool {
 // unrecordedGrant identifies a pod admitted for a planned promotion,
 // handoff, initial seed or restore repair ("" when it could not be named).
 // The seed and repair also write the last-writer set ahead of the grant.
-// out says that the pod was excluded since: it holds no writes, and the grant is kept for the
-// record of its promotion only. taken says that a poll observed the site
-// writable since, and the writer set speaks of the pod.
+// out marks an exclusion, which is local to this process for a lease
+// expiry. taken means a poll folded the pod into the writer set.
 type unrecordedGrant struct {
-	pod        string
+	pod, by    string
 	at         time.Time
 	out, taken bool
+	writeAhead bool      // planned or handoff grant, distinct from a direct lift
+	restoredAt time.Time // local start of the previous sender bound
+	sender     *grantSender
+	// An unsent grant still excludes while a successor could read it.
+	withdrawal *grantWithdrawal
+	previous   *grantHistory // immutable for comparisons across I/O
+}
+
+type grantHistory struct{ pods []string }
+
+// Immutable. Each attempt gets a distinct identity, even when the same
+// pin retries at the same clock tick. Missing or zero means unbounded.
+type grantSender struct {
+	uid            types.UID
+	acknowledgedAt time.Time
+}
+
+func (g unrecordedGrant) clearsAcknowledged() bool {
+	return g.sender != nil && g.sender.uid != "" && !g.sender.acknowledgedAt.IsZero()
+}
+
+type grantDispatch struct {
+	withdraw     func() // neither clear entered MySQL
+	acknowledged func() // every dispatched statement returned success
+}
+
+func (g unrecordedGrant) previousPods() []string {
+	if g.previous == nil {
+		return nil
+	}
+	return g.previous.pods
+}
+
+func (g unrecordedGrant) siteWide() bool {
+	return g.writeAhead && (g.pod == "" || g.previous != nil)
+}
+
+func (g unrecordedGrant) includes(pod string) bool {
+	return g.pod == pod || slices.Contains(g.previousPods(), pod)
+}
+
+type grantWithdrawal struct {
+	prev unrecordedGrant
+	had  bool
+}
+
+func (w grantWithdrawal) restoreLocked(tm *TopologyManager, site string) {
+	if w.had {
+		// The old note may have been hidden by the new one when
+		// voidEndedLocked heard the old pod during the API write.
+		if w.prev.out && !w.prev.taken {
+			w.prev.out = tm.writerOutLocked(site, w.prev.pod, tm.clock.Now())
+		}
+		tm.fence.unrecorded[site] = w.prev
+	} else {
+		delete(tm.fence.unrecorded, site)
+	}
 }
 
 // unrecordedGrantLocked returns the pod of site that a promotion sent its
@@ -627,8 +776,21 @@ type unrecordedGrant struct {
 // writes. Callers hold tm.fence.mu.
 func (tm *TopologyManager) unrecordedGrantLocked(site string, now time.Time) (pod string, may bool) {
 	g, ok := tm.fence.unrecorded[site]
-	if !ok || g.out {
+	if g.withdrawal != nil {
+		return g.pod, true
+	}
+	// A taken grant is in the writer set. A cached lease exclusion
+	// can be voided by a returning pod or a failure anywhere on site.
+	if !ok || g.taken {
 		return "", false
+	}
+	if g.writeAhead && g.includes("") {
+		return "", true // only the complete site proof can settle this one
+	}
+	for _, prior := range g.previousPods() {
+		if !tm.writerOutLocked(site, prior, now) {
+			return prior, true
+		}
 	}
 	return g.pod, !tm.writerOutLocked(site, g.pod, now)
 }
@@ -639,6 +801,9 @@ func (tm *TopologyManager) unrecordedGrantLocked(site string, now time.Time) (po
 func (tm *TopologyManager) writerOutLocked(site, pod string, now time.Time) bool {
 	if pod != "" {
 		return tm.podOutLocked(site, pod, now)
+	}
+	if failed, _ := tm.failedLocked(site); failed {
+		return false
 	}
 	if ok, _, _ := tm.ghostFreeLocked(site, now, now); !ok {
 		return false
@@ -674,31 +839,39 @@ func (tm *TopologyManager) unrecordedGrantSitesLocked(now time.Time) []string {
 	return sites
 }
 
-// unrecordedGrantOf is the pod a promotion of site that is recorded now sent
-// its clears to, and when, "" when that is not known. While such a pod may hold
-// writes no other one of the site is granted any, so the promotion is that
-// pod's. own says that the promotion is the one that noted the grant (a planned
-// failover or a handoff): then it is so although the pod stopped since.
+// unrecordedGrantOf supplies a fallback identity when recording a
+// promotion. A planned run or handoff owns its grant even if the pod
+// has since stopped. An emergency promotion may have passed an earlier
+// acknowledged grant at the legacy deadline. Only its own readback can
+// identify that writer. Never borrow the missing pod's name or timestamp.
 func (tm *TopologyManager) unrecordedGrantOf(site string, own bool) (pod string, at time.Time) {
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	g := h.fence.unrecorded[site]
-	if _, may := h.unrecordedGrantLocked(site, h.clock.Now()); !may && !own {
+	if _, may := h.unrecordedGrantLocked(site, h.clock.Now()); !own && (!may || g.clearsAcknowledged()) {
 		return "", time.Time{}
 	}
 	return g.pod, g.at
 }
 
-// noteUnrecordedGrantLocked notes that a promotion is about to send its
-// clears to pod of site, after every other pod that may hold the site's
-// writes was excluded. The promotion's record moves the writer set there
-// (grantWriterLocked) and ends the note. Callers hold tm.fence.mu.
-func (tm *TopologyManager) noteUnrecordedGrantLocked(site, pod string, now time.Time) {
+// noteUnrecordedGrantLocked protects a target while its lift is admitted.
+// A direct seed or repair has its own writer record. Only a handoff or
+// planned promotion also adds a separate grant to the annotation.
+func (tm *TopologyManager) noteUnrecordedGrantLocked(site, pod string, now time.Time) unrecordedGrant {
 	if tm.fence.unrecorded == nil {
 		tm.fence.unrecorded = make(map[string]unrecordedGrant)
 	}
-	tm.fence.unrecorded[site] = unrecordedGrant{pod: pod, at: now}
+	g := unrecordedGrant{pod: pod, at: now}
+	tm.fence.unrecorded[site] = g
 	tm.noteGrantContactLocked(site, pod, now)
+	return g
+}
+
+func (tm *TopologyManager) noteWriteGrantLocked(site, pod, by string, now time.Time) unrecordedGrant {
+	g := tm.noteUnrecordedGrantLocked(site, pod, now)
+	g.by, g.writeAhead = by, true
+	tm.fence.unrecorded[site] = g
+	return g
 }
 
 // nameUnrecordedGrant takes the pod that the confirmation of site's promotion
@@ -713,12 +886,34 @@ func (tm *TopologyManager) nameUnrecordedGrant(site, pod string) {
 	}
 }
 
-// forgetOtherUnrecordedGrants ends the notes of every site but granted, which
-// was given the writes after each of their pods was excluded or read fenced.
-func (tm *TopologyManager) forgetOtherUnrecordedGrants(granted string) {
+// A new claim cannot rely on an unrelated run's proof. A resumed
+// planned claim is admitted separately, by its slot.
+func (tm *TopologyManager) pendingGrantSite(except string) string {
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
-	maps.DeleteFunc(h.fence.unrecorded, func(site string, _ unrecordedGrant) bool { return site != granted })
+	return h.pendingGrantSiteLocked(except, h.clock.Now())
+}
+
+func (tm *TopologyManager) pendingGrantSiteLocked(except string, now time.Time) string {
+	for _, site := range tm.unrecordedGrantSitesLocked(now) {
+		if site != except {
+			return site
+		}
+	}
+	return ""
+}
+
+// forgetOtherUnrecordedGrants retires only the sites this grant proved.
+// In particular rollback proves just its target and a re-assert may have
+// skipped a reader that was cloning.
+func (tm *TopologyManager) forgetOtherUnrecordedGrants(granted string, proven ...string) {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	for _, site := range proven {
+		if site != granted {
+			h.dropGrantLocked(site)
+		}
+	}
 }
 
 // noteGrantContactLocked notes a grant of writes to pod of site at the time
@@ -748,34 +943,266 @@ func (tm *TopologyManager) noteGrantContactLocked(site, pod string, at time.Time
 	}
 }
 
-// targetPodGate holds the clears of a planned failover or a maintenance
-// handoff back while another pod of its target may be writable: one the
-// group observed as its primary since, or one an earlier promotion sent its
-// clears to that was not confirmed. sess is the session the clears run on.
-// Admitted, the pod is noted (noteUnrecordedGrantLocked); withdraw takes the
-// note back when read_only was not cleared after all.
-func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess mysql.Session) (withdraw func(), err error) {
-	withdraw = func() {}
+// targetPodGate records the target before either clear. Only the pod on
+// this pinned session can use the grant. If the write took a round trip,
+// the source fence and the rest of the gate must still hold afterwards.
+func (tm *TopologyManager) targetPodGate(ctx context.Context, site, by string, sess mysql.Session, recheck func(context.Context) error) (*grantDispatch, error) {
 	if !tm.fenceGateEnabled() {
-		return withdraw, nil
+		return nil, nil
 	}
 	start := tm.clock.Now()
 	id, err := probeSessionIdentity(ctx, sess)
 	if err != nil {
 		return nil, err
 	}
+	durable := tm.writerDurable()
 	now := tm.clock.Now()
-	var pod string
+	pod := ""
 	if id.identified {
 		pod = tm.observeSQL(site, id.probe, start, now)
 	}
-	h := tm.lockFenceHolder()
+	held := func(err error) (*grantDispatch, error) {
+		tm.logger.Error("write grant held before the clears", "fg", tm.cfg.Name, "site", site, "pod", pod, "by", by, "error", err)
+		return nil, err
+	}
+	h := tm.lockGrantHolder()
+	unlock := func() {
+		h.fence.mu.Unlock()
+		h.mu.RUnlock()
+	}
+	if err := h.checkGrantLocked(site, pod, now); err != nil {
+		unlock()
+		return held(err)
+	}
+	if durable && (h != tm || h.stopped.Load()) {
+		unlock()
+		return held(errTopologyManagerReplaced)
+	}
+	if durable && h.fence.writer.site == "" {
+		unlock()
+		return held(errors.New("no last writer to record the grant with"))
+	}
+	prev, had := h.fence.unrecorded[site]
+	undo := grantWithdrawal{prev: prev, had: had}
+	prevMustStore := h.fence.writer.mustStore
+	prevUnaddressed := h.fence.unaddressedAt[site]
+	var prevGranted time.Time
+	if c := h.fence.pods[site][pod]; c != nil {
+		prevGranted = c.grantedAt
+	}
+	// The durable exclusion of the prior pod must survive a crash in
+	// the patch as well as a failed withdrawal. Keep the previous names
+	// in this site's one entry until the promotion is recorded.
+	var prior []string
+	if had && !prev.taken {
+		for _, name := range append(slices.Clone(prev.previousPods()), prev.pod) {
+			if name != pod && !h.stoppedLocked(site, name) {
+				prior = append(prior, name)
+			}
+		}
+	}
+	if len(prior) > maxWriterPods {
+		unlock()
+		return held(errors.New("too many prior grant pods awaiting proof"))
+	}
+	grant := h.noteWriteGrantLocked(site, pod, by, now)
+	grant.sender = &grantSender{}
+	if v := h.fence.podLookups[podKey{site, pod}]; pod != "" && v.listed && !v.conflict && len(prior) == 0 {
+		grant.sender.uid = v.uid
+	}
+	h.endHoldLocked(site, "the target was admitted for promotion")
+	if len(prior) > 0 {
+		grant.previous = &grantHistory{pods: prior}
+	}
+	h.fence.unrecorded[site] = grant
+	write := durable && (!had || prev.pod != pod || h.fence.writer.mayBeStoredWithoutGrant(site, pod))
+	if write {
+		h.fence.writer.mustStore = true
+	}
+	unlock()
+
+	withdraw := func() {
+		h := tm.lockGrantHolder()
+		if g, ok := h.fence.unrecorded[site]; !ok || g != grant {
+			h.fence.mu.Unlock()
+			h.mu.RUnlock()
+			return
+		}
+		w := &h.fence.writer
+		j, _ := decodeLastWriter(w.stored)
+		clean := len(w.attempted) == 0 && !j.hasGrant(site, pod)
+		if clean || !durable || (had && !prev.taken && prev.pod == pod) {
+			undo.restoreLocked(h, site)
+			if clean && write {
+				w.mustStore = prevMustStore
+			}
+			if c := h.fence.pods[site][pod]; c != nil && c.grantedAt.Equal(now) {
+				c.grantedAt = prevGranted
+			}
+			if pod == "" && h.fence.unaddressedAt[site].Equal(now) {
+				if prevUnaddressed.IsZero() {
+					delete(h.fence.unaddressedAt, site)
+				} else {
+					h.fence.unaddressedAt[site] = prevUnaddressed
+				}
+			}
+		} else {
+			grant.withdrawal = &undo
+			h.fence.unrecorded[site] = grant
+		}
+		// Intervening answers may have renewed a lease. Any remaining
+		// proof starts a new publication, never reuses the old token.
+		h.reconcileProofsLocked(h.clock.Now())
+		h.fence.mu.Unlock()
+		h.mu.RUnlock()
+		tm.flushLastWriterSoon(ctx)
+	}
+	dispatch := &grantDispatch{withdraw: withdraw, acknowledged: func() {
+		// A later successful attempt says nothing about a lost reply
+		// from any prior sender. Leave the combined grant unbounded.
+		if grant.sender.uid == "" || had && !prev.taken && (!prev.clearsAcknowledged() || prev.sender.uid != grant.sender.uid) {
+			return
+		}
+		h := tm.lockFenceHolder()
+		defer h.fence.mu.Unlock()
+		if current := h.fence.unrecorded[site]; current == grant {
+			current.sender = &grantSender{uid: grant.sender.uid, acknowledgedAt: h.clock.Now()}
+			h.fence.unrecorded[site] = current
+		}
+	}}
+	if !durable {
+		return dispatch, nil
+	}
+	if write {
+		err = tm.flushGrant(ctx)
+		if err == nil && recheck != nil {
+			err = recheck(ctx)
+		}
+	}
+	if err == nil && !tm.leadershipValid(tm.clock.Now()).ok {
+		err = errors.New("leadership is no longer valid for the clears")
+	}
+	if err == nil {
+		tm.mu.RLock()
+		tm.fence.mu.Lock()
+		switch {
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		case tm.heir.Load() != nil || tm.stopped.Load():
+			err = errTopologyManagerReplaced
+		case tm.fence.unrecorded[site] != grant || tm.fence.writer.mayBeStoredWithoutGrant(site, pod):
+			err = errors.New("the stored writer record no longer proves the grant")
+		case tm.stoppedLocked(site, pod):
+			err = errors.New("the target pod ended during the write")
+		default:
+			// Re-test the original exclusions with all intervening
+			// evidence. Our own unnamed note must not block itself.
+			undo.restoreLocked(tm, site)
+			err = tm.checkGrantLocked(site, pod, tm.clock.Now())
+			tm.fence.unrecorded[site] = grant
+		}
+		tm.fence.mu.Unlock()
+		tm.mu.RUnlock()
+	}
+	if err != nil {
+		withdraw()
+		return held(err)
+	}
+	return dispatch, nil
+}
+
+// checkTargetClear is a local check on the two dispatch paths. The pin
+// was granted on this manager, and the prior pods must still be excluded.
+func (tm *TopologyManager) checkTargetClear(site string) error {
+	if !tm.fenceGateEnabled() {
+		return nil
+	}
+	h := tm.lockGrantHolder()
+	defer h.mu.RUnlock()
 	defer h.fence.mu.Unlock()
-	if v := h.writersExcludedLocked(site, pod, "", "", now); !v.ok {
-		return nil, fmt.Errorf("%q answers from pod %q, and %s, which may be writable, is not proven stopped or out of its lease",
+	g, ok := h.fence.unrecorded[site]
+	now := h.clock.Now()
+	if tm.writerDurable() {
+		if tm != h || h.stopped.Load() {
+			return errTopologyManagerReplaced
+		}
+		if !ok || g.taken || h.fence.writer.mayBeStoredWithoutGrant(site, g.pod) || !tm.leadershipValid(now).ok {
+			return errors.New("the write grant is no longer proven")
+		}
+	}
+	if !ok {
+		return nil
+	}
+	if h.stoppedLocked(site, g.pod) || g.withdrawal != nil || g.clearsAcknowledged() {
+		return errors.New("the target grant ended before the clear")
+	}
+	for _, name := range g.previousPods() {
+		if !h.writerOutLocked(site, name, now) {
+			return fmt.Errorf("previously granted pod %q of %s may still hold writes", name, site)
+		}
+	}
+	// As at the post-patch gate, don't ask an unnamed grant to
+	// exclude itself. All other evidence remains visible.
+	delete(h.fence.unrecorded, site)
+	err := h.checkGrantLocked(site, g.pod, now)
+	h.fence.unrecorded[site] = g
+	return err
+}
+
+func (tm *TopologyManager) checkGrantLocked(site, pod string, now time.Time) error {
+	if tm.fence.unrecorded[site].withdrawal != nil {
+		return errors.New("previous grant withdrawal is not durable")
+	}
+	if tm.fence.writer.foreign {
+		return errLastWriterForeign
+	}
+	for _, e := range tm.possibleWritersLocked(now) {
+		switch {
+		case (e.kind == grantWait || e.kind == grantStorageWait) && e.site != site:
+			return fmt.Errorf("site %q still has an unrecorded write grant", e.site)
+		case e.kind == sqlWriter && e.site == site && (e.pod == "" || e.pod != pod):
+			return fmt.Errorf("site %q still has a writable read for another pod %q", site, e.pod)
+		}
+	}
+	if quiet, siblings := tm.peerPodsNotWritableLocked(site, pod, now); !quiet {
+		return fmt.Errorf("site %q has other writable pods %v", site, siblings)
+	}
+	if v := tm.writersExcludedLocked(site, pod, "", "", now); !v.ok {
+		return fmt.Errorf("%q answers from pod %q, and %s, which may be writable, is not proven stopped or out of its lease",
 			site, pod, strings.Join(writerOpenText(v.open), ", "))
 	}
-	return h.admitTargetLocked(site, pod, now, "the target was admitted for promotion"), nil
+	return nil
+}
+
+// flushGrant bounds the entire foreground wait, including queueing behind
+// a failover or a confirmation. A late answer still settles its attempt
+// under the same serializer, even if the caller has withdrawn the grant.
+func (tm *TopologyManager) flushGrant(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, attemptWriteBound)
+	defer cancel()
+	tm.endBackgroundFlush()
+	if tm.inlineWriter() && tm.failoverStateWriteMu.TryLock() {
+		defer tm.failoverStateWriteMu.Unlock()
+		if err := tm.storeLastWriterLocked(ctx); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+	done := make(chan error, 1)
+	tm.detachedWork.Add(1)
+	go func() {
+		defer tm.detachedWork.Done()
+		done <- tm.storeLastWriter(ctx)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			return err
+		}
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // The seed and repair already passed their own peer, identity and
@@ -800,13 +1227,13 @@ func (tm *TopologyManager) admitDirectLift(site, pod, why string) (func(), error
 // driver in the same snapshot. Callers hold the current gate's fence.mu.
 func (tm *TopologyManager) admitTargetLocked(site, pod string, now time.Time, why string) func() {
 	prev, had := tm.fence.unrecorded[site]
-	tm.noteUnrecordedGrantLocked(site, pod, now)
+	admission := tm.noteUnrecordedGrantLocked(site, pod, now)
 	tm.endHoldLocked(site, why)
 	return func() {
 		h := tm.lockGrantHolder()
 		defer h.mu.RUnlock()
 		defer h.fence.mu.Unlock()
-		if g, ok := h.fence.unrecorded[site]; !ok || g.pod != pod || !g.at.Equal(now) {
+		if g, ok := h.fence.unrecorded[site]; !ok || g != admission {
 			return
 		}
 		if had {
@@ -842,15 +1269,14 @@ func (tm *TopologyManager) targetGrantSettled(ctx context.Context, tgt *siteTrac
 	defer func() { _ = sess.Close() }()
 	start := tm.clock.Now()
 	id, err := probeSessionIdentity(ctx, sess)
-	switch {
-	case err != nil:
+	if err != nil {
 		return err
-	case !id.probe.ReadOnly:
-		return fmt.Errorf("site %s answers writable", tgt.name)
-	case !id.identified:
-		return nil
 	}
-	return tm.otherGrantOutstanding(tgt.name, h.observeSQL(tgt.name, id.probe, start, tm.clock.Now()))
+	pod := tm.observeGrantProbe(tgt.name, id, start)
+	if !id.probe.ReadOnly {
+		return fmt.Errorf("site %s answers writable", tgt.name)
+	}
+	return tm.otherGrantOutstanding(tgt.name, pod)
 }
 
 // writerView is the writer set a decision reads: the gate's, or the last
@@ -880,13 +1306,29 @@ type writerVerdict struct {
 // writersExcludedLocked applies the rule to a grant to pod p of site ("" when
 // the pod cannot be named). Callers hold tm.fence.mu.
 func (tm *TopologyManager) writersExcludedLocked(site, p string, lastSite, lastPod string, now time.Time) writerVerdict {
+	return tm.checkWritersLocked(site, p, lastSite, lastPod, now, false)
+}
+
+// Only a labelled re-assert or emergency candidate check can pass a
+// grant at its legacy deadline. Both hold mu and fence.mu. This never
+// excludes an independent entry of the writer set or a returning pod.
+func (tm *TopologyManager) checkWritersLocked(site, p, lastSite, lastPod string, now time.Time, allowLegacy bool) writerVerdict {
 	wsite, pods := tm.writerViewLocked(lastSite, lastPod)
 	if wsite != site {
 		pods = nil
 	}
 	pods = slices.Clone(pods)
-	if name, may := tm.unrecordedGrantLocked(site, now); may && !slices.Contains(pods, name) {
-		pods = append(pods, name)
+	if name, may := tm.unrecordedGrantLocked(site, now); may {
+		g := tm.fence.unrecorded[site]
+		for _, candidate := range append(slices.Clone(g.previousPods()), g.pod) {
+			if allowLegacy && p != "" &&
+				g.writeAhead && g.withdrawal == nil && tm.legacyPeerCoveredLocked(tm.grantObligationLocked(site, candidate, g)) {
+				continue
+			}
+			if (candidate == name || !tm.writerOutLocked(site, candidate, now)) && !slices.Contains(pods, candidate) {
+				pods = append(pods, candidate)
+			}
+		}
 	}
 	for _, name := range tm.heardSinceGoneLocked(site, p) {
 		if !slices.Contains(pods, name) {
@@ -966,7 +1408,7 @@ func (tm *TopologyManager) writersExcludedLocked(site, p string, lastSite, lastP
 			}
 		}
 	}
-	if ghostFree && unheard {
+	if failed, _ := tm.failedLocked(site); !failed && ghostFree && unheard {
 		v.ok, v.podCheck = true, podCheckGhostFree
 	}
 	return v
@@ -988,8 +1430,8 @@ func (tm *TopologyManager) writersEndedLocked(site, p string) bool {
 	if len(tm.heardSinceGoneLocked(site, p)) > 0 {
 		return false
 	}
-	g, ok := tm.fence.unrecorded[site]
-	return !ok || g.out || (g.pod != "" && (g.pod == p || tm.endedLocked(site, g.pod)))
+	name, may := tm.unrecordedGrantLocked(site, tm.clock.Now())
+	return !may || name == p
 }
 
 // writerOpenText names the open entries for a log line or an Event.
@@ -1022,8 +1464,17 @@ func (tm *TopologyManager) grantWriterLocked(site, pod string, event FailoverRec
 	}
 	w.site, w.pods, w.aheadBy = site, []string{pod}, ""
 	w.advanceEvent(event)
-	delete(tm.fence.unrecorded, site)
+	// A labelled emergency lift of a replacement does not prove the
+	// missing pod stopped. Keep its receipt separate from the new writer.
+	if !tm.keptLegacyGrantLocked(site, pod) {
+		tm.dropGrantLocked(site)
+	}
 	tm.noteGrantContactLocked(site, pod, at)
+}
+
+func (tm *TopologyManager) keptLegacyGrantLocked(site, pod string) bool {
+	g := tm.fence.unrecorded[site]
+	return g.pod != pod && !g.taken && g.clearsAcknowledged() && !tm.writerOutLocked(site, g.pod, tm.clock.Now())
 }
 
 // landedWriterLocked makes pod of site the only entry after a promotion that
@@ -1051,8 +1502,11 @@ func (tm *TopologyManager) observeWriterLocked(site, pod string, event FailoverR
 	w := &tm.fence.writer
 	w.aheadBy = ""
 	w.advanceEvent(event)
-	unrecorded, _ := tm.unrecordedGrantLocked(site, now)
-	if g, ok := tm.fence.unrecorded[site]; ok {
+	// Only a named pod can be folded into the set by observation. A
+	// replacement answering writable does not identify an unnamed grant.
+	var unrecorded []string
+	if g, ok := tm.fence.unrecorded[site]; ok && !g.taken && (!g.writeAhead || !g.includes("")) && !tm.keptLegacyGrantLocked(site, pod) {
+		unrecorded = append(slices.Clone(g.previousPods()), g.pod)
 		// Its promotion may be recorded only now: an end of the pod since the
 		// grant stands then.
 		g.out, g.taken = true, true
@@ -1062,8 +1516,10 @@ func (tm *TopologyManager) observeWriterLocked(site, pod string, event FailoverR
 	if w.site != site {
 		w.site, w.pods, w.excluded = site, []string{pod}, nil
 	}
-	if unrecorded != "" && !slices.Contains(w.pods, unrecorded) {
-		w.pods = append(slices.Clone(w.pods), unrecorded)
+	for _, name := range unrecorded {
+		if !slices.Contains(w.pods, name) {
+			w.pods = append(slices.Clone(w.pods), name)
+		}
 	}
 	if pod == "" {
 		return
@@ -1080,10 +1536,11 @@ func (tm *TopologyManager) observeWriterLocked(site, pod string, event FailoverR
 		return
 	}
 	ghostFree, _, _ := tm.ghostFreeLocked(site, now, now)
+	failed, _ := tm.failedLocked(site)
 	from := now.Add(-tm.fenceGateWindowLocked())
 	quiet := func(name string) bool {
 		c := tm.fence.pods[site][name]
-		return ghostFree && (c == nil || c.heard.Before(from))
+		return !failed && ghostFree && (c == nil || c.heard.Before(from))
 	}
 	w.pods = slices.DeleteFunc(slices.Clone(w.pods), func(name string) bool {
 		if name == pod {
@@ -1158,6 +1615,28 @@ func (tm *TopologyManager) writerContentLocked(event FailoverRecord) lastWriterJ
 		j.Pods = append(j.Pods, p)
 	}
 	j.setConfirmed(tm.confirmedEndsLocked())
+	for _, site := range slices.Sorted(maps.Keys(tm.fence.unrecorded)) {
+		g := tm.fence.unrecorded[site]
+		if undo := g.withdrawal; undo != nil {
+			if !undo.had {
+				continue
+			}
+			g = undo.prev
+		}
+		// A lease exclusion (out) is local to this operator process.
+		if g.taken || !g.writeAhead {
+			continue
+		}
+		names := append(slices.Clone(g.previousPods()), g.pod)
+		names = slices.DeleteFunc(names, func(name string) bool { return tm.stoppedLocked(site, name) })
+		if n := len(names); n > 0 {
+			entry := lastWriterGrantJSON{Site: site, Pod: names[n-1], At: g.at.UTC().Truncate(time.Second), By: g.by, PreviousPods: names[:n-1]}
+			if g.clearsAcknowledged() && !g.siteWide() {
+				entry.ClearsAcknowledgedForUID = g.sender.uid
+			}
+			j.Grants = append(j.Grants, entry)
+		}
+	}
 	return j
 }
 
@@ -1214,7 +1693,7 @@ func (tm *TopologyManager) writerDirtyLocked() bool {
 				return true
 			}
 		}
-		if len(want.Pods) != 1 || want.Pods[0].Ended != nil || len(want.Confirmed) > 0 {
+		if len(want.Grants) > 0 || len(want.Pods) != 1 || want.Pods[0].Ended != nil || len(want.Confirmed) > 0 {
 			return true
 		}
 		return want.Pods[0].Pod == "" && tm.fence.sqlIdentified[w.site]
@@ -1223,6 +1702,15 @@ func (tm *TopologyManager) writerDirtyLocked() bool {
 	if err != nil || have.GroupUID != want.GroupUID || have.Site != want.Site || !slices.Equal(have.Excluded, want.Excluded) ||
 		!slices.EqualFunc(have.Confirmed, want.Confirmed, func(a, b lastWriterConfirmedJSON) bool { return a.Site == b.Site && a.Pod == b.Pod }) ||
 		compareFailoverRecords(want.event(), have.event()) > 0 {
+		return true
+	}
+	// Grant identity is the site and pod. A retry on the same pod does
+	// not require a patch just to refresh its timestamp or operation.
+	if len(have.Grants) != len(want.Grants) || slices.ContainsFunc(want.Grants, func(g lastWriterGrantJSON) bool {
+		return !slices.ContainsFunc(have.Grants, func(h lastWriterGrantJSON) bool {
+			return h.Site == g.Site && h.Pod == g.Pod && h.ClearsAcknowledgedForUID == g.ClearsAcknowledgedForUID && slices.Equal(h.PreviousPods, g.PreviousPods)
+		})
+	}) {
 		return true
 	}
 	return !slices.EqualFunc(have.Pods, want.Pods, func(a, b lastWriterPodJSON) bool {
@@ -1297,6 +1785,13 @@ func (tm *TopologyManager) endWriterWriteLocked(write LastWriterWrite, err error
 		// that still holds one of those refuses this value's successor no
 		// more than it would this one.
 		w.attempted = append([]writerAttempt(nil), w.attempted[at+1:]...)
+		if len(w.attempted) == 0 {
+			for site, g := range tm.fence.unrecorded {
+				if g.withdrawal != nil && tm.grantEndStoredLocked(site, g.pod) {
+					g.withdrawal.restoreLocked(tm, site)
+				}
+			}
+		}
 	case errors.Is(err, errLastWriterForeign) && at >= 0:
 		w.attempted = slices.Delete(slices.Clone(w.attempted), at, at+1)
 		// Refused for a value this process wrote later (a retired manager's
@@ -1339,6 +1834,10 @@ func (tm *TopologyManager) storeLastWriter(ctx context.Context) error {
 	}
 	h.failoverStateWriteMu.Lock()
 	defer h.failoverStateWriteMu.Unlock()
+	return h.storeLastWriterLocked(ctx)
+}
+
+func (h *TopologyManager) storeLastWriterLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err // endBackgroundFlush: the write it made way for carries the set
 	}
@@ -1361,6 +1860,11 @@ func (tm *TopologyManager) storeLastWriter(ctx context.Context) error {
 	return werr
 }
 
+func (tm *TopologyManager) inlineWriter() bool {
+	s, ok := tm.failoverState.(interface{ SynchronousLastWriterWrites() bool })
+	return ok && s.SynchronousLastWriterWrites()
+}
+
 // flushLastWriterSoon is flushLastWriter for a poll and a wake, which decide
 // failovers and do not wait for the API server: the write runs beside them,
 // one at a time. A change made meanwhile is written by the next call.
@@ -1375,8 +1879,13 @@ func (tm *TopologyManager) flushLastWriterSoon(ctx context.Context) {
 	if !dirty {
 		return
 	}
-	if s, ok := h.failoverState.(interface{ SynchronousLastWriterWrites() bool }); ok && s.SynchronousLastWriterWrites() {
-		_ = tm.storeLastWriter(context.WithoutCancel(ctx))
+	if h.inlineWriter() {
+		// A withdrawal after a lock timeout must not queue on that
+		// same lock again. The next poll retries a dirty record.
+		if h.failoverStateWriteMu.TryLock() {
+			defer h.failoverStateWriteMu.Unlock()
+			_ = h.storeLastWriterLocked(context.WithoutCancel(ctx))
+		}
 		return
 	}
 	wctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -1419,7 +1928,7 @@ func (tm *TopologyManager) writeLastWriter(ctx context.Context, rec FailoverReco
 // noteWriterWrite takes the outcome of a write of the record. Called on the
 // manager that holds the gate.
 func (tm *TopologyManager) noteWriterWrite(w LastWriterWrite, err error) {
-	tm.fence.mu.Lock()
+	tm = tm.lockFenceHolder()
 	tm.endWriterWriteLocked(w, err)
 	foreign := tm.fence.writer.foreign
 	tm.fence.mu.Unlock()
@@ -1515,6 +2024,10 @@ func (tm *TopologyManager) writerAdmits(ctx context.Context, site, pod string) e
 			h.fence.mu.Unlock()
 			return errTopologyManagerReplaced
 		}
+		if other := h.pendingGrantSiteLocked(site, h.clock.Now()); other != "" {
+			h.fence.mu.Unlock()
+			return fmt.Errorf("site %q still has an unrecorded write grant", other)
+		}
 		v := h.writersExcludedLocked(site, pod, lastSite, lastPod, h.clock.Now())
 		h.fence.mu.Unlock()
 		if !v.ok {
@@ -1576,16 +2089,30 @@ func (tm *TopologyManager) settleLastWriter(ctx context.Context) {
 	tm.noteUnprovenWriters()
 }
 
+func (tm *TopologyManager) foreignWriter() bool {
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	return tm.fence.writer.foreign
+}
+
 // carryLastWriter is takeWriterLocked for a manager that starts after its
 // predecessor's replacement failed to start. Keep independent copies of
 // the writer and release evidence so another failed start cannot mutate
 // them. The new manager keeps its own coverage start after the gap.
 func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
+	tm.carryLastWriterFrom(prev, true)
+}
+
+func (tm *TopologyManager) carryLastWriterFrom(prev *TopologyManager, foreignRead bool) bool {
 	if prev == nil || prev == tm {
-		return
+		return true
 	}
 	prev.fence.mu.Lock()
 	w := prev.fence.writer
+	if w.foreign && !foreignRead {
+		prev.fence.mu.Unlock()
+		return false
+	}
 	w.pods, w.excluded, w.attempted = slices.Clone(w.pods), slices.Clone(w.excluded), slices.Clone(w.attempted)
 	ended := maps.Clone(prev.fence.ended)
 	answers := maps.Clone(prev.fence.safetyNetAnswered)
@@ -1633,10 +2160,10 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 	defer tm.mu.RUnlock()
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
-	tm.takeWriterLocked(from)
 	tm.fence.safetyNetAnswered, tm.fence.peerClearsUntil = answers, deadlines
 	tm.fence.releaseProofs = proofs
 	tm.fence.podLookups = lookups
+	tm.takeWriterLocked(from) // a foreign grant invalidates inherited proofs
 	// Resume outstanding source proofs, never the publication itself.
 	// Answers stopped during the gap, so both token and clock start here.
 	for _, site := range sources {
@@ -1666,6 +2193,7 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 		}
 	}
 	tm.reconcileProofsLocked(tm.clock.Now())
+	return true
 }
 
 // takeWriterLocked is takeFenceGate's hand-over of the writer set. What the
@@ -1682,8 +2210,41 @@ func (tm *TopologyManager) takeWriterLocked(prev *TopologyManager) {
 			return p.pods[k.site][k.pod].sawLive() || (k.site == p.writer.site && slices.Contains(p.writer.pods, k.pod))
 		})
 	}
-	g.unrecorded, p.unrecorded = p.unrecorded, nil
+	if p.writer.foreign {
+		// The restored grants can be newer than any proof this process
+		// has. Reset only those sites, before merging local notes.
+		for site := range g.unrecorded {
+			tm.resetForeignGrantProofLocked(site)
+		}
+		// The group's value is newer. Keep the predecessor's knowledge
+		// of other sites, without replacing any grant just restored.
+		for site, grant := range p.unrecorded {
+			if grant.taken || (!grant.siteWide() && g.writer.site == site && slices.Contains(g.writer.pods, grant.pod)) {
+				continue // the writer set already took this grant
+			}
+			if _, restored := g.unrecorded[site]; !restored && tm.getSite(site) != nil {
+				if g.unrecorded == nil {
+					g.unrecorded = make(map[string]unrecordedGrant)
+				}
+				// Keep the local exclusion, never its old permission.
+				// An earlier withdrawal may also restore a previous note.
+				grant.sender = nil
+				if grant.withdrawal != nil {
+					undo := *grant.withdrawal
+					undo.prev.sender = nil
+					grant.withdrawal = &undo
+				}
+				g.unrecorded[site] = grant
+			}
+		}
+	} else {
+		g.unrecorded = p.unrecorded
+	}
+	p.unrecorded = nil
 	for k, e := range p.ended {
+		if grant, ok := g.unrecorded[k.site]; p.writer.foreign && ok && (grant.pod == "" || grant.includes(k.pod)) {
+			continue
+		}
 		if p.writer.foreign && k.site == g.writer.site && slices.Contains(g.writer.pods, k.pod) {
 			continue // the group's record is later, and says itself what ended
 		}
@@ -1739,10 +2300,8 @@ func (tm *TopologyManager) restoreLastWriter(annotations map[string]string, uid 
 	}
 	raw := annotations[v1beta1.LastWriterAnnotation]
 	j, err := decodeLastWriter(raw)
-	unreadable := raw != "" && err != nil
-	if err == nil && j.GroupUID != "" && uid != "" && j.GroupUID != string(uid) {
-		unreadable = true
-	}
+	otherGroup := j.GroupUID != "" && uid != "" && j.GroupUID != string(uid)
+	unreadable := raw != "" && (err != nil || otherGroup)
 	now := tm.clock.Now()
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
@@ -1759,6 +2318,15 @@ func (tm *TopologyManager) restoreLastWriter(annotations map[string]string, uid 
 			// Seen as the primary after it: it was wrong.
 			return c.Site == statusSite && c.Pod == statusPod && statusAt.After(c.At)
 		}), now)
+	}
+	// A grant need not belong to the latest failover. Restore it even
+	// when a newer event or status decides the writer set below.
+	if raw != "" && !unreadable {
+		for _, grant := range j.Grants {
+			if tm.getSite(grant.Site) != nil {
+				tm.restoreGrantLocked(grant, now)
+			}
+		}
 	}
 	if raw != "" && !unreadable && tm.getSite(j.Site) != nil {
 		w.generation = j.Generation
@@ -1801,7 +2369,16 @@ func (tm *TopologyManager) restoreLastWriter(annotations map[string]string, uid 
 	case statusSite != "":
 		w.site = statusSite
 		add(statusPod)
-	default:
+	}
+	if unreadable && !otherGroup {
+		// Without a fallback every site could be hiding a grant.
+		for i := range tm.sites {
+			if site := tm.sites[i].name; site != w.site {
+				tm.restoreGrantLocked(lastWriterGrantJSON{Site: site, At: now}, now)
+			}
+		}
+	}
+	if w.site == "" {
 		if unreadable {
 			tm.logger.Warn("the last-writer record cannot be read, and nothing else names the last primary", "error", err)
 		}
@@ -1812,6 +2389,42 @@ func (tm *TopologyManager) restoreLastWriter(annotations map[string]string, uid 
 		tm.logger.Warn("the last-writer record cannot be used; the last primary's pod is taken as unknown", "site", w.site, "error", err)
 	}
 	tm.logger.Info("restored the last primary's pods", "site", w.site, "pods", writerOpenText(w.pods), "source", "status")
+}
+
+// Keep even an old grant in the heard set throughout the cold window,
+// while preserving the grant time for comparing a pod's termination.
+func (tm *TopologyManager) restoreGrantLocked(grant lastWriterGrantJSON, now time.Time) {
+	at := grant.At
+	if at.After(now) {
+		at = now
+	}
+	g := tm.noteWriteGrantLocked(grant.Site, grant.Pod, grant.By, at)
+	g.restoredAt = now
+	if uid := grant.ClearsAcknowledgedForUID; uid != "" && grant.Pod != "" && len(grant.PreviousPods) == 0 {
+		// The record was written after the last reply. Date that bound
+		// on our own clock, never on the previous leader's clock.
+		g.sender = &grantSender{uid: uid, acknowledgedAt: now}
+		tm.restoreGrantLookupLocked(grant.Site, g)
+	}
+	// Bound silence from local restore, but compare ends with the
+	// actual grant. A pod may have terminated between the two.
+	coldContact := func(name string) {
+		if name == "" {
+			tm.noteGrantContactLocked(grant.Site, "", now)
+		} else if c := tm.fence.pods[grant.Site][name]; c != nil && c.heard.Before(now) {
+			c.heard = now
+		}
+	}
+	coldContact(grant.Pod)
+	if len(grant.PreviousPods) > 0 {
+		g.previous = &grantHistory{pods: slices.Clone(grant.PreviousPods)}
+		for _, name := range g.previousPods() {
+			tm.noteGrantContactLocked(grant.Site, name, at)
+			coldContact(name)
+		}
+	}
+	tm.fence.unrecorded[grant.Site] = g
+	tm.logger.Info("restored a pod an unrecorded promotion sent its clears to", "fg", tm.cfg.Name, "site", grant.Site, "pod", grant.Pod, "at", at, "by", grant.By)
 }
 
 // restoreConfirmedLocked takes up the other pods an administrator said have

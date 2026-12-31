@@ -28,7 +28,10 @@ A group stays read-only when the pod of its last primary was lost without
 a report and no other site's sidecar runs: the pod may still take writes
 on a node that is cut off. The Warning Event LastPrimaryPodUnproven names
 the pod. A pendingProofs log field can also name a pod whose safety-net
-clear blocks a release. Confirm it only after verifying it stopped.
+clear or write grant blocks a release. A --pod confirmation covers only
+that pod. An unnamed grant still needs a witness or explicit confirmation
+with --unknown-pod --survivor that every other pod is permanently stopped.
+On the active site the survivor must be the verified serving pod.
 
 What proves it: the pod's node is powered off or destroyed, or on the node
 the kubelet is stopped and none of the pod's containers runs. What does
@@ -117,7 +120,20 @@ func confirmPodGone(ctx context.Context, cl client.Client, stdout io.Writer, ns,
 	if !groupHasSite(&fg, o.site) {
 		return fmt.Errorf("site %q is not defined in spec.sites of %s/%s", o.site, ns, group)
 	}
-	if fg.Status.ActiveSite == o.site {
+	grants := brcontroller.LastWriterGrants(&fg)
+	// The operator checks the current writer identity and the pod
+	// listing. An unnamed grant can cover every sibling, even on the
+	// active site. Only the verified writer can be the survivor there.
+	sibling := slices.ContainsFunc(grants, func(g brcontroller.LastWriterGrant) bool {
+		if o.unknown {
+			return g.Site == o.site && (g.Pod == "" || slices.Contains(g.PreviousPods, ""))
+		}
+		return g.Site == o.site && (g.Pod == "" || len(g.PreviousPods) > 0)
+	})
+	if gate := fg.Status.FenceGate; o.pod != "" && gate != nil && gate.LastPrimary != nil && gate.LastPrimary.Site == o.site && gate.LastPrimary.Pod == o.pod {
+		sibling = false
+	}
+	if fg.Status.ActiveSite == o.site && !sibling {
 		return fmt.Errorf("site %q is the active site of %s/%s: nothing waits for a confirmation", o.site, ns, group)
 	}
 
@@ -134,6 +150,24 @@ func confirmPodGone(ctx context.Context, cl client.Client, stdout io.Writer, ns,
 	}
 	fmt.Fprintf(stdout, "Group %s/%s, last primary's site %s\n", ns, group, emptyDash(site))
 	fmt.Fprintf(stdout, "Pods that may still hold its writes: %s\n", strings.Join(writerNames(open), ", "))
+	matchesGrant := false
+	for _, g := range grants {
+		origin := ""
+		if g.By != "" {
+			origin = " (" + g.By + ")"
+		}
+		name := g.Pod
+		if name == "" {
+			name = "(unidentified)"
+		}
+		fmt.Fprintf(stdout, "Unrecorded write grant for site %s, pod %s%s\n", g.Site, name, origin)
+		if len(g.PreviousPods) > 0 {
+			fmt.Fprintf(stdout, "Earlier pods still covered at %s: %s\n", g.Site, strings.Join(writerNames(g.PreviousPods), ", "))
+		}
+		if g.Site == o.site && (g.Pod == o.pod || slices.Contains(g.PreviousPods, o.pod)) {
+			matchesGrant = true
+		}
+	}
 	shown := map[string]bool{}
 	for i := range list.Items {
 		shown[list.Items[i].Name] = true
@@ -148,9 +182,9 @@ func confirmPodGone(ctx context.Context, cl client.Client, stdout io.Writer, ns,
 	switch {
 	case o.pod != "" && failed:
 		fmt.Fprintf(stdout, "Pod %s reported that it could not fence. That blocks every failover past site %s until the pod is proven stopped.\n", o.pod, o.site)
-	case o.pod != "" && !slices.Contains(open, o.pod):
+	case o.pod != "" && !matchesGrant && !slices.Contains(open, o.pod):
 		fmt.Fprintf(stdout, "Pod %s is not recorded as the last primary's. The operator checks whether a promotion or safety-net proof still depends on it.\n", o.pod)
-	case o.unknown && (o.site != site || !slices.Contains(open, "")):
+	case o.unknown && !matchesGrant && (o.site != site || !slices.Contains(open, "")):
 		fmt.Fprintf(stdout, "No unidentified pod of site %s is recorded as the last primary's. %s\n", o.site, onlyTarget)
 	}
 

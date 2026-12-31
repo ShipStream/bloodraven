@@ -80,9 +80,9 @@ func checkAdmissionMonitor(t *testing.T, tm *TopologyManager, checker mysql.Chec
 func TestCouncil5ForwardAdmission(t *testing.T) {
 	ctx := context.Background()
 	hold := func(tm *TopologyManager) {
-		old := tm.clock.Now().Add(-time.Second)
+		until := tm.clock.Now().Add(time.Minute)
 		// Distinct from both the polled replica and the admitted pod.
-		tm.observeSQL("dc2", mysql.IdentityProbe{Hostname: "mysql-dc2-former"}, old, old)
+		tm.noteClearPodLocked("dc2", "mysql-dc2-former", until)
 		tm.beginOperatorFenceHold("dc2")
 		tm.recordPromotionHolds(tm.clock.Now(), "dc1", "dc2")
 		tm.settleHolds()
@@ -117,10 +117,10 @@ func TestCouncil5ForwardAdmission(t *testing.T) {
 		_, err := uc.ExecuteTargets(ctx, UpdateTarget{Name: "dc1", Host: "primary-internal", Checker: source, Drifted: true},
 			[]UpdateTarget{{Name: "dc2", Host: "standby-internal", Checker: candidate.Checker(), Promotable: true, ExpectedSource: "primary-internal"}},
 			func(context.Context, string) error { return nil },
-			func(target, gtid string) {
+			func(target, gtid string) error {
 				checked = true
 				checkAdmissionMonitor(t, tm, candidate.Checker())
-				tm.recordHandoffPromotion(ctx, "dc1", target, gtid)
+				return tm.recordHandoffPromotion(ctx, "dc1", target, gtid)
 			})
 		if !checked || err != nil && !strings.Contains(err.Error(), "old active") {
 			t.Fatalf("handoff checked=%t err=%v", checked, err)

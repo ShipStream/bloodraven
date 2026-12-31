@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -92,8 +93,12 @@ func (r *TopologyManagerRunner) noteStartFailure(fg *v1beta1.MysqlFailoverGroup,
 	r.mu.Unlock()
 
 	if emit && r.recorder != nil {
+		retry := "every 30s"
+		if errors.Is(err, errWriterHydration) {
+			retry = "at the topology poll interval"
+		}
 		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventTopologyManagerStartFailed,
-			"no topology manager is running for this group (no polling, status updates or failover); start failed: %s; retrying every 30s", msg)
+			"no topology manager is running for this group (no polling, status updates or failover); start failed: %s; retrying %s", msg, retry)
 	}
 }
 
