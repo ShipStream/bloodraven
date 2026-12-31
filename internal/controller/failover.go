@@ -179,6 +179,9 @@ func (f *FailoverController) executeEmergency(ctx context.Context, candidate mys
 	if opts.PublishDemotion != nil && len(members) > 0 {
 		opts.PublishDemotion()
 	}
+	// A catch-up refusal can come after a safety-net deadline that
+	// had not passed when we first fenced the members.
+	opts.releaseStart = f.clk().Now()
 	var fenced []*fencedOldPrimary
 	defer func() {
 		for _, m := range fenced {

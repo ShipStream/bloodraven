@@ -798,6 +798,7 @@ func TestGTIDAudit_HandoffRefusalWakesAudit(t *testing.T) {
 	tm := NewTopologyManagerWithClock(TopologyConfig{Name: "fg", Sites: sites}, []mysql.Checker{primary, replica},
 		fc, updater, nil, BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"},
 		newMockTainter(), platform.NewHub(testLogger()), nil, testLogger(), clk)
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	tm.ApplyUpdate = func(context.Context, string) error { return nil }
 	pollN(tm, 2)
 
@@ -866,6 +867,7 @@ func TestGTIDAudit_FailingUpdateDoesNotForceAuditEveryPoll(t *testing.T) {
 	tm := NewTopologyManagerWithClock(TopologyConfig{Name: "fg", Sites: sites}, []mysql.Checker{primary, replica},
 		fc, updater, nil, BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"},
 		newMockTainter(), platform.NewHub(testLogger()), nil, testLogger(), clk)
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	tm.ApplyUpdate = func(context.Context, string) error { return errors.New("admission webhook refuses deployment") }
 	pollN(tm, 2)
 	if replica.reads() == 0 {

@@ -444,6 +444,7 @@ type TopologySnapshot struct {
 	// first). Its Seq changes with each one; the runner emits one Event per
 	// Seq. Not persisted.
 	LegacyFenceGrant *LegacyFenceGrant
+	LegacyReassert   *LegacyReassertion
 }
 
 // LegacyFenceGrant records an emergency promotion past old primaries the
@@ -1008,7 +1009,8 @@ type TopologyManager struct {
 	fence fenceGate
 	// legacyGrant is the last promotion the fence gate allowed on the
 	// legacy path (LegacyFenceGrant). Protected by mu.
-	legacyGrant *LegacyFenceGrant
+	legacyGrant    *LegacyFenceGrant
+	legacyReassert *LegacyReassertion
 	// stopped is set by Stop (Stopped).
 	stopped                  atomic.Bool
 	fenceWait                *OldPrimaryFenceWait
@@ -1067,7 +1069,7 @@ type TopologyManager struct {
 	heir atomic.Pointer[TopologyManager]
 	// podGone looks a pod of the group up in the Kubernetes API
 	// (SetPodGoneLookup); nil when the runner installed none.
-	podGone func(ctx context.Context, pod string) (bool, error)
+	podGone func(ctx context.Context, pod string) (types.UID, bool, error)
 	// promotedPodNoted names the site whose pod a promotion's confirmation
 	// read named (notePromotionConfirmed), until that promotion is recorded
 	// (recordPromotion): the record keeps the site's writablePod only then
@@ -1422,9 +1424,13 @@ type TopologyManager struct {
 	onCrossSiteRetry func(CrossSiteRetryReason)
 	// simYield, when set (DST only), yields at internal promotion and
 	// follower-mutation points outside all locks. Nil in production.
-	simYield                func(point string)
-	keyringPromotionSkipped []string
-	keyringPromotionRefused []string
+	simYield func(point string)
+	// Test-only synchronization points. Both run with mu held for
+	// reading and fence.mu held. Neither may call back into the manager.
+	afterAnswerSelectionForTest func()
+	afterReleaseReadForTest     func()
+	keyringPromotionSkipped     []string
+	keyringPromotionRefused     []string
 
 	// handoffFencedSource names the source of a maintenance handoff until
 	// the first poll that started after it consumes it
@@ -1771,11 +1777,12 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 			LeaveSourceHeld: func(source string) {
 				tm.leaveOperatorFenceHold(source, holdOwnerHandoff)
 			},
-			SourceClearsSettledAt: tm.sourceClearsSettledAt,
+			SourceClearsSettledAt: tm.forwardClearsSettledAt,
 			Granting:              tm.targetPodGate,
 			ObservePromoted:       tm.notePromotionConfirmed,
-			WritableElsewhere: func(source string) string {
-				return tm.writableElsewhereText(source)
+			ProbePeer:             tm.probeReleasePeer,
+			ReleaseCheck: func(source string) ReleaseBlockers {
+				return tm.releaseCheck(source, time.Time{})
 			},
 		})
 	}
@@ -2963,10 +2970,10 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			// The same probe, with the fence the follower fence audit
 			// needs in the same round trip.
 			ro, sro, err := flags.CheckReadOnlyFlags(pollCtx)
-			return pollResult{readOnly: ro, superReadOnly: sro, superReadOnlyKnown: err == nil, err: err, duration: tm.clock.Since(start)}
+			return pollResult{readOnly: ro, superReadOnly: sro, superReadOnlyKnown: err == nil, err: err, duration: tm.clock.Since(start), start: start}
 		}
 		ro, err := site.mysql.CheckReadOnly(pollCtx)
-		return pollResult{readOnly: ro, err: err, duration: tm.clock.Since(start)}
+		return pollResult{readOnly: ro, err: err, duration: tm.clock.Since(start), start: start}
 	}
 
 	// Poll every site that is due, in parallel. A site in probe backoff
@@ -3001,12 +3008,25 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	}
 	// The SQL census: every pod a probe named is heard, and a writable
 	// answer names the pod the /active-site answers address (ActivePod).
+	// Publish probe starts with their answers on the current holder,
+	// even when a handover or promotion supersedes the tracker update.
+	// A slow sibling can put the batch end well past a clear deadline.
 	identifiedPods := make([]string, len(tm.sites))
-	for i := range tm.sites {
-		if id := results[i].identity; id != nil {
-			identifiedPods[i] = tm.observeSQL(tm.sites[i].name, *id, results[i].start, results[i].end)
+	h := tm.lockGrantHolder()
+	for i, r := range results {
+		if r.err != nil || r.deferred {
+			continue
 		}
+		site := tm.sites[i].name
+		var host string
+		if r.identity != nil {
+			host = r.identity.Hostname
+			identifiedPods[i] = h.observeSQLLocked(site, *r.identity, r.start, r.end)
+		}
+		h.noteReleaseProbeLocked(site, identifiedPods[i], r.start, !r.readOnly, host)
 	}
+	h.fence.mu.Unlock()
+	h.mu.RUnlock()
 
 	now := tm.clock.Now()
 
@@ -3132,6 +3152,12 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 				"site", tm.sites[i].name, "probes", tm.sites[i].probes)
 		}
 	}
+	if active := tm.currentActiveSiteLocked(); active != "" {
+		tm.fence.mu.Lock()
+		tm.settlePeerFloorsLocked(active, now)
+		tm.clearReassertDeferralsLocked("clear|")
+		tm.fence.mu.Unlock()
+	}
 	tm.mu.Unlock()
 
 	// Emergency promotion attempts whose outcome this process does not know
@@ -3199,10 +3225,9 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	if adoptedUnrecorded != "" {
 		tm.noteUnrecordedAdoption(adoptedUnrecorded, adoptedRecordedTarget)
 	}
-	// The holds this observation settles (operator_fence_hold.go): another
-	// site observed active, or a promotion that holds a fenced source and
-	// lapsed unobserved.
-	tm.settleHolds()
+	// Independent of state transitions and of the operation that first
+	// saw a possible writer, including when no primary is writable.
+	tm.driveProofs(ctx)
 	tm.updatePodProofArmed()
 
 	// Evaluate every poll so all status snapshots carry the current topology
@@ -4009,6 +4034,10 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		cp := *r
 		snap.PromotionCatchUpRefusal = &cp
 	}
+	if g := tm.legacyReassert; g != nil {
+		cp := *g
+		snap.LegacyReassert = &cp
+	}
 	if g := tm.legacyGrant; g != nil {
 		cp := *g
 		snap.LegacyFenceGrant = &cp
@@ -4780,9 +4809,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				BeforeOldPrimaryRelease: func(site string) {
 					tm.withdrawDemotion(site, "the failover was refused and the old primary keeps its writes")
 				},
-				WritableElsewhere: func(site string, fenced []string) string {
-					return tm.writableElsewhereText(site, fenced...)
-				},
+				ReleaseCheck: tm.releaseCheck,
 			}, hooks)
 		if err != nil {
 			// A refusal before the clears removes the marker, unless the
@@ -6115,6 +6142,22 @@ func (tm *TopologyManager) recordHandoffPromotion(ctx context.Context, source, t
 	}
 }
 
+// Avoid the pod lookups and deployment reservation on every poll of a
+// cold manager. The claim still checks the floor at admission.
+func (tm *TopologyManager) deferUpdateForSafetyNet(active string) bool {
+	h := tm.lockFenceHolder()
+	until := h.clearFloorLocked()
+	wait := h.clock.Now().Before(until)
+	logWait := wait && !h.fence.updateFloorLogged
+	h.fence.updateFloorLogged = wait
+	h.fence.mu.Unlock()
+	if logWait {
+		tm.logger.Info("ordered update deferred: safety-net clears may still land after operator start",
+			"active", active, "until", until.UTC().Format(time.RFC3339Nano))
+	}
+	return wait
+}
+
 func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	if tm.updater == nil || tm.ApplyUpdate == nil {
 		return false
@@ -6154,6 +6197,9 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	}
 	if tm.clock.Now().Before(stallRetryAt) || tm.clock.Now().Before(keyringRetryAt) || tm.clock.Now().Before(cloneRetryAt) ||
 		tm.clock.Now().Before(refusedRetryAt) {
+		return false
+	}
+	if tm.deferUpdateForSafetyNet(activeName) {
 		return false
 	}
 	drifted := make(map[string]bool, len(driftSites))
@@ -7434,11 +7480,15 @@ func (tm *TopologyManager) liftSeed(ctx context.Context, seed *siteTracker) (pod
 	// every site is empty and every other one is fenced. Left standing, the
 	// demotion, or a hold of the seed's fence, would have the seed's own
 	// sidecar fence it again (#425).
-	tm.withdrawDemotion(seed.name, "the group is new and "+seed.name+" is its first primary")
+	withdraw, err := tm.admitDirectLift(seed.name, pod, "the group is new and "+seed.name+" is its first primary")
+	if err != nil {
+		return failed("could not make the seed writable", err)
+	}
 	// The seed's sidecar may have fenced it on startup. The operator is the
 	// authority that lifts that fence, as it does for a promoted candidate.
 	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		if err := sess.SetSuperReadOnly(probeCtx, false); err != nil {
+			withdraw()
 			return err
 		}
 		return sess.SetReadOnly(probeCtx, false)
@@ -8294,22 +8344,8 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		tm.mu.RUnlock()
 		return false
 	}
-	target, authority := tm.lastFailoverTarget, "lastFailoverTarget"
-	named := true
-	restoring, restoreSeed := tm.autoBootstrapSuppressed, false
-	if target == "" && restoring && tm.initRestoreSeed != "" {
-		target, authority, restoreSeed = tm.initRestoreSeed, "initFromBackupRestoreSeed", true
-	}
-	if target == "" {
-		target, authority, named = tm.lastActiveSite, "lastActiveSite", tm.lastActiveSiteNamed
-	}
-	if target == "" {
-		// The last unique writable primary status recorded
-		// (status.fenceGate.lastPrimary): NoPrimary blanks status.activeSite,
-		// so an operator that restarts while the group has no writable site
-		// knows the primary only from it (#391).
-		target, authority, named = tm.lastPrimarySite, "lastPrimary", false
-	}
+	target, authority, named, restoreSeed := tm.reassertAuthorityLocked()
+	restoring := tm.autoBootstrapSuppressed
 	promotedSite := tm.promotedSite
 	lastReassert := tm.lastReassert
 	promotionGtidStr := tm.promotionGtidExecuted
@@ -8367,11 +8403,10 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		undoRetry = true
 	}
 
-	// The one reader whose clone this cycle tolerates is excluded from the
-	// peer checks below: it is unreachable across its CLONE INSTANCE restart
-	// and its GTID set is unreadable mid-clone, so consulting it would
-	// re-block the wedge-healing path the carve-out exists to keep open. Any
-	// errant transactions it held are being overwritten by the clone anyway.
+	// The cloning reader can be unreachable during the CLONE INSTANCE
+	// restart and its GTIDs are being overwritten. Skip its pinned reads,
+	// GTID comparison and pending clear waits. Both grant checks still
+	// count any evidence that the reader is writable.
 	skipCloningReader := tm.cloningReaderSite()
 
 	var targetSite *siteTracker
@@ -8419,6 +8454,26 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		tm.recordRestoreReclonePromotionRefused([]string{target})
 		return false
 	}
+
+	// Stop any further naming of a peer before sampling the deadlines.
+	// A deferred attempt consumes neither a pinned session nor a retry.
+	barrier := tm.beginReassertBarrier(target)
+	if barrier == nil {
+		return false
+	}
+	defer tm.endReassertBarrier(barrier)
+	notePending := func(b ReleaseBlockers) {
+		for _, site := range b.PendingClears {
+			until := tm.peerClearsSettledAt(site)
+			tm.logReassertClearDeferred(target, site, until, b.PendingProofs...)
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, until)
+		}
+	}
+	if b := tm.checkReassertRelease(barrier, skipCloningReader); len(b.PendingClears) != 0 {
+		notePending(b)
+		return false
+	}
+	tm.clearReassertDeferrals(target)
 
 	// Planned failover (F2): a source a planned run left fenced is lifted
 	// only while it is the server that run's fence intent names. An observed
@@ -8510,6 +8565,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			return false
 		}
 	}
+	var peers []reassertPeer
 	for i := range tm.sites {
 		s := &tm.sites[i]
 		if s.name == target || s.name == skipCloningReader {
@@ -8522,8 +8578,11 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		// Each peer is read on a pinned session: its read-only answer, its
 		// set and whether it is fresh describe one server, and every other pod of the peer the
 		// operator heard must not answer writable either.
-		peerReadOnly, peerGtidStr, peerFresh, rerr, gerr := tm.readReassertPeer(ctx, s)
-		if rerr != nil || !peerReadOnly {
+		peer, rerr, gerr := tm.readReassertPeer(ctx, s)
+		if peer.session != nil {
+			defer func() { _ = peer.session.Close() }()
+		}
+		if rerr != nil {
 			tm.logger.Debug("primary re-assert deferred: peer is not confirmed read-only",
 				"site", s.name, "error", rerr)
 			return false
@@ -8532,6 +8591,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			tm.logger.Warn("primary re-assert: failed to read peer GTID_EXECUTED", "site", s.name, "error", gerr)
 			return false
 		}
+		peerGtidStr := peer.gtid
 		peerGtid, gerr := mysql.ParseGTIDSet(peerGtidStr)
 		if gerr != nil {
 			tm.logger.Warn("primary re-assert: failed to parse peer GTID_EXECUTED", "site", s.name, "error", gerr)
@@ -8603,7 +8663,9 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 			// against the target would keep the group read-only for good.
 			// A restore whose seed is not recorded is left alone: nothing
 			// says the target is the server the restore loads.
-			if (restoreSeed || !restoring && !peerFullGtid.HasCommonUUIDs(targetGtid)) && peerFresh {
+			if (restoreSeed || !restoring && !peerFullGtid.HasCommonUUIDs(targetGtid)) && peer.fresh {
+				peer.exempt = peerFullGtid
+				peers = append(peers, peer)
 				tm.logger.Info("primary re-assert: the peer is fresh; its own setup transactions are not held against the target",
 					"site", target, "peer", s.name)
 				continue
@@ -8612,6 +8674,8 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 				"site", s.name, "peerGtid", peerGtidStr, "targetGtid", targetGtidStr)
 			return false
 		}
+		peer.exempt = peerFullGtid.Subtract(peerGtid)
+		peers = append(peers, peer)
 	}
 	// Every peer answered and none holds transactions the target issued
 	// and lacks, nor anything else the target lacks: a report on it ends.
@@ -8686,8 +8750,11 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	// observation since that one of them turned writable (a sidecar's
 	// report or relay, write_grant_evidence.go) defers it. Not stamped:
 	// nothing was sent.
-	if others := tm.writableElsewhere(target); len(others) > 0 {
-		tm.logReassertWritableDeferred(target, others)
+	if b := tm.checkReassertRelease(barrier, skipCloningReader); b.blocked() {
+		notePending(b)
+		if len(b.Writable) > 0 {
+			tm.logReassertWritableDeferred(target, b.Writable, b.PendingProofs...)
+		}
 		return false
 	}
 
@@ -8722,11 +8789,6 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	// confirmation), the site's other pods stay fenced: their safety nets
 	// do not clear and they are not renewed.
 	tm.withdrawDemotion(target, "the operator re-asserts it as the primary")
-	// Named before the lift: a pending safety net of the target's sidecar
-	// (it restarted while the site was fenced) fences a writable MySQL that
-	// /active-site does not name, and the answers name the target only once
-	// a poll reads it writable. Withdrawn again if the lift fails.
-	tm.nameReassertTarget(target, targetPod)
 
 	if err := tsess.SetSuperReadOnly(ctx, false); err != nil {
 		tm.logger.Error("primary re-assert: failed to clear super_read_only", "site", target, "error", err)
@@ -8739,9 +8801,26 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	// read_only=OFF is the grant itself (the target takes no application
 	// write at read_only=ON): checked again right before it. Deferred,
 	// the target goes back behind super_read_only.
-	if others := tm.writableElsewhere(target); len(others) > 0 {
-		tm.deferReassertLift(ctx, tsess, target, targetID, others)
+	for _, peer := range peers {
+		if err := tm.reproveReassertPeer(ctx, peer, targetGtid); err != nil {
+			tm.logger.Info("primary re-assert deferred: a peer's fence is not proven right before the lift",
+				"site", target, "peer", peer.site, "error", err)
+			tm.endReassertBarrier(barrier)
+			tm.deferReassertLift(ctx, tsess, target, targetID, nil)
+			return true
+		}
+	}
+	// No sidecar can clear the target before this final proof. Name it
+	// in the same snapshot, immediately before sending read_only=OFF.
+	b, approved := tm.finishReassertProof(barrier, targetPod, skipCloningReader)
+	if !approved {
+		notePending(b)
+		tm.endReassertBarrier(barrier)
+		tm.deferReassertLift(ctx, tsess, target, targetID, b.Writable, b.PendingProofs...)
 		return true
+	}
+	if len(b.legacyPeers) > 0 {
+		tm.recordLegacyReassertion(target, authority, b.legacyPeers)
 	}
 	if err := tsess.SetReadOnly(ctx, false); err != nil {
 		tm.logger.Error("primary re-assert: failed to clear read_only", "site", target, "error", err)

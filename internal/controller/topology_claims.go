@@ -157,7 +157,7 @@ func (tm *TopologyManager) orderedUpdateClaimRefusedLocked(epoch uint64, active 
 	return tm.retired || tm.awaitingPrimaryObservation || tm.authorityEpoch != epoch || tm.activeSiteLocked() != active ||
 		tm.deploymentChanging > 0 || tm.promotionUnobservedLocked() || tm.topologyFrozen ||
 		tm.plannedClaimHeldLocked() || !bootstrapIdlePhase(tm.bootstrapPhase) || tm.predecessorUpdateInFlight ||
-		tm.attemptHoldLocked() != ""
+		tm.attemptHoldLocked() != "" || tm.clock.Now().Before(tm.safetyNetClearFloor())
 }
 
 // claimOrderedUpdate claims the MySQL mutation window for an ordered update

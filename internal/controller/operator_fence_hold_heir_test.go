@@ -109,14 +109,15 @@ func TestHandoff_RetiredManagerPromotionKeepsTheSuccessorsHold(t *testing.T) {
 	requireSourceDemotedTargetNamed(t, next, "after the successor's poll that could not read dc1")
 }
 
-// The hold still ends once the successor observes the target active: on
-// its first poll that reads dc2, whether it reads dc1 fenced or cannot read
-// it (its pod is being replaced; the first poll takes it as read-only).
+// Once the original source has answered read-only, observing the target
+// ends the hold even if the source has since become unreachable.
 func TestHandoff_RetiredManagerPromotionHoldEndsWhenTheSuccessorObservesTheTarget(t *testing.T) {
 	for _, sourceGone := range []bool{false, true} {
 		next, nsite0, nsite1 := retiredHandoff(t)
 		settleHandoffMocks(nsite0, nsite1)
 		if sourceGone {
+			now := next.clock.Now()
+			next.observeSQL("dc1", mysql.IdentityProbe{Hostname: "mysql-dc1-old", ReadOnly: true, SuperReadOnly: true}, now, now)
 			failSite(nsite0)
 		}
 		pollN(next, 1)
@@ -187,9 +188,11 @@ func TestHandoff_SuccessorPollSpanningTheRetiredRecordIsDiscarded(t *testing.T) 
 }
 
 // The hold still lapses at the pending promotion's TTL when no poll of the
-// successor can read the target.
+// successor can read the target and the source's fence was confirmed.
 func TestHandoff_RetiredManagerPromotionHoldLapsesAtTheTTL(t *testing.T) {
 	next, nsite0, nsite1 := retiredHandoff(t)
+	now := next.clock.Now()
+	next.observeSQL("dc1", mysql.IdentityProbe{Hostname: "mysql-dc1-old", ReadOnly: true, SuperReadOnly: true}, now, now)
 	failSite(nsite0)
 	failSite(nsite1)
 	pollN(next, 1)
@@ -250,6 +253,10 @@ func TestFenceHold_PromotionHoldLapsesOnItsOwnExpiry(t *testing.T) {
 	tm.clearPendingPromotionLocked()
 	tm.handoffFencedSource = ""
 	tm.mu.Unlock()
+	// Keep this test about the promotion clock. The unresolved source
+	// case must retain its demotion (TestCouncil4SourceProofContinuity).
+	now := tm.clock.Now()
+	tm.observeSQL("dc1", mysql.IdentityProbe{Hostname: "mysql-dc1-old", ReadOnly: true, SuperReadOnly: true}, now, now)
 	failSite(site0)
 	pollN(tm, 1)
 	if !tm.heldSite("dc1") {

@@ -28,7 +28,7 @@ func newGateTopologyManager(t *testing.T) (*TopologyManager, *mockMySQL, *mockMy
 	// A gate that has run for an hour (warm): the unheard-pod bound counts
 	// from its coverage start, so a freshly created gate waits about 55s
 	// before any pod proof (TestFenceGatePods_ColdStart*).
-	tm.fence.createdAt = clk.Now().Add(-time.Hour)
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 	return tm, site0, site1, clk
 }
 

@@ -135,6 +135,7 @@ func newLossFixture(t *testing.T, primaryGTID, siteGTID string, withBootstrap bo
 		BootstrapConfig{ReplUser: "repl", ReplPassword: "replpass", CloneTimeout: 10 * time.Second},
 		newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), f.clk)
 	f.tm.failoverCooldown = 0
+	f.tm.SetFenceGateCoverageForTest(f.tm.clock.Now().Add(-time.Hour))
 	f.tm.logger = slog.New(slog.NewJSONHandler(f.logs, nil))
 	t.Cleanup(func() {
 		metrics.OwnTransactionsLost.WithLabelValues("dc2").Set(0)

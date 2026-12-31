@@ -885,6 +885,7 @@ func TestReassertRefusesPartiallyClearedPeer(t *testing.T) {
 	}
 	tm := controller.NewTopologyManagerWithClock(cfg, []mysql.Checker{dc1, dc2m}, controller.NewFailoverController(logger),
 		nil, nil, controller.BootstrapConfig{}, newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk)
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 	tm.SetLastFailover(clk.Now().Add(-time.Hour))
 	tm.SetLastFailoverTarget("dc1")
 	ctx := context.Background()
@@ -1267,6 +1268,7 @@ func TestReassertDefersAPeerThatRotates(t *testing.T) {
 	}
 	tm := controller.NewTopologyManagerWithClock(cfg, []mysql.Checker{dc1m, dc2m}, controller.NewFailoverController(logger),
 		nil, nil, controller.BootstrapConfig{}, newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk)
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 	tm.SetLastFailover(clk.Now().Add(-time.Hour))
 	tm.SetLastFailoverTarget("dc1")
 	ctx := context.Background()

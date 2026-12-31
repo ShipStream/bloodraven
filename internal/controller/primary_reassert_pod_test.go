@@ -101,6 +101,7 @@ func TestPrimaryReassert_DifferentPodWaitsForGhostFree(t *testing.T) {
 	site0.mu.Lock()
 	site0.hostname = "mysql-dc1-new"
 	site0.mu.Unlock()
+	clk.Advance(tm.deferredSafetyNetClearBound()) // isolate the longer ghost wait
 	for i := 0; i < 10; i++ {
 		pollN(tm, 1)
 		sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})

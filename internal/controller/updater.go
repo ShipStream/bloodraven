@@ -100,7 +100,7 @@ func (u *UpdateController) SetReplicaStartGate(gate func(site string, start func
 // HandoffHooks are the topology manager's hooks into a maintenance handoff
 // from source (HandoffOptions.SourceFenced, AfterSourceRelease,
 // LeaveSourceHeld, SourceClearsSettledAt, Granting, ObservePromoted and
-// WritableElsewhere, with the sites named).
+// ReleaseCheck, with the sites named).
 type HandoffHooks struct {
 	SourceFenced          func(source string)
 	AfterSourceRelease    func(source string)
@@ -108,7 +108,8 @@ type HandoffHooks struct {
 	SourceClearsSettledAt func(source string) time.Time
 	Granting              func(ctx context.Context, site string, sess mysql.Session) (withdraw func(), err error)
 	ObservePromoted       func(site string, probe mysql.IdentityProbe, start, end time.Time)
-	WritableElsewhere     func(source string) string
+	ProbePeer             func(context.Context, string, mysql.Checker) (bool, error)
+	ReleaseCheck          func(source string) ReleaseBlockers
 }
 
 // SetHandoffHooks installs the topology manager's handoff hooks. Call
@@ -950,8 +951,11 @@ func (u *UpdateController) withHandoffHooks(opts HandoffOptions, source, candida
 	if h.ObservePromoted != nil && opts.ObservePromoted == nil {
 		opts.ObservePromoted = func(probe mysql.IdentityProbe, start, end time.Time) { h.ObservePromoted(candidate, probe, start, end) }
 	}
-	if h.WritableElsewhere != nil && opts.WritableElsewhere == nil {
-		opts.WritableElsewhere = func() string { return h.WritableElsewhere(source) }
+	if opts.ProbePeer == nil {
+		opts.ProbePeer = h.ProbePeer
+	}
+	if h.ReleaseCheck != nil && opts.ReleaseCheck == nil {
+		opts.ReleaseCheck = func() ReleaseBlockers { return h.ReleaseCheck(source) }
 	}
 	return opts
 }

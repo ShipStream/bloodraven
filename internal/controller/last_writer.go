@@ -72,6 +72,9 @@ type podKey struct{ site, pod string }
 type podEnded struct {
 	reason string
 	at     time.Time
+	// Keep retired obligations with this bounded record so a later
+	// contradiction or a failure invalidating a lease can reopen them.
+	clear releasePod
 }
 
 // Reasons of podEnded, as stored.
@@ -278,7 +281,11 @@ func ErrLastWriterForeignForSim() error { return errLastWriterForeign }
 // endedLocked reports whether pod of site is excluded for good: it ended, or
 // its lease was found run out. Callers hold tm.fence.mu.
 func (tm *TopologyManager) endedLocked(site, pod string) bool {
-	_, ok := tm.fence.ended[podKey{site, pod}]
+	e, ok := tm.fence.ended[podKey{site, pod}]
+	if ok && e.reason == endedLeaseExpired {
+		failed, _ := tm.failedLocked(site)
+		return !failed
+	}
 	return ok
 }
 
@@ -296,6 +303,9 @@ func (tm *TopologyManager) podOutLocked(site, pod string, now time.Time) bool {
 	if tm.endedLocked(site, pod) {
 		return true
 	}
+	if failed, _ := tm.failedLocked(site); failed {
+		return false
+	}
 	if c := tm.fence.pods[site][pod]; c != nil && !c.heard.Before(now.Add(-tm.fenceGateWindowLocked())) {
 		return false
 	}
@@ -307,13 +317,19 @@ func (tm *TopologyManager) podOutLocked(site, pod string, now time.Time) bool {
 // tm.fence.mu.
 func (tm *TopologyManager) noteEndedLocked(site, pod, reason string, at time.Time) {
 	k := podKey{site, pod}
-	if e, ok := tm.fence.ended[k]; ok && (e.reason == reason || e.reason != endedLeaseExpired) {
+	if e, ok := tm.fence.ended[k]; ok && (e.reason != endedLeaseExpired ||
+		reason == endedLeaseExpired && !at.After(e.at)) {
 		return
+	}
+	if reason == endedLeaseExpired {
+		if failed, _ := tm.failedLocked(site); failed {
+			return
+		}
 	}
 	if tm.fence.ended == nil {
 		tm.fence.ended = make(map[podKey]podEnded)
 	}
-	if len(tm.fence.ended) >= maxEndedPods {
+	if _, exists := tm.fence.ended[k]; !exists && len(tm.fence.ended) >= maxEndedPods {
 		var oldest podKey
 		var oldestAt time.Time
 		for e, v := range tm.fence.ended {
@@ -324,9 +340,26 @@ func (tm *TopologyManager) noteEndedLocked(site, pod, reason string, at time.Tim
 				oldest, oldestAt = e, v.at
 			}
 		}
+		if oldestAt.IsZero() {
+			return // every end is still needed, so retain the blockers
+		}
 		delete(tm.fence.ended, oldest)
 	}
-	tm.fence.ended[k] = podEnded{reason: reason, at: at}
+	end := podEnded{reason: reason, at: at}
+	p := tm.fence.releaseProofs[site]
+	r := p.pods[pod]
+	if reason != endedLeaseExpired {
+		end.clear = r
+		delete(p.pods, pod)
+	} else if !r.writable && !at.Before(r.until) && !at.Before(tm.clearFloorLocked()) {
+		// A lease can cover a clear, never a standing writable read.
+		end.clear = r
+		if !p.floorDone && r.needsFloor(tm.clearFloorLocked()) {
+			end.clear.until = laterClearTime(r.until, tm.clearFloorLocked())
+		}
+		delete(p.pods, pod)
+	}
+	tm.fence.ended[k] = end
 	tm.fence.writerWake = true
 	tm.fence.wake = true
 	if reason == endedLeaseExpired {
@@ -344,10 +377,18 @@ func (tm *TopologyManager) noteEndedLocked(site, pod, reason string, at time.Tim
 // endedNeededLocked reports whether a decision rests on k having ended: it
 // is in the writer set, the candidate pod of an unresolved attempt, a pod a
 // promotion that was never recorded sent its clears to, one heard after an
-// administrator said that it has stopped, or one that failed to fence.
+// administrator said that it has stopped, one that failed to fence, or
+// one whose end settles an otherwise outstanding safety-net clear.
 func (tm *TopologyManager) endedNeededLocked(k podKey) bool {
 	g, noted := tm.fence.unrecorded[k.site]
-	return (tm.fence.writer.site == k.site && slices.Contains(tm.fence.writer.pods, k.pod)) ||
+	p := tm.fence.releaseProofs[k.site]
+	r := p.pods[k.pod]
+	blocking := !r.until.IsZero() || r.writable || (!p.floorDone && (p.reached || p.everWriter) && r.needsFloor(tm.clearFloorLocked()))
+	if e, ok := tm.fence.ended[k]; ok && e.reason == endedLeaseExpired && p.provenAt.Before(e.clear.until) && !tm.endedLocked(k.site, k.pod) {
+		blocking = true
+	}
+	return blocking ||
+		(tm.fence.writer.site == k.site && slices.Contains(tm.fence.writer.pods, k.pod)) ||
 		slices.Contains(tm.fence.attemptCandidatePods[k.site], k.pod) || (noted && !g.out && g.pod == k.pod) ||
 		slices.Contains(tm.heardSinceGoneLocked(k.site, ""), k.pod) || tm.fenceFailedLocked(k)
 }
@@ -356,10 +397,24 @@ func (tm *TopologyManager) endedNeededLocked(k podKey) bool {
 // Callers hold tm.fence.mu.
 func (tm *TopologyManager) voidEndedLocked(site, pod, why string) {
 	k := podKey{site, pod}
-	if _, ok := tm.fence.ended[k]; !ok {
+	e, ok := tm.fence.ended[k]
+	if !ok {
 		return
 	}
 	delete(tm.fence.ended, k)
+	if e.clear != (releasePod{}) {
+		p := tm.fence.releaseProofs[site]
+		r := e.clear
+		if !p.provenAt.Before(r.until) {
+			r.until = time.Time{}
+		}
+		if !p.provenAt.Before(r.probeStart) {
+			r.writable = false
+		}
+		p.setPod(pod, r, tm.clock.Now())
+		tm.putReleaseProofLocked(site, p)
+	}
+	tm.noteReleaseRunningLocked(site, tm.clock.Now(), false)
 	tm.fence.writerWake = true
 	tm.fence.wake = true
 	tm.logger.Warn("last primary pod: a pod that had ended was heard again; it may hold writes",
@@ -433,6 +488,37 @@ func (tm *TopologyManager) expireWritersLocked(now time.Time) {
 		if _, may := tm.unrecordedGrantLocked(site, now); !may {
 			g.out = true
 			tm.fence.unrecorded[site] = g
+		}
+	}
+	// A handoff can move the writer set before a pod named in an
+	// answer disappears. Its clear still needs the same witnessed lease
+	// bound. A read of the replacement cannot supply that evidence.
+	// A pod listed at startup may never answer at all. The same
+	// witness bound covers it, even when no answer named it here.
+	floor := tm.clearFloorLocked()
+	for site, proof := range tm.fence.releaseProofs {
+		for pod, record := range proof.pods {
+			needsFloor := !proof.floorDone && (proof.reached || proof.everWriter) && !now.Before(floor) && record.needsFloor(floor)
+			needsAnswer := !record.until.IsZero() && !now.Before(record.until)
+			if pod == "" || (!needsFloor && !needsAnswer) || tm.stoppedLocked(site, pod) {
+				continue
+			}
+			after := record.until
+			if needsFloor {
+				after = laterClearTime(after, floor)
+			}
+			if now.Before(after) || tm.leaseCoversLocked(site, pod, after) {
+				continue
+			}
+			// A latched expiry may predate this obligation. Recompute
+			// from the live census and witness, without the ended shortcut
+			// in podOutLocked. A failure still vetoes noteEndedLocked.
+			if c := tm.fence.pods[site][pod]; c != nil && !c.heard.Before(now.Add(-tm.fenceGateWindowLocked())) {
+				continue
+			}
+			if ok, _, _ := tm.ghostFreeLocked(site, now, now); ok {
+				tm.noteEndedLocked(site, pod, endedLeaseExpired, now)
+			}
 		}
 	}
 	if w.site == "" {
@@ -524,9 +610,10 @@ func valueSaysEnded(raw, site, pod string) bool {
 	return err == nil && j.ended(site, pod)
 }
 
-// unrecordedGrant is the pod a planned failover or a maintenance handoff sent
-// its clears to ("" when it could not be named), and when. out says that the
-// pod was excluded since: it holds no writes, and the grant is kept for the
+// unrecordedGrant identifies a pod admitted for a planned promotion,
+// handoff, initial seed or restore repair ("" when it could not be named).
+// The seed and repair also write the last-writer set ahead of the grant.
+// out says that the pod was excluded since: it holds no writes, and the grant is kept for the
 // record of its promotion only. taken says that a poll observed the site
 // writable since, and the writer set speaks of the pod.
 type unrecordedGrant struct {
@@ -638,6 +725,7 @@ func (tm *TopologyManager) forgetOtherUnrecordedGrants(granted string) {
 // at: it may renew its lease from then, and an end from before it is no end of
 // the pod. Callers hold tm.fence.mu.
 func (tm *TopologyManager) noteGrantContactLocked(site, pod string, at time.Time) {
+	tm.noteReleaseRunningLocked(site, at, true)
 	if pod == "" {
 		if tm.fence.unaddressedAt == nil {
 			tm.fence.unaddressedAt = make(map[string]time.Time)
@@ -676,21 +764,47 @@ func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess 
 	if err != nil {
 		return nil, err
 	}
-	if !id.identified {
-		return withdraw, nil
-	}
 	now := tm.clock.Now()
-	pod := tm.observeSQL(site, id.probe, start, now)
+	var pod string
+	if id.identified {
+		pod = tm.observeSQL(site, id.probe, start, now)
+	}
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	if v := h.writersExcludedLocked(site, pod, "", "", now); !v.ok {
 		return nil, fmt.Errorf("%q answers from pod %q, and %s, which may be writable, is not proven stopped or out of its lease",
 			site, pod, strings.Join(writerOpenText(v.open), ", "))
 	}
-	prev, had := h.fence.unrecorded[site]
-	h.noteUnrecordedGrantLocked(site, pod, now)
+	return h.admitTargetLocked(site, pod, now, "the target was admitted for promotion"), nil
+}
+
+// The seed and repair already passed their own peer, identity and
+// writer checks. Use the same in-flight exclusion as a forward promotion
+// until the polls observe the writer. Withdrawing a demotion alone leaves
+// a window for the proof driver to publish it again during the clears.
+func (tm *TopologyManager) admitDirectLift(site, pod, why string) (func(), error) {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	if h != tm || h.stopped.Load() {
+		return nil, errTopologyManagerReplaced
+	}
+	h.withdrawDemotionLocked(site, why)
+	if !h.fenceGateEnabled() {
+		h.endHoldLocked(site, why)
+		return func() {}, nil
+	}
+	return h.admitTargetLocked(site, pod, h.clock.Now(), why), nil
+}
+
+// The hold withdrawal and the admission must be visible to the proof
+// driver in the same snapshot. Callers hold the current gate's fence.mu.
+func (tm *TopologyManager) admitTargetLocked(site, pod string, now time.Time, why string) func() {
+	prev, had := tm.fence.unrecorded[site]
+	tm.noteUnrecordedGrantLocked(site, pod, now)
+	tm.endHoldLocked(site, why)
 	return func() {
-		h := tm.lockFenceHolder()
+		h := tm.lockGrantHolder()
+		defer h.mu.RUnlock()
 		defer h.fence.mu.Unlock()
 		if g, ok := h.fence.unrecorded[site]; !ok || g.pod != pod || !g.at.Equal(now) {
 			return
@@ -700,7 +814,10 @@ func (tm *TopologyManager) targetPodGate(ctx context.Context, site string, sess 
 		} else {
 			delete(h.fence.unrecorded, site)
 		}
-	}, nil
+		// The intervening answers could grant a lease. Start a new
+		// publication for any outstanding evidence, never reuse the old one.
+		h.reconcileProofsLocked(h.clock.Now())
+	}
 }
 
 // targetGrantSettled reports, before a rolled-back planned failover gives the
@@ -1080,6 +1197,16 @@ func (tm *TopologyManager) writerDirtyLocked() bool {
 	}
 	want := tm.writerContentLocked(w.event)
 	if w.stored == "" {
+		// An unknown-pod confirmation is tied to the record generation
+		// even when only an anonymous release observation needs it.
+		for site, p := range tm.fence.releaseProofs {
+			// A writable poll of the serving primary is not a reason
+			// to write an extra record. If it becomes the peer holding
+			// up recovery, its evidence hold requests the generation.
+			if p.unknownRelease() && (site != w.site || tm.fence.holds[site] != nil) {
+				return true
+			}
+		}
 		for _, g := range tm.fence.unrecorded {
 			if g.pod == "" && !g.out {
 				// A confirmation about it names the record's generation
@@ -1450,9 +1577,9 @@ func (tm *TopologyManager) settleLastWriter(ctx context.Context) {
 }
 
 // carryLastWriter is takeWriterLocked for a manager that starts after its
-// predecessor's replacement failed to start: only the writer set and the
-// ended pods go over, and the retired manager keeps its own, in case this
-// start fails too.
+// predecessor's replacement failed to start. Keep independent copies of
+// the writer and release evidence so another failed start cannot mutate
+// them. The new manager keeps its own coverage start after the gap.
 func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 	if prev == nil || prev == tm {
 		return
@@ -1461,6 +1588,25 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 	w := prev.fence.writer
 	w.pods, w.excluded, w.attempted = slices.Clone(w.pods), slices.Clone(w.excluded), slices.Clone(w.attempted)
 	ended := maps.Clone(prev.fence.ended)
+	answers := maps.Clone(prev.fence.safetyNetAnswered)
+	deadlines := maps.Clone(prev.fence.peerClearsUntil)
+	proofs := maps.Clone(prev.fence.releaseProofs)
+	lookups := maps.Clone(prev.fence.podLookups)
+	for k, l := range lookups {
+		// Identity crosses the gap. Neither a lookup result nor a
+		// publication token is valid for a new proof.
+		lookups[k] = podLookupState{uid: l.uid, getUID: l.getUID, conflict: l.conflict, listed: l.listed, seen: l.seen}
+	}
+	var sources []string
+	for site, hold := range prev.fence.holds {
+		if hold.evidence || hold.owner == holdOwnerPromotion {
+			sources = append(sources, site)
+		}
+	}
+	for site, proof := range proofs {
+		proof.pods = maps.Clone(proof.pods)
+		proofs[site] = proof
+	}
 	identified, unrecorded := maps.Clone(prev.fence.sqlIdentified), maps.Clone(prev.fence.unrecorded)
 	known := make(map[string]map[string]*podContact, len(prev.fence.pods))
 	for site, pods := range prev.fence.pods {
@@ -1470,13 +1616,56 @@ func (tm *TopologyManager) carryLastWriter(prev *TopologyManager) {
 			known[site][name] = &cp
 		}
 	}
+	for site, c := range prev.fence.noPod {
+		if !c.failedSeen.IsZero() {
+			if known[site] == nil {
+				known[site] = make(map[string]*podContact)
+			}
+			cp := *c
+			known[site][""] = &cp
+		}
+	}
 	prev.fence.mu.Unlock()
 	from := &TopologyManager{}
 	from.fence.pods = known
 	from.fence.writer, from.fence.ended, from.fence.sqlIdentified, from.fence.unrecorded = w, ended, identified, unrecorded
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
 	tm.takeWriterLocked(from)
+	tm.fence.safetyNetAnswered, tm.fence.peerClearsUntil = answers, deadlines
+	tm.fence.releaseProofs = proofs
+	tm.fence.podLookups = lookups
+	// Resume outstanding source proofs, never the publication itself.
+	// Answers stopped during the gap, so both token and clock start here.
+	for _, site := range sources {
+		if tm.getSite(site) == nil || !tm.fenceGateEnabled() || tm.fence.holds[site] != nil ||
+			site == tm.proofAuthorityLocked() || site == tm.promotedSite || (w.foreign && site == tm.fence.writer.site) {
+			continue
+		}
+		tm.beginEvidenceHoldLocked(site, tm.clock.Now())
+	}
+	// Preserve failures even if the retired manager could not publish
+	// them. No witness observations cross the gap.
+	for site, pods := range known {
+		for name, old := range pods {
+			if old.failedSeen.IsZero() {
+				continue
+			}
+			var c *podContact
+			if name != "" {
+				c = tm.podLocked(site, name, tm.clock.Now())
+			}
+			if c == nil {
+				c = tm.noPodLocked(site)
+			}
+			if old.failedSeen.After(c.failedSeen) {
+				c.failedSeen, c.failedAt, c.failedPersisted = old.failedSeen, old.failedAt, old.failedPersisted
+			}
+		}
+	}
+	tm.reconcileProofsLocked(tm.clock.Now())
 }
 
 // takeWriterLocked is takeFenceGate's hand-over of the writer set. What the

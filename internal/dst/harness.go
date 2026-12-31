@@ -592,6 +592,7 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "sim-pw"},
 		r.tainter, r.hub, r.dns, r.logger, r.clk,
 	)
+	tm.SetPodGoneLookup(r.podGone)
 	if r.pl != nil {
 		r.pl.updaterClocks[tm] = uClk
 		tm.SetSimYieldForSim(r.pl.yield)
@@ -891,6 +892,11 @@ func (r *trialRunner) run() {
 		}
 		r.publishFollowerKeys(p)
 		if !r.cluster.OperatorDead() {
+			// The timing reconciler supplies the listing independently
+			// of which sidecars can reach the operator.
+			if r.tm != nil {
+				r.tm.NoteLegacyEvidence(controller.LegacyEvidence{Listed: r.listedPods()})
+			}
 			if r.pl != nil {
 				r.pl.pollActors(ctx)
 			} else {

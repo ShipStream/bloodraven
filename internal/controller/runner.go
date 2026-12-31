@@ -96,7 +96,8 @@ type managedTopology struct {
 	lastFenceWaitSeq uint64
 	// lastLegacyGrantSeq is the Seq of the last
 	// FailoverLegacyOldPrimaryUnproven Event emitted.
-	lastLegacyGrantSeq uint64
+	lastLegacyGrantSeq    uint64
+	lastLegacyReassertSeq uint64
 	// eventOutboxMu guards eventAnnouncedSeq and ownLossAnnounced. Status is
 	// written from the poll loop and from an ordered update's goroutine, so
 	// they have a lock of their own.
@@ -1501,17 +1502,16 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 	if prev != nil && prev.tm != nil && sameIncarnation(prev.uid, fg.UID) {
 		tm.inheritFenceGate(prev.tm)
 	}
-	// The fence gate's lookup of a silent witness pod (V9): an uncached
-	// GET, NotFound meaning the pod is gone.
+	// Preserve NotFound details for the gate's UID check.
 	if r.clientset != nil {
 		pods := r.clientset.CoreV1().Pods(fg.Namespace)
-		tm.SetPodGoneLookup(func(ctx context.Context, pod string) (bool, error) {
-			_, err := pods.Get(ctx, pod, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				return true, nil
+		tm.podGone = func(ctx context.Context, pod string) (types.UID, bool, error) {
+			current, err := pods.Get(ctx, pod, metav1.GetOptions{})
+			if err != nil {
+				return "", false, err
 			}
-			return false, err
-		})
+			return current.UID, false, nil
+		}
 	}
 	if plannedView == nil && prev != nil {
 		// The uncached read failed, so nothing re-derived the planned
@@ -1599,8 +1599,8 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		if sameIncarnation(carryFrom.uid, fg.UID) {
 			tm.carryFollowerKeyFences(carryFrom.tm)
 			if prev == nil {
-				// The last primary's pods: what the retired manager knew and
-				// had not stored yet (with prev, the fence gate brought them).
+				// The retired manager's writer set and release evidence.
+				// With prev the fence gate already brought them over.
 				tm.carryLastWriter(carryFrom.tm)
 			}
 		}
@@ -2319,7 +2319,7 @@ func (r *TopologyManagerRunner) NoteLegacyEvidence(nn types.NamespacedName, ev L
 	r.mu.RLock()
 	mt, ok := r.managers[nn]
 	r.mu.RUnlock()
-	if ok {
+	if ok && sameIncarnation(mt.uid, ev.GroupUID) {
 		mt.tm.NoteLegacyEvidence(ev)
 	}
 }
@@ -4433,6 +4433,12 @@ func (r *TopologyManagerRunner) emitKeyringPromotionEvents(fg *v1beta1.MysqlFail
 				w.Candidate, w.OldPrimary, w.Reason)
 		}
 		mt.lastFenceWaitSeq = w.Seq
+	}
+	if g := snap.LegacyReassert; g != nil && g.Seq != mt.lastLegacyReassertSeq {
+		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventFailoverLegacyOldPrimaryUnproven,
+			"primary re-assertion of %s authorized by %s at the legacy deadline without a lease proof for %s. Check that the old pods cannot write",
+			g.Site, g.Authority, g.Peers)
+		mt.lastLegacyReassertSeq = g.Seq
 	}
 	if g := snap.LegacyFenceGrant; g != nil && g.Seq != mt.lastLegacyGrantSeq {
 		// One Event per promotion, naming every member proven on the

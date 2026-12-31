@@ -92,7 +92,10 @@ func catchUpRefusals(site string) float64 {
 // which was writable before the fence, keeps serving.
 func TestEmergencyFailover_CandidateBehindReachableOldPrimaryIsNotPromoted(t *testing.T) {
 	dc1, dc2 := catchUpPair()
+	dc2.hostname = "mysql-dc2-a"
 	h := newCatchUpHarness(t, dc1, dc2, nil)
+	h.tm.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: []controller.ListedPod{{Site: "dc2", Name: dc2.hostname}}})
+	h.clock.Advance(time.Minute) // catch-up starts after the restart floor
 	h.pollN(2)
 	before := catchUpRefusals("dc2")
 
@@ -283,6 +286,7 @@ func TestEmergencyFailover_SplitBrainWinnerIsNotGated(t *testing.T) {
 func TestEmergencyFailover_RefusalBackoffUntilOldPrimaryStopsAnswering(t *testing.T) {
 	dc1, dc2 := catchUpPair()
 	h := newCatchUpHarness(t, dc1, dc2, nil)
+	h.clock.Advance(time.Minute) // catch-up starts after the restart floor
 	h.pollN(2)
 	before := catchUpRefusals("dc2")
 
@@ -312,5 +316,28 @@ func TestEmergencyFailover_RefusalBackoffUntilOldPrimaryStopsAnswering(t *testin
 	}
 	if got := catchUpRefusals("dc2") - before; got != 1 {
 		t.Fatalf("catch-up refusals = %v, want still 1", got)
+	}
+}
+
+// A refusal after a long catch-up must not restore writes using the
+// candidate's pre-floor probe. A later poll proves and lifts dc1 again.
+func TestEmergencyFailover_RefusalCrossesRestartFloor(t *testing.T) {
+	dc1, dc2 := catchUpPair()
+	dc2.hostname = "mysql-dc2-a"
+	h := newCatchUpHarness(t, dc1, dc2, nil)
+	h.tm.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: []controller.ListedPod{{Site: "dc2", Name: dc2.hostname}}})
+	start := h.clock.Now()
+	h.pollN(2)
+	flapOut(dc1)
+	h.pollN(3)
+	if h.clock.Since(start) < 30*time.Second || !dc2.isReadOnly() {
+		t.Fatal("setup: expected a full catch-up timeout and no promotion")
+	}
+	if !dc1.isSuperReadOnly() || dc1.writableGrants() != 0 {
+		t.Fatalf("refusal released dc1 on pre-floor evidence: grants=%d", dc1.writableGrants())
+	}
+	h.pollN(4)
+	if dc1.isReadOnly() || !dc2.isReadOnly() {
+		t.Fatal("fresh polls did not restore dc1 as sole writer")
 	}
 }

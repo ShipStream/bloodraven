@@ -132,7 +132,7 @@ type rolloutGroupSim struct {
 	admitAnno, releaseAnno bool
 	annoUntil              map[string]int
 	// manual: the admission in flight was made by the admit annotation,
-	// or the release-slot annotation was set during it.
+	// or an annotation released its slot during the admission.
 	manual bool
 	// licensed: the roll of the admission in flight has started, or it
 	// completed in this step; the ordered updater may touch MySQL.
@@ -401,10 +401,20 @@ func (s *rolloutSim) startProcess() {
 			return nil
 		})
 		uc := controller.NewUpdateController(fc, s.logger)
+		// Compare the gate's answer deadlines with the same clock that
+		// set them. Pod readiness waits still use short real timers.
+		uc.SetHandoffOptionsForSim(controller.HandoffOptions{Clock: s.clk})
 		uc.SetTickIntervalForTest(time.Millisecond)
 		uc.SetRolledSiteTimeoutForTest(3 * time.Millisecond)
 		tm := controller.NewTopologyManagerWithClock(g.cfg, checkers, fc, uc, controller.NewBootstrapController(s.logger),
 			controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "sim-pw"}, g.tainter, s.hub, g.dns, s.logger, s.clk)
+		// This harness runs no sidecar HTTP requests. Supply the same
+		// informer listing the verifier would attach to the first one.
+		var listed []controller.ListedPod
+		for _, site := range g.cfg.Sites {
+			listed = append(listed, controller.ListedPod{Site: site.Name, Name: g.cluster.PodName(site.Name)})
+		}
+		tm.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: listed})
 		tm.SetSleepForTest(func(time.Duration) {})
 		tm.SetSiteIdentityStore(&g.identities)
 		_ = tm.LoadSiteIdentities(ctx)

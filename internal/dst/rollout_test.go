@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/clock"
 )
 
 // rolloutSweepSeeds is the quick sweep's seed range, shared by the tests
@@ -392,5 +393,44 @@ func TestSlotHeld(t *testing.T) {
 		if got := slotHeld(tc.rec, tc.admitAnno, tc.releaseAnno, t0.Add(tc.after), grace); got != tc.want {
 			t.Errorf("%s: slotHeld = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// An operator restart can keep a queued group from starting until after
+// rollout-admit is added and the grace elapses (rollout seeds 10 and 25).
+// Only then may the queue pass it, even if it starts later in that step.
+func TestRollout_AnnotationAfterAdmission(t *testing.T) {
+	start := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		annotated bool
+		elapsed   time.Duration
+		released  bool
+	}{
+		{"ordinary admission", false, rolloutStep, false},
+		{"inside grace", true, rolloutStep - time.Second, false},
+		{"grace elapsed", true, rolloutStep, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := &rolloutGroupSim{}, &rolloutGroupSim{}
+			a.spec.Name, b.spec.Name = "ant", "bee"
+			s := rolloutSim{clk: clock.NewFakeClock(start), epoch: 1, groups: []*rolloutGroupSim{a, b},
+				plan: RolloutPlan{StartGraceSteps: 1}, res: RolloutResult{Transitions: map[string]int{}}}
+			admit := func(g *rolloutGroupSim) {
+				at := metav1.NewTime(s.clk.Now())
+				g.rec = &v1beta1.RolloutStatus{Phase: v1beta1.RolloutPhaseAdmitted, AdmittedTime: &at}
+				s.observeRecord(g, nil, g.rec)
+			}
+			admit(a)
+			a.admitAnno = tc.annotated
+			s.clk.Advance(tc.elapsed)
+			admit(b)
+			if a.manual != tc.released || b.manual {
+				t.Fatalf("manual admissions ant=%t bee=%t, want ant=%t bee=false", a.manual, b.manual, tc.released)
+			}
+			if tc.released && len(s.violations) != 0 || !tc.released && (len(s.violations) != 1 || s.violations[0].Invariant != "SecondAdmission") {
+				t.Fatalf("unexpected slot violations: %v", s.violations)
+			}
+		})
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -163,6 +164,13 @@ func TestRestoreRepairNeedsTheFenceOnTheServerItClears(t *testing.T) {
 	primary := checks[site]
 	primary.readOnly, primary.superReadOnly, primary.offlineMode, primary.eventScheduler = true, true, true, "OFF"
 	tm.SetTopologyFrozen(true)
+	tm.cfg.SidecarFence = gateTiming
+	primary.hostname = "mysql-repair"
+	tm.lastActiveSite = fg.Spec.Sites[1].Name
+	tm.fence.mu.Lock()
+	tm.noteClearPodLocked(site, "mysql-repair", tm.clock.Now().Add(time.Minute))
+	tm.beginEvidenceHoldLocked(site, tm.clock.Now())
+	tm.fence.mu.Unlock()
 	tm.getSite(site).mysql = unfencedServer{primary}
 	err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), site)
 	if err == nil || !strings.Contains(err.Error(), "does not have it") || !primary.readOnly {
@@ -172,9 +180,31 @@ func TestRestoreRepairNeedsTheFenceOnTheServerItClears(t *testing.T) {
 	if err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), site); err == nil || !strings.Contains(err.Error(), "scheduled events") || !primary.readOnly {
 		t.Fatalf("repair = %v, read-only %v; want it refused for the events", err, primary.readOnly)
 	}
-	tm.getSite(site).mysql = primary
+	if !tm.heldSite(site) {
+		t.Fatal("refused repair withdrew the target's hold")
+	}
+	checked := false
+	tm.getSite(site).mysql = &liftHookMock{mockMySQL: primary, onLift: func() {
+		checked = true
+		if tm.heldSite(site) {
+			t.Fatal("admitted repair still demoted before the first clear")
+		}
+		tm.settleHolds()
+		if tm.heldSite(site) {
+			t.Fatal("proof driver republished the repair target during the lift")
+		}
+	}}
+	peer := checks[fg.Spec.Sites[1].Name]
+	peer.setReadOnly(false)
+	if err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), site); err == nil || checked || !primary.readOnly || !tm.heldSite(site) {
+		t.Fatalf("repair admitted beside a writable peer: %v", err)
+	}
+	peer.setReadOnly(true)
 	if err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), site); err != nil || primary.readOnly {
 		t.Fatalf("repair of the fenced server = %v, read-only %v", err, primary.readOnly)
+	}
+	if !checked || !primary.offlineMode {
+		t.Fatal("repair did not keep its offline fence through the lift")
 	}
 }
 

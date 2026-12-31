@@ -132,3 +132,25 @@ func TestSafetyNet_DeferredClearRefusesAnOldAnswer(t *testing.T) {
 		t.Fatalf("on a fresh answer the safety net did not clear the active site's fence (clears=%d pending=%v)", m.clears, fm.SafetyNetPending())
 	}
 }
+
+// The recovery probe can arm the net after this tick's request was sent.
+func TestSafetyNet_RecoveryWaitsForMarkedRequest(t *testing.T) {
+	m := &netMysql{}
+	fm, clk := newSafetyNetMonitor(m, site("iad"))
+	var c activeSiteCapture
+	fm.httpClient.Transport.(*routingTransport).routes[0] = c.route("iad")
+	fm.Check(context.Background())
+	m.down = true
+	fm.Check(context.Background())
+	clk.Advance(safetyNetOutageRearm)
+	m.down, m.readOnly, m.superReadOnly = false, true, true
+	fm.Check(context.Background())
+	if q := c.last(t); q.Has(querySafetyNet) || m.clears != 0 || !m.superReadOnly || !fm.SafetyNetPending() {
+		t.Fatalf("unmarked recovery: query=%v clears=%d fenced=%t pending=%t", q, m.clears, m.superReadOnly, fm.SafetyNetPending())
+	}
+	clk.Advance(5 * time.Second)
+	fm.Check(context.Background())
+	if q := c.last(t); q.Get(querySafetyNet) != "1" || m.clears != 1 || m.superReadOnly || fm.SafetyNetPending() {
+		t.Fatalf("marked retry: query=%v clears=%d fenced=%t pending=%t", q, m.clears, m.superReadOnly, fm.SafetyNetPending())
+	}
+}

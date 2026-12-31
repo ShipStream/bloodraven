@@ -58,7 +58,7 @@ func newActiveSiteHandler(runner *controller.TopologyManagerRunner, verifier rep
 			if res.Listed != nil {
 				req.Listed = make([]controller.ListedPod, len(res.Listed))
 				for i, p := range res.Listed {
-					req.Listed[i] = controller.ListedPod{Name: p.Name, Site: p.Site, Ending: p.Ending, Terminal: p.Terminal}
+					req.Listed[i] = controller.ListedPod{Name: p.Name, Site: p.Site, UID: p.UID, Ending: p.Ending, Terminal: p.Terminal}
 				}
 			}
 		} else if report == nil {

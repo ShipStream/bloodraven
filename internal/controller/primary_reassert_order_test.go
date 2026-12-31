@@ -14,8 +14,8 @@ import (
 // pending safety net (it restarted while the site was fenced): that net
 // keeps MySQL fenced unless /active-site names its own site and pod, and
 // fences a writable MySQL /active-site does not name. The answers must
-// therefore name the target from before the lift, or the safety net undoes
-// the lift, and the next re-assert came only after the failover cooldown
+// name the target only after the peer proof and before read_only=OFF.
+// Otherwise the safety net can authorize, or undo, the lift
 // (a DST finding, the failed-clone trial's seeds 1 and 9).
 
 // liftHookMock runs onLift when super_read_only is cleared on it, before
@@ -36,11 +36,29 @@ func (m *liftHookMock) PinSession(context.Context) (mysql.Session, error) {
 	return mysql.CheckerSession(m), nil
 }
 
+type reassertOrderSession struct {
+	*liftHookMock
+	onGrant func()
+}
+
+func (m *reassertOrderSession) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(m), nil
+}
+
+func (m *reassertOrderSession) SetReadOnly(ctx context.Context, on bool) error {
+	if !on {
+		m.onGrant()
+	}
+	return m.mockMySQL.SetReadOnly(ctx, on)
+}
+
 func TestPrimaryReassert_NamesTheTargetBeforeTheLift(t *testing.T) {
 	tm, site0, _, logs := fencedPrimaryAfterOutage(t, "")
 	var once sync.Once
-	var during sidecar.ActiveSiteAnswer
-	hook := &liftHookMock{mockMySQL: site0}
+	var during, grant sidecar.ActiveSiteAnswer
+	hook := &reassertOrderSession{liftHookMock: &liftHookMock{mockMySQL: site0}, onGrant: func() {
+		grant = startupAsk(tm, "dc1", gatePod("dc1"))
+	}}
 	hook.onLift = func() {
 		once.Do(func() {
 			// The target's restarted sidecar asks while the lift is sent.
@@ -56,8 +74,8 @@ func TestPrimaryReassert_NamesTheTargetBeforeTheLift(t *testing.T) {
 	if !mockWritable(site0) {
 		t.Fatalf("setup: dc1 was not re-asserted\n%s", logs.String())
 	}
-	if !safetyNetClears(during, "dc1", gatePod("dc1")) {
-		t.Fatalf("while the re-assert lifts dc1, /active-site answers %+v: a pending safety net of dc1's sidecar fences the lift again", during)
+	if !during.Accepted || during.ActiveSite != "" || !safetyNetClears(grant, "dc1", gatePod("dc1")) {
+		t.Fatalf("want unnamed until proof and named on grant: during=%+v grant=%+v", during, grant)
 	}
 }
 

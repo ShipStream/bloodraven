@@ -722,8 +722,15 @@ func (r *MysqlFailoverGroupReconciler) gateSignals(ctx context.Context, fg *v1be
 	// record can be written (status writes denied).
 	grace := ceilingLegacyGrace(fg, fg.Status.FenceGate.SidecarTiming, cached)
 	if running && r.Runner != nil {
-		r.Runner.NoteLegacyEvidence(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name},
-			LegacyEvidence{Evidence: legacyEvidence(cached, grace, now), Settled: settle.settled})
+		// Lease-only sidecars may never ask /active-site. Supply the
+		// same API census to the startup check without another list.
+		ev := LegacyEvidence{Evidence: legacyEvidence(cached, grace, now), Settled: settle.settled, GroupUID: fg.UID}
+		ev.Listed = make([]ListedPod, 0, len(cached.pods))
+		for i := range cached.pods {
+			pod := &cached.pods[i]
+			ev.Listed = append(ev.Listed, ListedPod{Site: pod.Labels[v1beta1.SiteLabel], Name: pod.Name, UID: pod.UID, Ending: pod.DeletionTimestamp != nil})
+		}
+		r.Runner.NoteLegacyEvidence(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, ev)
 	}
 	requeue = minPositiveDuration(requeue, r.auxSignals(fg, cached, grace, now))
 	return cached, change, requeue, nil

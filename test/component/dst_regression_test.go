@@ -21,6 +21,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -724,7 +725,7 @@ func TestDSTPF_ConfirmedRunReleasesBeforePublishing(t *testing.T) {
 func TestDSTPF_RetiredManagerHandoffReachesReplacement(t *testing.T) {
 	h := newPFHarness(t, pfOpts{updater: true, cooldown: 10 * time.Minute})
 	b := h.startHandoffBlockedInFence(t)
-	h.stateDenied = true // the out-of-band store is down for the whole window
+	h.stateDenied.Store(true) // the out-of-band store is down for the whole window
 	old := h.tm
 	old.RetireForSim()
 	h.tm = h.newManager()
@@ -1388,6 +1389,7 @@ func TestDSTRegression_AmbiguousUnconfirmedPromotionDoesNotNameTheCandidate(t *t
 	restored := fg.DeepCopy()
 	mu.Unlock()
 	b := attemptProcessFrom(t, "leader-b", clk, store, rec, restored, dc1, dc2)
+	b.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: []controller.ListedPod{{Site: "dc2", Name: "mysql-dc2-a"}}})
 	for i := 0; i < 120 && dc1.isReadOnly(); i++ {
 		b.Poll(ctx)
 		clk.Advance(time.Second)
@@ -1502,6 +1504,7 @@ func TestDSTRegression_DivergedAttemptLetsTheRecordedTargetBeReasserted(t *testi
 		t.Fatal(err)
 	}
 	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
+	b.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: []controller.ListedPod{{Site: "dc2", Name: "mysql-dc2-a"}}})
 	b.SetLastFailover(clk.Now().Add(-2 * time.Hour))
 	b.SetLastFailoverTarget("dc1")
 	for i := 0; i < 90 && dc1.isReadOnly(); i++ {
@@ -1520,4 +1523,193 @@ func TestDSTRegression_DivergedAttemptLetsTheRecordedTargetBeReasserted(t *testi
 	if got := rec.last(); got.LastFailoverTarget == "dc2" {
 		t.Fatalf("the diverged attempt was recorded as a failover: %+v", got)
 	}
+}
+
+// Planned seed 53. After a handoff the old writer's pod disappears
+// without a termination report. The new writer restarts fenced. A read
+// of the replacement alone cannot release it, but a witness can prove
+// that the addressed pod's lease expired even after the writer set moved.
+func TestDSTRegression_ReassertAfterNamedPeerReplacement(t *testing.T) {
+	h := newFenceGateHarness(t)
+	if a := h.tm.SidecarActiveSite(nil); a.ActivePod != "mysql-dc1-a" {
+		t.Fatalf("setup: no answer naming the old writer: %+v", a)
+	}
+	ctx := context.Background()
+	if err := h.dc1MySQL.SetSuperReadOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.dc2MySQL.SetReadOnly(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	h.tm.SetLastFailoverTarget("dc2")
+	h.pollN(3)
+	if got := h.tm.Status().ActiveSite; got != "dc2" {
+		t.Fatalf("setup: expected dc2 writer, got %q", got)
+	}
+	h.dc1MySQL.mu.Lock()
+	h.dc1MySQL.hostname = "mysql-dc1-replacement"
+	h.dc1MySQL.mu.Unlock()
+	if err := h.dc2MySQL.SetSuperReadOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	for range 50 {
+		h.tick()
+		if h.dc2Granted() {
+			t.Fatal("replacement answered, but no witness bounded the old pod's lease")
+		}
+	}
+	for range 5 {
+		h.ask("dc2", "mysql-dc2-a", sidecar.FenceStateFenced, "", false)
+		h.tick()
+		if h.dc2Granted() {
+			return
+		}
+	}
+	t.Fatal("the former writer's witnessed lease expiry did not let dc2 re-assert")
+}
+
+// Planned seeds 47 and 85. A previously writable pod is replaced, the
+// source is later demoted for a successful planned failover, and the new
+// primary returns fenced. Preserve the proof under the source hold.
+func TestDSTRegression_PromotionHoldCoversReplacedWriter(t *testing.T) {
+	for _, timing := range []string{"early witness", "late witness", "recent replacement", "observed before record"} {
+		t.Run(timing, func(t *testing.T) { promotionHoldRecovery(t, timing) })
+	}
+}
+
+func promotionHoldRecovery(t *testing.T, timing string) {
+	t.Helper()
+	h := newPFHarness(t, pfOpts{})
+	h.cfg.SidecarFence = gateTiming
+	h.src.hostname, h.tgt.hostname = "mysql-dc1-old", "mysql-dc2-a"
+	h.newProcess()
+	for range 3 {
+		h.tick()
+	}
+	if got := h.tm.Status().ActiveSite; got != "dc1" {
+		t.Fatalf("setup: active=%q", got)
+	}
+	h.src.hostname = "mysql-dc1-new"
+	if timing != "recent replacement" && timing != "observed before record" {
+		h.clk.Advance(2 * time.Minute)
+	}
+	h.tick()
+	report := func(site, pod, token string) sidecar.ActiveSiteAnswer {
+		return h.tm.SidecarActiveSite(&sidecar.SidecarReport{Site: site, Pod: pod, Protocol: sidecar.FenceProtocol, ReachableForMs: time.Hour.Milliseconds(), DemoteToken: token, Fence: sidecar.FenceReport{State: sidecar.FenceStateFenced}})
+	}
+	h.request("dc2")
+	confirmed := false
+	observedFirst := false
+	for range 60 {
+		h.pass()
+		if timing == "observed before record" && !h.tgt.isReadOnly() && !observedFirst {
+			if !h.src.isReadOnly() {
+				t.Fatal("target granted beside source")
+			}
+			// Confirmation and recording run on different engine passes.
+			h.tick()
+			h.tick()
+			observedFirst = h.tm.Status().ActiveSite == "dc2"
+			if !observedFirst {
+				t.Fatal("setup: target not observed before record")
+			}
+		}
+		if h.src.isSuperReadOnly() {
+			var a sidecar.ActiveSiteAnswer
+			if timing == "late witness" {
+				a = h.tm.SidecarActiveSite(nil)
+			} else {
+				a = report("dc2", h.tgt.hostname, "")
+			}
+			if tok, ok := a.DemotionOf("dc1"); ok && tok != "" {
+				report("dc1", h.src.hostname, tok)
+				confirmed = true
+			}
+		}
+		h.tick()
+		if pf := h.pf(); pf != nil && terminal(pf) {
+			break
+		}
+	}
+	if !confirmed || h.tgt.isReadOnly() || !h.src.isReadOnly() || timing == "observed before record" && !observedFirst {
+		t.Fatalf("setup: no confirmed source hold and promotion: %+v", h.pf())
+	}
+	if err := h.tgt.SetSuperReadOnly(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	// The target first reports after the promotion in the late case.
+	// Both sidecars are now reachable and every current server is fenced.
+	for range 1200 {
+		a := report("dc2", h.tgt.hostname, "")
+		token, _ := a.DemotionOf("dc1")
+		report("dc1", h.src.hostname, token)
+		h.tick()
+		if !h.tgt.isReadOnly() {
+			if !h.src.isReadOnly() {
+				t.Fatal("source writable beside the re-asserted target")
+			}
+			return
+		}
+	}
+	t.Fatal("dc2 stayed fenced despite the witnessed source demotion covering the replaced dc1 pod")
+}
+
+// Planned seed 78 without an authoritative lookup. A legacy sidecar
+// cannot witness the lease of a pod that disappeared during restart.
+// A human who verified the old server stopped can release the wait.
+func TestDSTRegression_LegacyPeerReplacedDuringRestart(t *testing.T) {
+	ctx := context.Background()
+	r := newWriterRig(t, 0)
+	r.dc2.setError(errDown)
+	h := r.start(false)
+	h.tm.NoteLegacyEvidence(controller.LegacyEvidence{Evidence: true, Listed: []controller.ListedPod{{Site: "dc2", Name: r.pod}}})
+	h.pollN(3)
+	if h.tm.Status().ActiveSite != "dc1" {
+		t.Fatal("setup: dc1 not active")
+	}
+	old := r.pod
+	r.clk.Advance(10 * time.Second)
+	r.dc2.mu.Lock()
+	r.dc2.hostname = "mysql-dc2-replacement"
+	r.dc2.mu.Unlock()
+	r.dc2.setError(nil)
+	h.tm.NoteLegacyEvidence(controller.LegacyEvidence{Evidence: true, Listed: []controller.ListedPod{{Site: "dc2", Name: "mysql-dc2-replacement"}}})
+	if err := r.dc1.SetSuperReadOnly(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	for range 80 {
+		h.tick()
+		if !r.dc1.isReadOnly() {
+			t.Fatal("re-assert bypassed the unproven pre-floor pod")
+		}
+	}
+	if !h.tm.LegacyPeerWaitForSim("dc2", old, "mysql-dc2-replacement") ||
+		h.tm.LegacyPeerWaitForSim("dc2", "unrelated", "mysql-dc2-replacement") {
+		t.Fatal("the manual recovery case must name exactly the pre-floor peer")
+	}
+	fg := r.object()
+	value, err := controller.ConfirmPodGoneValue(fg, "dc2", old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fg.Annotations == nil {
+		fg.Annotations = map[string]string{}
+	}
+	fg.Annotations[v1beta1.ConfirmPodGoneAnnotation] = value
+	if err := r.client.Update(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.ServeConfirmPodGoneForSim(ctx, r.client, nil, r.nn(), h.tm); err != nil {
+		t.Fatal(err)
+	}
+	if h.tm.LegacyPeerWaitForSim("dc2", old, "mysql-dc2-replacement") {
+		t.Fatal("confirmation did not end the manual recovery case")
+	}
+	for range 6 {
+		h.tick()
+		if !r.dc1.isReadOnly() {
+			return
+		}
+	}
+	t.Fatal("confirmed end of the legacy peer did not restore dc1")
 }

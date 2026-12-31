@@ -1117,8 +1117,15 @@ At end of trial (post-heal, post-settle):
   replaced), is the documented manual state: the re-assert never lifts it
   (F2; `ReassertBindingForSim`). Otherwise a
   self-fenced lone primary with no history is a wedge now (issue #391,
-  fixed; class `WedgedNoPrimary(noHistory)`). Only a group whose operator
-  knows no primary at all needs a human. The re-assert lifts a pod only
+  fixed; class `WedgedNoPrimary(noHistory)`). A group whose operator
+  knows no primary needs a human. A replaced peer during restart
+  (planned seed 78) no longer excuses a wedge. The simulated pod lookup
+  checks model truth, including terminating pods and live ghosts, and
+  returns an error during API outages. A legacy re-assertion after a
+  peer disappears gets no exemption from `TwoWritersAtGrant`.
+  `TestDSTRegression_D17` pins both witnessed and legacy replacements.
+  With no lookup or UID, `TestDSTRegression_LegacyPeerReplacedDuringRestart`
+  verifies the wait and manual confirmation. The re-assert lifts a pod only
   when it is the last primary's own pod (`samePod`) or no unheard pod of
   the site can still hold a lease (`ghostFree`); while a legacy sidecar is
   possible only `samePod`, so a trial run with `LegacyPossible` whose

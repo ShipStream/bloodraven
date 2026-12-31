@@ -334,6 +334,7 @@ func newOpsFixture(t *testing.T, thirdRole state.SiteRole) *opsFixture {
 	f.tm = NewTopologyManagerWithClock(cfg, checkers, NewFailoverController(testLogger()), nil, nil,
 		BootstrapConfig{ReplUser: "repl", ReplPassword: "secret"}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), f.clk)
 	f.tm.failoverCooldown = 0
+	f.tm.SetFenceGateCoverageForTest(f.tm.clock.Now().Add(-time.Hour))
 	f.tm.mu.Lock()
 	f.tm.sites[0].state = state.StateWritable
 	for i := 1; i < len(f.tm.sites); i++ {

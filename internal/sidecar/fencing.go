@@ -330,6 +330,9 @@ type FencingMonitor struct {
 	// it let start (its safety-net clear bound) only from a report it
 	// recorded.
 	operatorAccepted bool
+	// operatorSawSafetyNet records the report this tick's applied answer
+	// replied to. A recovery probe can arm the net after the request.
+	operatorSawSafetyNet bool
 	// operatorAnswerSeq and operatorAnswerAt are the request sequence
 	// number and the time of this tick's applied answer: resetView restores
 	// a demotion from it only while no newer view replaced it (Sol-3).
@@ -966,6 +969,7 @@ func (f *FencingMonitor) Check(ctx context.Context) {
 	f.operatorActivePod = ""
 	f.operatorDemotes = nil
 	f.operatorAccepted = false
+	f.operatorSawSafetyNet = false
 	f.operatorAnswerSeq, f.operatorAnswerAt = 0, time.Time{}
 	if f.operatorLease() {
 		// The /active-site answer is the operator contact rule 3 counts;
@@ -1411,6 +1415,7 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	}
 	f.operatorDemotes = answer.Demotes
 	f.operatorAccepted = answer.ReportAccepted()
+	f.operatorSawSafetyNet = sent.report.SafetyNetPending
 	f.operatorAnswerSeq, f.operatorAnswerAt = sent.seq, now
 	renews, anchors := f.answerRenewsLease(answer), f.answerAnchorsLease(answer)
 	if renews || anchors {
@@ -2648,6 +2653,12 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 				if selfFenced {
 					f.setSafetyNetPending(false)
 				}
+				return true
+			}
+			if !f.operatorSawSafetyNet {
+				// Keep it armed for the next tick so the operator can
+				// account for this clear before it answers.
+				f.writeMu.Unlock()
 				return true
 			}
 			// The operator bounds when a clear its answer allowed may land

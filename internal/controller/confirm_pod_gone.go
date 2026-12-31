@@ -115,8 +115,8 @@ func ConfirmPodGoneValue(fg *v1beta1.MysqlFailoverGroup, site, pod string) (stri
 
 // ConfirmUnknownPodGoneValue is the ConfirmPodGoneAnnotation value for a pod
 // of site the operator could not identify: every pod of it but survivor. Such a
-// pod is in the last-writer record, or known to the operator alone (the target
-// of a planned failover that was not confirmed): the operator decides.
+// pod is in the last-writer record or known only from an unconfirmed
+// promotion or a release observation. The operator decides.
 func ConfirmUnknownPodGoneValue(fg *v1beta1.MysqlFailoverGroup, site, survivor string) (string, error) {
 	_, _, generation := LastWriterPods(fg)
 	if generation == 0 {
@@ -198,7 +198,11 @@ func (tm *TopologyManager) notePodGoneRequest(raw string) (lost bool) {
 }
 
 // podGoneView is what a decision on a request reads under tm.mu.
-type podGoneView struct{ active, polled string }
+type podGoneView struct {
+	active, polled string
+	fenced         bool
+	seen           time.Time
+}
 
 func (tm *TopologyManager) podGoneView(site string) podGoneView {
 	tm.refreshAttemptCandidatePods()
@@ -207,6 +211,8 @@ func (tm *TopologyManager) podGoneView(site string) podGoneView {
 	v := podGoneView{active: tm.effectiveActiveSiteLocked()}
 	if s := tm.getSite(site); s != nil {
 		v.polled = s.polledPod
+		v.fenced = !s.probeFailed && !s.lastAnswerWritable && s.superReadOnlyKnown && s.superReadOnly
+		v.seen = s.lastSeen
 	}
 	return v
 }
@@ -318,7 +324,8 @@ func (tm *TopologyManager) decidePodGoneLocked(raw string, req confirmPodGoneReq
 	}
 	w := &tm.fence.writer
 	unrecorded, noted := tm.fence.unrecorded[req.Site]
-	unknown := (w.site == req.Site && slices.Contains(w.pods, "")) || (noted && !unrecorded.out && unrecorded.pod == "")
+	proof := tm.fence.releaseProofs[req.Site]
+	unknown := (w.site == req.Site && slices.Contains(w.pods, "")) || (noted && !unrecorded.out && unrecorded.pod == "") || proof.unknownRelease()
 	switch {
 	case req.Pod != "" && tm.stoppedLocked(req.Site, req.Pod):
 		if !tm.podGoneStoredLocked(req) {
@@ -350,6 +357,27 @@ func (tm *TopologyManager) decidePodGoneLocked(raw string, req confirmPodGoneReq
 		}
 		if view.polled != req.Survivor {
 			return podGoneRefused, fmt.Sprintf("site %s answers from pod %q, not from the survivor %q", req.Site, view.polled, req.Survivor)
+		}
+		if proof.unknownRelease() {
+			// The survivor may itself have supplied the anonymous read.
+			// The administrator vouches only for the other pods. Check
+			// this one independently, also after the durable write.
+			at := laterClearTime(proof.anonymousWritable, proof.compactedUntil)
+			at = laterClearTime(at, tm.fence.identityUnavailable[req.Site])
+			if c := tm.fence.noPod[req.Site]; c != nil {
+				at = laterClearTime(at, c.heard)
+			}
+			if !at.Before(since) {
+				return podGoneRefused, "unidentified evidence changed since the confirmation; check the site again"
+			}
+			later(at)
+			r := proof.pods[req.Survivor]
+			c := tm.fence.pods[req.Site][req.Survivor]
+			if !view.fenced || !view.seen.After(at) || r.writable || !r.probeStart.After(at) ||
+				c == nil || !c.fencedProbeStart.Equal(r.probeStart) ||
+				tm.fenceFailedLocked(podKey{req.Site, req.Survivor}) || tm.writableSinceLocked(req.Site, view.seen) {
+				return podGoneWaiting, fmt.Sprintf("waiting for a fresh read of survivor %s with both read-only flags on", req.Survivor)
+			}
 		}
 		pods = nil
 		for p := range tm.fence.pods[req.Site] {
@@ -448,7 +476,16 @@ func (tm *TopologyManager) podGoneLocked(req confirmPodGoneRequest) {
 	if req.Pod != "" {
 		return
 	}
-	w, g := &tm.fence.writer, tm.fence.unrecorded[req.Site]
+	// Reaching this point with an unknown request required a fresh,
+	// fenced survivor and a full quiet window. Do not manufacture a
+	// site verdict, a permanent end for the survivor or a new grant.
+	if p := tm.fence.releaseProofs[req.Site]; p.unknownRelease() {
+		p.clearAnonymous()
+		p.compactedUntil, p.compactedWritable = time.Time{}, false
+		tm.putReleaseProofLocked(req.Site, p)
+	}
+	w := &tm.fence.writer
+	g, noted := tm.fence.unrecorded[req.Site]
 	// What failed to fence in a pod that is gone blocks nothing.
 	if c := tm.fence.noPod[req.Site]; c != nil {
 		c.failedSeen, c.failedAt, c.failedPersisted = time.Time{}, time.Time{}, false
@@ -461,7 +498,7 @@ func (tm *TopologyManager) podGoneLocked(req confirmPodGoneRequest) {
 		}
 		w.pods = []string{req.Survivor}
 		delete(tm.fence.unrecorded, req.Site)
-	} else if g.pod != req.Survivor {
+	} else if noted && g.pod != req.Survivor {
 		g.pod = req.Survivor
 		tm.fence.unrecorded[req.Site] = g
 	}
@@ -577,6 +614,32 @@ func (r *TopologyManagerRunner) handleConfirmPodGone(ctx context.Context, fg *v1
 	if p := podStillRunning(pods, req); p != "" {
 		refuse(fmt.Sprintf("the Kubernetes API still runs pod %s of site %s: delete it first, so that no kubelet starts it again", p, req.Site))
 		return
+	}
+	if req.Pod == "" && len(req.Survivor) == maxPodHostnameLen {
+		// A legacy group may never supply an /active-site listing.
+		// Only an unambiguous API name may identify the next SQL
+		// probe. Never resolve a past read using the request itself.
+		for i := range pods {
+			pod := &pods[i]
+			if podHostname(pod.Name) == req.Survivor && pod.Name != req.Survivor {
+				refuse("the survivor's hostname also matches another pod")
+				return
+			}
+		}
+		for i := range pods {
+			pod := &pods[i]
+			if pod.Name != req.Survivor || pod.UID == "" {
+				continue
+			}
+			h := tm.lockFenceHolder()
+			if h.fence.listed == nil {
+				h.fence.listed = make(map[string]listedPod)
+			}
+			if len(h.fence.listed) < maxModernPods {
+				h.fence.listed[pod.Name] = listedPod{site: req.Site, at: h.clock.Now()}
+			}
+			h.fence.mu.Unlock()
+		}
 	}
 	switch state, msg := tm.confirmPodGone(ctx, raw, req); state {
 	case podGoneRefused:

@@ -63,7 +63,7 @@ func newGateTopologyManagerN(t *testing.T, n int) (*TopologyManager, []*mockMySQ
 	tm := NewTopologyManagerWithClock(cfg, checkers, NewFailoverControllerWithClock(testLogger(), clk),
 		nil, nil, BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), clk)
 	tm.failoverCooldown = 0
-	tm.fence.createdAt = clk.Now().Add(-time.Hour)
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 	return tm, dbs, clk
 }
 

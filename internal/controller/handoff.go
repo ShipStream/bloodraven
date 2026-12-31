@@ -105,8 +105,8 @@ type HandoffOptions struct {
 	LeaveSourceHeld    func()
 	// SourceClearsSettledAt is when every safety-net clear of the source's
 	// fence that an /active-site answer served before the hold may have
-	// started has landed (TopologyManager.sourceClearsSettledAt; zero for
-	// none). The handoff re-proves the source's fence on its pinned
+	// started has settled, including the preceding leader's answers
+	// (forwardClearsSettledAt). The handoff re-proves the fence on its pinned
 	// session, immediately before the candidate's clears, no earlier.
 	SourceClearsSettledAt func() time.Time
 	// Granting is asked right before the candidate's clears, on the session
@@ -117,13 +117,11 @@ type HandoffOptions struct {
 	// ObservePromoted receives the identity of the pod the promotion made
 	// writable, read on the promotion's own connection (V8).
 	ObservePromoted func(probe mysql.IdentityProbe, start, end time.Time)
-	// WritableElsewhere names the sites other than the source whose latest
-	// observation the topology manager holds is writable
-	// (TopologyManager.writableElsewhere), comma-separated; "" for none.
-	// The abort asks it, with its own read of the candidate, right before
-	// it lifts the source's fence: a release is a write grant, and one
-	// beside a site the operator saw writable leaves the source fenced.
-	WritableElsewhere func() string
+	// ProbePeer publishes the abort's direct candidate read for later grants.
+	ProbePeer func(context.Context, string, mysql.Checker) (bool, error)
+	// ReleaseCheck is the topology manager's snapshot of writable
+	// observations and pending clears right before an abort's release.
+	ReleaseCheck func() ReleaseBlockers
 }
 
 func (f *FailoverController) handoffClk(opts HandoffOptions) clock.Clock {
@@ -280,10 +278,10 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		// lift again (the deferred end below covers a release that lifts
 		// nothing).
 		return f.releaseFenceUnless(ctx, budget, handoffFenceRelease, candidateSite, "", source, srcID, held, cause, endHold,
-			func(c context.Context) string {
-				sites := f.writableBesideSource(c, candidate, candidateSite, opts)
-				releaseBlocked = sites != ""
-				return sites
+			func(c context.Context) ReleaseBlockers {
+				b := f.writableBesideSource(c, candidate, candidateSite, opts)
+				releaseBlocked = b.blocked()
+				return b
 			})
 	}
 	// writeAttempted: the candidate may accept writes; promoted: it does.
@@ -535,33 +533,28 @@ func sourceHoldsCandidate(ctx context.Context, candidate, source mysql.Checker) 
 	return nil
 }
 
-// writableBesideSource is the handoff abort's check right before it lifts
-// the source's fence: the sites that answer writable beside it, comma-
-// separated ("" for none). It reads the candidate itself (a candidate the
-// handoff never granted anything, made writable by an external write, is
-// the likeliest other writer), then asks the topology manager what it
-// last observed of every other site (HandoffOptions.WritableElsewhere).
-// A candidate that cannot be read is no evidence either way: the abort
-// releases the source unless an observation names the candidate writable.
-func (f *FailoverController) writableBesideSource(ctx context.Context, candidate mysql.Checker, candidateSite string, opts HandoffOptions) string {
-	var sites []string
+// The abort reads the candidate directly as well as checking the
+// topology manager's current evidence. No SQL runs under the gate locks.
+func (f *FailoverController) writableBesideSource(ctx context.Context, candidate mysql.Checker, candidateSite string, opts HandoffOptions) ReleaseBlockers {
 	var readOnly bool
-	if err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
+	err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
 		var err error
-		readOnly, err = candidate.CheckReadOnly(c)
-		return err
-	}); err == nil && !readOnly {
-		sites = append(sites, candidateSite)
-	}
-	if opts.WritableElsewhere != nil {
-		for _, site := range strings.Split(opts.WritableElsewhere(), ",") {
-			if site != "" && !slices.Contains(sites, site) {
-				sites = append(sites, site)
-			}
+		if opts.ProbePeer != nil {
+			readOnly, err = opts.ProbePeer(c, candidateSite, candidate)
+		} else {
+			readOnly, err = candidate.CheckReadOnly(c)
 		}
+		return err
+	})
+	var b ReleaseBlockers
+	if opts.ReleaseCheck != nil {
+		b = opts.ReleaseCheck()
 	}
-	sort.Strings(sites)
-	return strings.Join(sites, ",")
+	if err == nil && !readOnly && !slices.Contains(b.Writable, candidateSite) {
+		b.Writable = append(b.Writable, candidateSite)
+		sort.Strings(b.Writable)
+	}
+	return b
 }
 
 // refuseHandoff logs a handoff refused before the source was fenced, so
@@ -620,6 +613,7 @@ type fenceReleaseText struct {
 	// the sites, %s) returned, when another site answers writable right
 	// before the release (releaseFenceUnless): nothing is unfenced.
 	otherWritableLog, otherWritableErr string
+	pendingClearsErr                   string
 }
 
 var (
@@ -640,6 +634,7 @@ var (
 		anotherServerErr: "%w; source not unfenced: its address now reaches another server than the one the handoff fenced",
 		otherWritableLog: "maintenance handoff: source left fenced: another site answers writable",
 		otherWritableErr: "%w; source left fenced: %s answers writable",
+		pendingClearsErr: "%w; source left fenced: safety-net clears pending on %s",
 	}
 	// emergencyFenceRelease is the abort of an emergency failover whose
 	// candidate did not catch up with the old primary it fenced.
@@ -659,6 +654,7 @@ var (
 		anotherServerErr: "%w; old primary not unfenced: its address now reaches another server than the one the failover fenced",
 		otherWritableLog: "emergency failover: old primary left fenced: another site answers writable",
 		otherWritableErr: "%w; old primary left fenced: %s answers writable",
+		pendingClearsErr: "%w; old primary left fenced: safety-net clears pending on %s",
 	}
 )
 
@@ -687,7 +683,7 @@ func (f *FailoverController) releaseFence(ctx context.Context, budget time.Durat
 // grant, would run past them. Nothing is unfenced then and before does not
 // run; t.otherWritableLog is logged (plans/final.md §1, write_grant_evidence.go).
 func (f *FailoverController) releaseFenceUnless(ctx context.Context, budget time.Duration, t fenceReleaseText, candidateSite, oldPrimary string, source mysql.Checker,
-	fencedID sessionIdentity, held mysql.GTIDSet, cause error, before func(), blockedBy func(context.Context) string) error {
+	fencedID sessionIdentity, held mysql.GTIDSet, cause error, before func(), blockedBy func(context.Context) ReleaseBlockers) error {
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
 	// Every line names the old primary in the emergency path (V21).
@@ -783,9 +779,13 @@ func (f *FailoverController) releaseFenceUnless(ctx context.Context, budget time
 		return fmt.Errorf(t.readOnlyLossErr, cause, missing.TransactionCount())
 	}
 	if blockedBy != nil {
-		if sites := blockedBy(rbCtx); sites != "" {
-			f.logger.Warn(t.otherWritableLog, named("candidate", candidateSite, "sites", sites, "cause", cause)...)
-			return fmt.Errorf(t.otherWritableErr, cause, sites)
+		if b := blockedBy(rbCtx); b.blocked() {
+			sites, pending := strings.Join(b.Writable, ","), strings.Join(b.PendingClears, ",")
+			f.logger.Warn(t.otherWritableLog, named("candidate", candidateSite, "sites", sites, "pendingClears", pending, "pendingProofs", strings.Join(b.PendingProofs, ", "), "cause", cause)...)
+			if sites != "" {
+				return fmt.Errorf(t.otherWritableErr, cause, sites)
+			}
+			return fmt.Errorf(t.pendingClearsErr, cause, pending)
 		}
 	}
 	if before != nil {

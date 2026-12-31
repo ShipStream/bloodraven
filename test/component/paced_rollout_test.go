@@ -778,6 +778,11 @@ func TestOperatorRestartDuringRecreateRollReassertsThePrimary(t *testing.T) {
 				f.restart()
 			}
 			f.podsBack("lion")
+			peer := f.group("lion").mysql["dc2"]
+			peer.mu.Lock()
+			peer.hostname = "mysql-lion-dc2-0"
+			peer.mu.Unlock()
+			f.group("lion").tm.AnswerActiveSiteFrom(nil, controller.AuxRequest{Listed: []controller.ListedPod{{Site: "dc2", Name: "mysql-lion-dc2-0"}}})
 			// Only lion's pod replacement is of interest here.
 			f.mu.Lock()
 			f.mysqlDownOnRoll = false

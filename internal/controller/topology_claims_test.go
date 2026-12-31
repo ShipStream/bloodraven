@@ -57,6 +57,7 @@ func (f *claimFixture) newManager() *TopologyManager {
 	tm := NewTopologyManager(testTopologyConfig(), []mysql.Checker{dc1, dc2}, NewFailoverController(testLogger()), nil, nil,
 		BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger())
 	tm.failoverCooldown = 0
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	settleAuthority(tm)
 	tm.SetReadyForSim()
 	return tm
@@ -408,6 +409,7 @@ func TestTopologyClaimMatrix_ReaderBootstrap(t *testing.T) {
 			tm := NewTopologyManager(cfg, []mysql.Checker{dc1, dc2, dc3}, NewFailoverController(testLogger()), nil, nil,
 				BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger())
 			tm.failoverCooldown = 0
+			tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 			tm.mu.Lock()
 			tm.sites[0].state, tm.sites[1].state, tm.sites[2].state = state.StateWritable, state.StateReadOnly, state.StateReadOnly
 			tm.mu.Unlock()

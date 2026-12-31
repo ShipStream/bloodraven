@@ -771,6 +771,7 @@ func newTestTopologyManager(site0, site1 *mockMySQL) (*TopologyManager, *mockTai
 	tm := NewTopologyManager(cfg, []mysql.Checker{site0, site1}, fc, nil, nil, BootstrapConfig{}, tainter, hub, dns, testLogger())
 	// Use a very short cooldown for tests so failovers aren't blocked.
 	tm.failoverCooldown = 0
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	return tm, tainter, dns
 }
 
@@ -790,6 +791,7 @@ func newTestTopologyManagerWithBootstrap(site0, site1 *mockMySQL) (*TopologyMana
 	}
 	tm := NewTopologyManager(cfg, []mysql.Checker{site0, site1}, fc, nil, bc, bcfg, tainter, hub, dns, testLogger())
 	tm.failoverCooldown = 0
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	return tm, tainter, dns
 }
 
@@ -809,6 +811,7 @@ func newTestTopologyManagerWithBootstrapClock(site0, site1 *mockMySQL, clk *cloc
 	}
 	tm := NewTopologyManagerWithClock(cfg, []mysql.Checker{site0, site1}, fc, nil, bc, bcfg, tainter, hub, dns, testLogger(), clk)
 	tm.failoverCooldown = 0
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	return tm, tainter, dns
 }
 

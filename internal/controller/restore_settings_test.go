@@ -1877,6 +1877,7 @@ func directReplicaOfSeed(t *testing.T) (tm *TopologyManager, seed, peer *mockMyS
 // follower only.
 func TestInitRestoreSeedIsNotHandedOffToADirectReplica(t *testing.T) {
 	tm, seed, peer, applied := directReplicaOfSeed(t)
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	pollN(tm, 3)
 	tm.SetSpecDriftSites([]string{"iad", "pdx"})
 	for range 5 {

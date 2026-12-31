@@ -104,14 +104,12 @@ type FailoverOptions struct {
 	// BeforeOldPrimaryRelease runs before a refused failover gives a
 	// member its writes back, once the release found the server it fenced.
 	BeforeOldPrimaryRelease func(site string)
-	// WritableElsewhere names the sites, other than site and the members
-	// this failover fenced (fenced), whose latest observation the topology
-	// manager holds is writable (TopologyManager.writableElsewhere),
-	// comma-separated; "" for none. A refused failover's release asks it
-	// right before it gives a member its writes back: a release is a write
-	// grant, and one beside a site the operator saw writable leaves the
-	// member fenced.
-	WritableElsewhere func(site string, fenced []string) string
+	// ReleaseCheck checks a refused failover's release against the
+	// current observations and the start of this attempt's proof.
+	// Fenced members are site/hostname when identified, otherwise
+	// site alone. Only the addressed server's stale view is exempt.
+	ReleaseCheck func(site string, started time.Time, fenced ...string) ReleaseBlockers
+	releaseStart time.Time
 	// OldPrimaryGone: the fence gate already proved, before this attempt,
 	// that no mysqld of the old primary's site runs (every pod terminated,
 	// killed or absent). Nothing is sent to the old primary: no probe,
@@ -981,7 +979,11 @@ func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candid
 	fencedSites := make([]string, 0, len(fenced))
 	for _, m := range fenced {
 		if m.fenced {
-			fencedSites = append(fencedSites, m.Site)
+			member := m.Site
+			if m.id.identified {
+				member += "/" + m.id.probe.Hostname
+			}
+			fencedSites = append(fencedSites, member)
 		}
 	}
 	// The keeper is first in the order below, so its release has returned
@@ -1044,9 +1046,11 @@ func (f *FailoverController) releaseMember(ctx context.Context, candidateSite st
 	if opts.BeforeOldPrimaryRelease != nil {
 		before = func() { opts.BeforeOldPrimaryRelease(m.Site) }
 	}
-	var blockedBy func(context.Context) string
-	if opts.WritableElsewhere != nil {
-		blockedBy = func(context.Context) string { return opts.WritableElsewhere(m.Site, fencedSites) }
+	var blockedBy func(context.Context) ReleaseBlockers
+	if opts.ReleaseCheck != nil {
+		blockedBy = func(context.Context) ReleaseBlockers {
+			return opts.ReleaseCheck(m.Site, opts.releaseStart, fencedSites...)
+		}
 	}
 	return f.releaseFenceUnless(ctx, handoffRollbackTimeout, emergencyFenceRelease, candidateSite, m.Site, m.Checker, m.id, held, cause, before, blockedBy)
 }

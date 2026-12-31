@@ -128,6 +128,7 @@ func TestOwnLoss_RestoredPrimaryIsNotReportedOnAQueuedPeer(t *testing.T) {
 	tm := NewTopologyManager(testTopologyConfig(), []mysql.Checker{dc1, dc2}, NewFailoverController(testLogger()), nil, nil,
 		BootstrapConfig{ReplUser: "repl"}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger())
 	tm.failoverCooldown = 0
+	tm.SetFenceGateCoverageForTest(tm.clock.Now().Add(-time.Hour))
 	t.Cleanup(func() { metrics.OwnTransactionsLost.WithLabelValues("dc1").Set(0) })
 	tm.SetRestoreReclonePending([]string{"dc2"})
 	pollN(tm, 3)

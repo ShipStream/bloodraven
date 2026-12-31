@@ -21,6 +21,23 @@ func newBootstrapHarness(t *testing.T, dc1, dc2 *mockMySQL) *testHarness {
 	return newBootstrapHarnessTiming(t, dc1, dc2, sidecar.FenceTiming{})
 }
 
+// A re-assert after bootstrap needs the same peer identity in the
+// API listing and the post-restart read. These fixtures run no sidecars.
+func newListedBootstrapHarness(t *testing.T, dc1, dc2 *mockMySQL, peer string) *testHarness {
+	t.Helper()
+	db := dc2
+	if peer == "dc1" {
+		db = dc1
+	}
+	pod := "mysql-" + peer + "-a"
+	db.mu.Lock()
+	db.hostname = pod
+	db.mu.Unlock()
+	h := newBootstrapHarness(t, dc1, dc2)
+	h.tm.NoteLegacyEvidence(controller.LegacyEvidence{Listed: []controller.ListedPod{{Site: peer, Name: pod}}})
+	return h
+}
+
 // newBootstrapHarnessTiming is newBootstrapHarness whose sites run sidecars
 // with timing, which turns the fence gate on.
 func newBootstrapHarnessTiming(t *testing.T, dc1, dc2 *mockMySQL, timing sidecar.FenceTiming) *testHarness {
@@ -329,7 +346,7 @@ func TestFreshDeploy_SeedFencedDuringBootstrapIsRestored(t *testing.T) {
 	dc1 := &mockMySQL{readOnly: true, superReadOnly: true}
 	dc2 := &mockMySQL{readOnly: true, superReadOnly: true}
 	dc2.onClone = func() { _ = dc1.SetSuperReadOnly(context.Background(), true) }
-	h := newBootstrapHarness(t, dc1, dc2)
+	h := newListedBootstrapHarness(t, dc1, dc2, "dc2")
 
 	h.pollN(1)
 	waitForPhase(t, h.tm, controller.BootstrapPhaseDone, 2*time.Second)
@@ -350,7 +367,7 @@ func TestFreshDeploy_SeedFencedDuringBootstrapIsRestored(t *testing.T) {
 func TestFreshDeploy_SeedFencedAfterBootstrapIsRestored(t *testing.T) {
 	dc1 := &mockMySQL{readOnly: true, superReadOnly: true}
 	dc2 := &mockMySQL{readOnly: true, superReadOnly: true}
-	h := newBootstrapHarness(t, dc1, dc2)
+	h := newListedBootstrapHarness(t, dc1, dc2, "dc2")
 
 	h.pollN(1)
 	waitForPhase(t, h.tm, controller.BootstrapPhaseDone, 2*time.Second)
@@ -379,6 +396,7 @@ func TestFreshDeploy_SeedFencedAfterConfirmationIsRestored(t *testing.T) {
 	dc1 := &mockMySQL{readOnly: true, superReadOnly: true}
 	dc2 := &mockMySQL{readOnly: true, superReadOnly: true}
 	h := newBootstrapHarness(t, dc1, dc2)
+	h.tm.SetFenceGateCoverageForTest(h.clock.Now().Add(-time.Hour))
 
 	h.pollN(1)
 	waitForPhase(t, h.tm, controller.BootstrapPhaseDone, 2*time.Second)
@@ -402,6 +420,7 @@ func TestFreshDeploy_SeedRestoreRetriesTransientFailure(t *testing.T) {
 	dc1 := &mockMySQL{readOnly: true, superReadOnly: true}
 	dc2 := &mockMySQL{readOnly: true, superReadOnly: true}
 	h := newBootstrapHarness(t, dc1, dc2)
+	h.tm.SetFenceGateCoverageForTest(h.clock.Now().Add(-time.Hour))
 
 	h.pollN(1)
 	waitForPhase(t, h.tm, controller.BootstrapPhaseDone, 2*time.Second)
@@ -433,7 +452,7 @@ func TestFreshDeploy_SeedRestoreRetriesTransientFailure(t *testing.T) {
 func TestFreshDeploy_SeedAuthoritySupersededByNewPrimary(t *testing.T) {
 	dc1 := &mockMySQL{readOnly: true, superReadOnly: true}
 	dc2 := &mockMySQL{readOnly: true, superReadOnly: true}
-	h := newBootstrapHarness(t, dc1, dc2)
+	h := newListedBootstrapHarness(t, dc1, dc2, "dc1")
 
 	h.pollN(1)
 	waitForPhase(t, h.tm, controller.BootstrapPhaseDone, 2*time.Second)
@@ -471,6 +490,7 @@ func TestPrimaryRestart_BootReadOnlyIsRestored(t *testing.T) {
 	dc2 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: gtid,
 		replicaStatus: &mysql.ReplicaStatus{SourceHost: "mysql-lion-dc1.default.svc.cluster.local", IORunning: true, SQLRunning: true}}
 	h := newBootstrapHarness(t, dc1, dc2)
+	h.tm.SetFenceGateCoverageForTest(h.clock.Now().Add(-time.Hour))
 
 	h.pollN(3)
 	if got := h.tm.Status().ActiveSite; got != "dc1" {
@@ -630,11 +650,12 @@ func TestInitFromBackup_OperatorRestartAfterPartialLoad(t *testing.T) {
 			dc1.readOnly, dc1.superReadOnly = true, true
 			dc1.mu.Unlock()
 
-			second := newBootstrapHarness(t, dc1, dc2)
+			second := newListedBootstrapHarness(t, dc1, dc2, "dc2")
 			second.tm.SetAutoBootstrapSuppressed(true)
 			if rehydrated {
 				second.tm.SetInitRestoreSeed("dc1")
 			}
+			second.clock.Advance(22 * time.Second) // wait out the previous leader's answers
 			second.pollN(8)
 
 			if seedFenced(dc1) != !rehydrated {

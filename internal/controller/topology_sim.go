@@ -540,6 +540,27 @@ func (tm *TopologyManager) LastPrimaryForSim() (site, pod string) {
 	return tm.lastPrimarySite, tm.lastPrimaryPod
 }
 
+// LegacyPeerWaitForSim identifies the manual confirmation case after
+// a restart. The old peer was listed before the floor and never answered.
+// The replacement has since answered read-only. Lease-only
+// sidecars cannot supply the missing witness for the original.
+func (tm *TopologyManager) LegacyPeerWaitForSim(site, old, current string) bool {
+	h := tm.lockGrantHolder()
+	defer h.mu.RUnlock()
+	defer h.fence.mu.Unlock()
+	s := h.getSite(site)
+	p := h.fence.releaseProofs[site]
+	floor := h.clearFloorLocked()
+	before, after := p.pods[old], p.pods[current]
+	return h.podGone == nil && s != nil && s.isPromotable() && h.legacyPossibleLocked() &&
+		!p.floorDone && !p.mysqldGone && p.provenAt.Before(floor) &&
+		old != "" && old != current && before.listed && !before.writable &&
+		before.probeStart.IsZero() && before.until.IsZero() &&
+		!before.updated.Before(h.fence.createdAt) && before.updated.Before(floor) &&
+		after.listed && !after.writable && !after.probeStart.Before(floor) &&
+		h.missingFloorReadLocked(site, old, before, floor)
+}
+
 // ReassertBindingForSim reports the re-assert's planned binding: the
 // source a planned run named for the re-assert (plannedFencedSource) and
 // the @@server_uuid its fence intent names, when that source is still the

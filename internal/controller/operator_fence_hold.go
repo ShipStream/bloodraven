@@ -63,9 +63,11 @@ import (
 //     itself (fixed review 3, finding 1): the manager that polls may not
 //     be the one that
 //     recorded the promotion (a handoff on a retired manager, fenceHolder),
-//     so its own pending promotion is no measure of this one. A hold kept
-//     beyond the expiry would only re-fence a site the operator or a human
-//     gives writes later;
+//     so its own pending promotion is no measure of this one.
+//     In both cases a standing writable SQL read of the former source
+//     keeps its demotion published for a site proof (driveProofs).
+//     Polls retry until the read is covered or the source regains
+//     authority;
 //   - when a promotion of the held site itself is recorded
 //     (recordPromotionHolds): it is the authority now;
 //   - when the operator withdraws the site's demotion before giving it
@@ -124,16 +126,17 @@ type fenceHold struct {
 	// holdOwnerPlanned plus the run's ID, or holdOwnerPromotion once the
 	// promotion the operation made is recorded.
 	owner string
+	// Evidence can require the same token independently of an operation.
+	// An empty owner means only evidence is keeping this hold published.
+	evidence bool
 	// running: the operation still runs. False once it returned and left
 	// the site fenced on purpose (see above).
 	running bool
 	// promotionExpires is set when a recorded promotion takes the hold over
 	// (holdOwnerPromotion): when that promotion's pending promotion lapses
 	// (the record's time plus pendingPromotionTTL). A poll after
-	// it ends the hold if no poll observed another site active before
-	// (settleHolds). The promotion's target needs no copy here: a poll
-	// that observes it active, as any other site, ends the hold
-	// (holdsLocked).
+	// it settles the hold if no poll observed another site active before
+	// (settleHolds).
 	promotionExpires time.Time
 }
 
@@ -143,6 +146,7 @@ const (
 	// holdOwnerPromotion holds a source whose promotion was recorded
 	// (recordPromotionHolds): no operation's end ends it.
 	holdOwnerPromotion = "promotion"
+
 	// holdOwnerReassert holds a primary re-assert's target whose lift was
 	// deferred after it had cleared super_read_only (deferReassertLift).
 	holdOwnerReassert = "reassert"
@@ -229,6 +233,8 @@ func (tm *TopologyManager) endOperatorFenceHoldFor(source, owner, why string) {
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	if cur := h.fence.holds[source]; cur != nil && (owner == "" || cur.owner == owner) {
+		// This hook also runs immediately before the handoff restores
+		// the source. An explicit withdrawal ends this generation.
 		h.endHoldLocked(source, why)
 	}
 }
@@ -250,7 +256,7 @@ func (tm *TopologyManager) endOwnerHolds(owner, why string) {
 	defer h.fence.mu.Unlock()
 	for site, cur := range h.fence.holds {
 		if cur.owner == owner {
-			h.endHoldLocked(site, why)
+			h.releaseHoldLocked(site, why)
 		}
 	}
 }
@@ -287,10 +293,8 @@ func (tm *TopologyManager) recordPromotionHolds(now time.Time, target, fencedSou
 	}
 }
 
-// settleHolds applies a poll's observation to the holds: every hold of
-// another site than the one the polls observe as the unique writable
-// primary ends, and so does a hold a promotion took over once its own
-// expiry has passed (its promotion lapsed unobserved). The expiry is the
+// settleHolds registers evidence before applying a poll's observation
+// to the operations. An active proof keeps the token. The expiry is the
 // hold's, not this manager's pending promotion: the promotion may have
 // been recorded by a retired manager (fixed review 3, finding 1).
 //
@@ -302,46 +306,55 @@ func (tm *TopologyManager) recordPromotionHolds(now time.Time, target, fencedSou
 // the first one after a handoff takes an unreadable source as read-only.
 // The observation is read under tm.mu with fence.mu taken inside it, the
 // lock order of the answers.
-func (tm *TopologyManager) settleHolds() {
-	now := tm.clock.Now()
+func (tm *TopologyManager) settleHolds() []writerProofWork {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
-	observed := tm.activeSiteLocked()
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
-	tm.holdsLocked(observed)
+	if tm.stopped.Load() {
+		return nil
+	}
+	now := tm.clock.Now()
+	jobs := tm.reconcileProofsLocked(now)
+	tm.holdsLocked(tm.activeSiteLocked(), tm.effectiveActiveSiteLocked())
 	for site, cur := range tm.fence.holds {
 		if cur.owner == holdOwnerPromotion && now.After(cur.promotionExpires) {
-			tm.endHoldLocked(site, "the promotion that held it lapsed before a poll observed it")
+			tm.releaseHoldLocked(site, "the promotion that held it lapsed before a poll observed it")
 		}
 	}
+	return jobs
 }
 
-// endHoldLocked ends the hold on site, if any. Callers hold tm.fence.mu.
+// endHoldLocked unconditionally ends the hold. Callers hold tm.fence.mu.
 func (tm *TopologyManager) endHoldLocked(site, why string) {
-	if _, ok := tm.fence.holds[site]; !ok {
+	if tm.fence.holds[site] == nil {
 		return
 	}
 	delete(tm.fence.holds, site)
 	tm.logger.Info("operator fence hold ended", "site", site, "reason", why)
 }
 
-// holdsLocked returns the standing holds in site order, after ending those
-// whose site another site has replaced as the active one. active is the
-// site the polls observe as the unique writable primary (activeSiteLocked),
-// not one a pending promotion only names: that one ends no hold before a
-// poll has read the sites since. An attempt's hold (holdOwnerAttempt) is
+// holdsLocked separates a published grant from a tracker observation.
+// An evidence-only demotion must end as soon as its own site is named,
+// even before a poll observes the lift. An operation's hold of a different
+// site still needs the poll to observe the writer. An attempt's hold is
 // not ended here: it stands for a session the resolution read alive, which
 // another site's writes say nothing of, and settleAttemptHolds alone ends
 // it. Callers hold tm.fence.mu.
-func (tm *TopologyManager) holdsLocked(active string) []string {
+func (tm *TopologyManager) holdsLocked(observed, named string) []string {
 	if len(tm.fence.holds) == 0 {
 		return nil
 	}
 	sites := make([]string, 0, len(tm.fence.holds))
 	for site, cur := range tm.fence.holds {
-		if active != "" && active != site && !strings.HasPrefix(cur.owner, holdOwnerAttempt) {
-			tm.endHoldLocked(site, "another site is the active site")
+		if cur.owner != "" && observed != "" && observed != site && !strings.HasPrefix(cur.owner, holdOwnerAttempt) {
+			tm.releaseHoldLocked(site, "another site is the active site")
+		}
+		// Releasing the operation may have left only its evidence.
+		if cur.owner == "" && named == site {
+			tm.endHoldLocked(site, "the source is active again")
+		}
+		if tm.fence.holds[site] == nil {
 			continue
 		}
 		sites = append(sites, site)
@@ -410,14 +423,106 @@ func (tm *TopologyManager) noteSafetyNetAnswerLocked(site string, settled time.T
 
 // sourceClearsSettledAt is when every safety-net clear an answer of this
 // gate let a sidecar of site send has landed or been abandoned: a write
-// grant that rests on the operator's own fence of site (a handoff, a
-// planned run) re-proves that fence on its pinned session no earlier
-// (Sol-2). The zero time when no such answer was served. Answers served
+// grant also waits for the restart floor (forwardClearsSettledAt). Undo
+// of a re-assert needs only actual answers, so it gets the zero time
+// when no such answer was served. Answers served
 // while site is held demote it, so they let nothing clear.
 func (tm *TopologyManager) sourceClearsSettledAt(site string) time.Time {
 	h := tm.lockFenceHolder()
 	defer h.fence.mu.Unlock()
 	return h.fence.safetyNetAnswered[site]
+}
+
+func (tm *TopologyManager) maxSafetyNetClearBound() time.Duration {
+	return max(tm.safetyNetClearBound(), tm.deferredSafetyNetClearBound())
+}
+
+// A new process has no record of the preceding leader's last answers.
+// An in-process handover keeps both the coverage start and the answers.
+func (tm *TopologyManager) clearFloorLocked() time.Time {
+	return tm.fence.createdAt.Add(tm.maxSafetyNetClearBound())
+}
+
+func (tm *TopologyManager) safetyNetClearFloor() time.Time {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	return h.clearFloorLocked()
+}
+
+// A forward grant waits for startup and armed requests only. Charging
+// ordinary monitor ticks here would extend every planned write pause.
+func (tm *TopologyManager) forwardClearsSettledAt(site string) time.Time {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	return laterClearTime(h.clearFloorLocked(), h.fence.safetyNetAnswered[site])
+}
+
+func laterClearTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+func (tm *TopologyManager) peerAnswerDeadlineLocked(site string) time.Time {
+	return laterClearTime(tm.fence.peerClearsUntil[site], tm.fence.safetyNetAnswered[site])
+}
+
+func (tm *TopologyManager) peerClearsSettledAt(site string) time.Time {
+	h := tm.lockGrantHolder()
+	defer h.mu.RUnlock()
+	defer h.fence.mu.Unlock()
+	answer := h.peerAnswerDeadlineLocked(site)
+	if s := h.getSite(site); s != nil && !h.floorAppliesLocked(s, h.fence.releaseProofs[site]) {
+		return answer
+	}
+	return laterClearTime(h.clearFloorLocked(), answer)
+}
+
+// A re-assert owns the naming barrier from before it checks the peers'
+// deadlines through the lift. Its pointer identifies the owner across a
+// handover. Reports and demotions continue while it stands.
+type reassertBarrier struct {
+	target   string
+	approved bool // final peer proof and the name were published together
+}
+
+func (tm *TopologyManager) beginReassertBarrier(target string) *reassertBarrier {
+	if tm.predecessorMutating() {
+		return nil
+	}
+	// Lease-only sidecars do not refresh the gate's view of attempts.
+	if tm.legacyPossible() {
+		tm.refreshAttemptCandidatePods()
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	if tm.stopped.Load() || tm.fence.reassertBarrier != nil {
+		return nil
+	}
+	tm.reassertNamed = reassertNaming{}
+	b := &reassertBarrier{target: target}
+	tm.fence.reassertBarrier = b
+	// An abandoned emergency can otherwise reserve a peer until the
+	// publication TTL, or forever if no sidecar reads a legacy group's
+	// answers. All primary candidates now read read-only. Preserve the
+	// demotions, but allow the next poll to prove the old candidate and
+	// members. Refreshing the emergency restores its reservation.
+	if tm.fence.intent.candidate != "" && tm.legacyPossibleLocked() && tm.deploymentChanging == 0 &&
+		!tm.promotionUnobservedLocked() && !tm.legacyAttemptOpenLocked() {
+		tm.fence.intent.recovering = true
+	}
+	return b
+}
+
+func (tm *TopologyManager) endReassertBarrier(b *reassertBarrier) {
+	h := tm.lockFenceHolder()
+	defer h.fence.mu.Unlock()
+	if h.fence.reassertBarrier == b {
+		h.fence.reassertBarrier = nil
+	}
 }
 
 // reassertNaming is a primary re-assert's naming of its target in the
@@ -442,8 +547,8 @@ func (tm *TopologyManager) reassertNameTTL() time.Duration {
 	return ttl
 }
 
-// nameReassertTarget names site (and pod, "" when the re-assert could not
-// name it) active in the answers, from just before the re-assert lifts it.
+// nameReassertTarget sets up an earlier naming in tests. A live grant
+// publishes the name under both locks in finishReassertProof.
 func (tm *TopologyManager) nameReassertTarget(site, pod string) {
 	now := tm.clock.Now()
 	tm.mu.Lock()

@@ -567,7 +567,7 @@ func (tm *TopologyManager) plannedProbeSites(ctx context.Context, skip ...string
 			var ro bool
 			err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 				var err error
-				ro, err = site.mysql.CheckReadOnly(probeCtx)
+				ro, err = tm.probeReleasePeer(probeCtx, site.name, site.mysql)
 				return err
 			})
 			mu.Lock()
@@ -877,6 +877,11 @@ func (p *runnerPlannedTopology) fence(ctx context.Context, ref PlannedRunRef, so
 	}
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
 		return FenceProof{}, err
+	}
+	// A new leader can inherit the intent before the old leader sent the
+	// fence. Wait while the source is writable, as for a new claim.
+	if tm.clock.Now().Before(tm.safetyNetClearFloor()) {
+		return FenceProof{Kind: FenceRetry, SourceWritable: true, SourceServerUUID: id.uuid}, nil
 	}
 	p.hooks.stmt(true, ref.Source, "super_read_only=ON")
 	// Recorded before the statement: a SET whose reply is lost may still
@@ -1920,6 +1925,9 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	// super_read_only=OFF (an SRO clear whose reply was lost, a restart
 	// between the clears, a failed re-fence in the re-proof) would accept
 	// SUPER writes beside the writable source.
+	// A slow channel restore can carry this pass past the deadline.
+	// Its evidence must already be fresh when we start reading peers.
+	releaseStart := tm.clock.Now()
 	refenceErr := tm.refencePlannedTarget(ctx, p, ref, tgt, &live, liveErr)
 	peers := classifyPlannedPeers(tm.plannedProbeSites(ctx, ref.Source))
 	p.hooks.yield(YieldPeerProbeForSim)
@@ -2036,11 +2044,20 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	// report or relay, the topology manager's poll) that one turned
 	// writable leaves the source fenced, its hold standing, and the
 	// target's channel as restored above.
-	if others := tm.writableElsewhere(ref.Source); len(others) > 0 {
+	blockers := tm.releaseCheck(ref.Source, releaseStart)
+	if others := blockers.Writable; len(others) > 0 {
 		p.hooks.stmt(false, ref.Source, "unfence")
 		tm.logger.Warn("planned failover: rollback leaves the source fenced: another site answers writable",
-			"runId", ref.RunID, "site", ref.Source, "sites", strings.Join(others, ","))
+			"runId", ref.RunID, "site", ref.Source, "sites", strings.Join(others, ","), "pendingProofs", strings.Join(blockers.PendingProofs, ", "))
 		res.Outcome = v1beta1.PlannedFailoverOutcomeSourceLeftFenced
+		return res, nil
+	}
+	if pending := blockers.PendingClears; len(pending) > 0 {
+		p.hooks.stmt(false, ref.Source, "unfence")
+		tm.logger.Warn("planned failover: rollback waits before it unfences the source",
+			"runId", ref.RunID, "site", ref.Source, "pendingProofs", strings.Join(blockers.PendingProofs, ", "), "reason", fmt.Errorf("safety-net clears pending on %s", strings.Join(pending, ",")))
+		// No outcome yet. The engine retries until the rollback deadline,
+		// then ends SourceLeftFenced if a clear is still unproven.
 		return res, nil
 	}
 	// Withdraw, then lift: the source's sidecars learn it is no longer
@@ -2882,7 +2899,7 @@ func (tm *TopologyManager) plannedPreWriteGate(ctx context.Context, p *runnerPla
 	// before the run's hold may have started can still land: the read
 	// below proves the fence only once every such clear has landed
 	// (Sol-2). Nothing is written by this attempt; the pass is retried.
-	if settled := tm.sourceClearsSettledAt(ref.Source); !wasWritable && tm.clock.Now().Before(settled) {
+	if settled := tm.forwardClearsSettledAt(ref.Source); tm.clock.Now().Before(settled) {
 		return nil, "", fmt.Errorf("planned failover: a sidecar of the source %q may still clear its fence until %s",
 			ref.Source, settled.UTC().Format(time.RFC3339))
 	}
