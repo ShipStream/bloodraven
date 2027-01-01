@@ -167,7 +167,7 @@ jobs:
         run: ./.github/scripts/e2e-check-arch.sh images "$ARCH"
 
       - name: Create kind cluster
-        uses: helm/kind-action@v1.15.1
+        uses: helm/kind-action@v1.15.2
         with:
           # kind, node image and kubectl are pinned explicitly: the action's
           # defaults move with every release, which silently changed the
